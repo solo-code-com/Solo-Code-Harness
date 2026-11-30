@@ -12,6 +12,14 @@ import sys
 BUDGET_PATH = pathlib.Path("tools/config/prose-budget.json")
 SCOPE_DIRS = ("docs", ".kilo")
 ROOT_FILES = ("README.md", "AGENTS.md", "SPEC.md", "CLAUDE.md")
+# Third-party reference libraries imported under MIT (each carries `license: MIT`
+# in its SKILL.md). Their prose is API reference, not project writing: 625 of the
+# 713 long sentences and 551 of the 797 semicolons counted here came from these two
+# directories. Rewriting them would corrupt identifiers a reader has to copy exactly.
+VENDORED_PREFIXES = (
+    ".kilo/skill/claude-api/",
+    ".kilo/skill/mcp-builder/",
+)
 EM_DASH = "\u2014"
 _SENTENCE_END = re.compile(r"[.!?]+(?=\s)")
 
@@ -74,6 +82,9 @@ def iter_files():
                 if path.suffix != ".md":
                     continue
                 if "archive" in path.name.lower():
+                    continue
+                posix = path.as_posix().replace("\\", "/")
+                if any(posix.startswith(prefix) for prefix in VENDORED_PREFIXES):
                     continue
                 if str(path) in seen:
                     continue

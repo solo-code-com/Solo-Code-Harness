@@ -82,6 +82,79 @@ def test_update_then_check_exits_zero(tmp_path, monkeypatch):
     assert prose_lint.main([]) == 0
 
 
+def test_vendored_skill_dir_is_out_of_scope(tmp_path, monkeypatch):
+    skill = tmp_path / ".kilo" / "skill"
+    content = _long_sentence() + "\none two three four five; six\n"
+    for name in ("claude-api", "other"):
+        (skill / name).mkdir(parents=True)
+        (skill / name / "SKILL.md").write_text(content, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(prose_lint, "SCOPE_DIRS", (".kilo/skill",))
+    monkeypatch.setattr(prose_lint, "ROOT_FILES", ())
+    totals, _ = prose_lint.compute()
+    assert totals["long_sentence"] == 1
+    assert totals["semicolon"] == 1
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="a backslash is a path separator only on Windows",
+)
+def test_vendored_prefix_matches_a_windows_path(tmp_path, monkeypatch):
+    # The literal backslash lives in SCOPE_DIRS only: the tree is built with
+    # Path joins. The scanned path then renders with the OS separator, not the
+    # forward slashes in VENDORED_PREFIXES, and the exclusion must still hold.
+    skill = tmp_path / ".kilo" / "skill"
+    for name in ("claude-api", "other"):
+        (skill / name).mkdir(parents=True)
+    (skill / "claude-api" / "SKILL.md").write_text(
+        _long_sentence() + "\none two three four five; six\n", encoding="utf-8"
+    )
+    (skill / "other" / "SKILL.md").write_text(_long_sentence() + "\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(prose_lint, "SCOPE_DIRS", (".kilo\\skill",))
+    monkeypatch.setattr(prose_lint, "ROOT_FILES", ())
+    # Only the sibling's long sentence survives: long_sentence == 1 proves the
+    # sibling was scanned, semicolon == 0 proves the vendored file was dropped.
+    totals, _ = prose_lint.compute()
+    assert totals["long_sentence"] == 1
+    assert totals["semicolon"] == 0
+
+
+def test_budget_still_fails_when_project_prose_grows(tmp_path, monkeypatch):
+    skill = tmp_path / ".kilo" / "skill"
+    content = _long_sentence() + "\none two three four five; six\n"
+    for name in ("claude-api", "other"):
+        (skill / name).mkdir(parents=True)
+        (skill / name / "SKILL.md").write_text(content, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(prose_lint, "SCOPE_DIRS", (".kilo/skill",))
+    monkeypatch.setattr(prose_lint, "ROOT_FILES", ())
+    budget_file = tmp_path / "budget.json"
+    monkeypatch.setattr(prose_lint, "BUDGET_PATH", budget_file)
+
+    assert prose_lint.main(["--update"]) == 0
+    budget = json.loads(budget_file.read_text(encoding="utf-8"))
+    assert budget["long_sentence"] == 1
+    assert budget["semicolon"] == 1
+
+    (skill / "notes.md").write_text("one two three four five; six\n", encoding="utf-8")
+    assert prose_lint.main([]) == 1
+
+
+def test_mcp_builder_is_also_excluded(tmp_path, monkeypatch):
+    skill = tmp_path / ".kilo" / "skill"
+    content = _long_sentence() + "\none two three four five; six\n"
+    for name in ("mcp-builder", "other"):
+        (skill / name).mkdir(parents=True)
+        (skill / name / "SKILL.md").write_text(content, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(prose_lint, "SCOPE_DIRS", (".kilo/skill",))
+    monkeypatch.setattr(prose_lint, "ROOT_FILES", ())
+    totals, _ = prose_lint.compute()
+    assert totals["long_sentence"] == 1
+
+
 @pytest.mark.parametrize("rule", ["long_sentence", "semicolon", "em_dash"])
 def test_budget_lowered_by_one_fails(rule, tmp_path, monkeypatch):
     docs = tmp_path / "docs"
