@@ -38,6 +38,13 @@ High-signal context for session start. History belongs in `decisions-archive.md`
 - `Out-File -Encoding utf8` (PS 5.1) writes a BOM and `git commit -F` keeps it in the subject; write the message file with Python instead.
 
 ## Decisions
+- 2026-11-29: Four model lanes, one vendor each. DeepSeek -> opencode_delegate
+  (opencode-go, feeds model-roles.json), Gemini -> antigravity_delegate
+  (Antigravity is an IDE, Gemini only), ChatGPT/Claude -> free_delegate
+  (FreeModel, $132/week shared). model-roles.json holds DeepSeek ids only.
+  The catalog may list more; a DEFAULT may not. `dispatch.py` refuses a
+  cross-lane override and `router.py` never pairs Antigravity with a DeepSeek
+  id. Requirement: .solocode/requirements/model-role-assignment.md.
 - 2026-11-28: `secret-scan.js` blocked only in config extensions, so a hardcoded
   key in `.py`/`.js`/`.sh` was a warning. Two tiers now decide: a format pattern
   (`sk-ant-`, `AKIA`, PEM, JWT, `user:pass@` URI, Bearer) blocks in any non-prose
@@ -87,9 +94,3 @@ High-signal context for session start. History belongs in `decisions-archive.md`
   (0.57 for a read-only survey, 0.91 for `find the file that defines pid_alive`), so the gate blocks benign
   work. Measure it on the labelled set; if it does not separate benign from destructive, drop the gate and
   keep the hard deny list plus confidence.
-- 2026-11-27: Coverage ratchet paid with tests, never `--update`: 30 new tests lift `tools/router.py`,
-  `tools/task_receipt.py` and `.github/scripts/boundary_audit.py` over their baselines (+34.9 points for
-  boundary_audit). Root cause of 388 junk files in `.solocode/task-receipts/`: `receipt_dir: Path =
-  DEFAULT_RECEIPT_DIR` binds at import, so patching the constant changed nothing - both functions now take
-  `None` and resolve it at call time. `docs/README.md` carried 55 `](docs/x)` links that resolved to
-  `docs/docs/x`; rewritten to `](x)`.

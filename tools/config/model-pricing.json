@@ -1,0 +1,192 @@
+{
+  "_comment": "Static model catalogue for the FreeModel arms (Claude Code, Codex) and Gemini. NOT generated from the provider: measured 2026-11-29, GET https://api.freemodel.dev/v1/models returns 5 gpt ids and omits gpt-6.2-sol and gpt-6.2-astra, both of which answer a live request. The CLI's own model picker lists 8, and that list is the source of truth here. A provider that serves a model discovery does not report is exactly why this file exists: .solocode/free_arm/models.json is a probe cache and must not be used to validate dispatch.json. Update this file when the provider's picker changes, and say the date you read it.",
+  "unit": "USD per 1M tokens",
+  "sources": {
+    "openai": "the Codex CLI model picker, transcribed 2026-11-29",
+    "claude": ".agents/skills/claude-api/SKILL.md pricing table",
+    "gemini": "Google AI Pro plan sheet, transcribed 2026-11-29"
+  },
+  "tiers": [
+    "reasoning",
+    "balanced",
+    "cheap"
+  ],
+  "models": {
+    "gpt-6.2-sol": {
+      "family": "chatgpt",
+      "tier": "balanced",
+      "status": "current",
+      "description": "Fast, go-to model for coding and everyday work",
+      "input": 2.0,
+      "cached_input": 0.1,
+      "output": 10.0
+    },
+    "gpt-6.2-astra": {
+      "family": "chatgpt",
+      "tier": "reasoning",
+      "status": "current",
+      "description": "Most capable model for complex coding and professional work",
+      "input": 8.0,
+      "cached_input": 0.4,
+      "output": 40.0
+    },
+    "gpt-6.1-terra": {
+      "family": "chatgpt",
+      "tier": "cheap",
+      "status": "current",
+      "description": "Efficient; excels at visual understanding and computer use",
+      "input": 1.0,
+      "cached_input": 0.05,
+      "output": 5.0
+    },
+    "gpt-6.1-sol": {
+      "family": "chatgpt",
+      "tier": "balanced",
+      "status": "previous",
+      "description": "Previous generation for coding and everyday work",
+      "input": 2.0,
+      "cached_input": 0.1,
+      "output": 10.0
+    },
+    "gpt-6-astra": {
+      "family": "chatgpt",
+      "tier": "reasoning",
+      "status": "previous",
+      "description": "Previous generation most capable",
+      "input": 10.0,
+      "cached_input": 1.0,
+      "output": 50.0
+    },
+    "gpt-6-sol": {
+      "family": "chatgpt",
+      "tier": "balanced",
+      "status": "legacy",
+      "description": "Legacy model for coding and everyday work",
+      "input": 2.0,
+      "cached_input": 0.2,
+      "output": 10.0
+    },
+    "gpt-6-luna": {
+      "family": "chatgpt",
+      "tier": "cheap",
+      "status": "current",
+      "description": "Fast and affordable model for easier tasks",
+      "input": 0.1,
+      "cached_input": 0.01,
+      "output": 0.5
+    },
+    "gpt-5.6-sol": {
+      "family": "chatgpt",
+      "tier": "balanced",
+      "status": "legacy",
+      "description": "Legacy; promotional pricing runs to 2026-11-30",
+      "input": 4.0,
+      "cached_input": 0.4,
+      "output": 20.0,
+      "standard_input": 5.0,
+      "standard_cached_input": 0.5,
+      "standard_output": 30.0,
+      "promo_until": "2026-11-30"
+    },
+    "claude-opus-5-5": {
+      "family": "claude",
+      "tier": "reasoning",
+      "status": "current",
+      "description": "Most capable Claude tier",
+      "input": 5.0,
+      "cached_input": 0.5,
+      "output": 25.0
+    },
+    "claude-sonnet-5-5": {
+      "family": "claude",
+      "tier": "balanced",
+      "status": "current",
+      "description": "Mid tier; 40 percent of Opus cost",
+      "input": 2.0,
+      "cached_input": 0.2,
+      "output": 10.0
+    },
+    "claude-haiku-5-5": {
+      "family": "claude",
+      "tier": "cheap",
+      "status": "current",
+      "description": "Cheapest Claude tier",
+      "input": 1.0,
+      "cached_input": 0.1,
+      "output": 5.0
+    },
+    "claude-sonnet-4-6": {
+      "family": "claude",
+      "tier": "balanced",
+      "status": "previous",
+      "description": "Previous generation; list price above Sonnet 5.5",
+      "input": 3.0,
+      "cached_input": 0.3,
+      "output": 15.0
+    },
+    "gemini-4-hydrogen-high": {
+      "family": "gemini",
+      "tier": "reasoning",
+      "status": "current",
+      "description": "Reviewer tier; Base Quota absorbs it before any charge",
+      "promo": {
+        "cloud_input": 0.75,
+        "studio_input": 1.5,
+        "cached_input": 0.075,
+        "output": 3.75
+      },
+      "standard": {
+        "input": 1.5,
+        "cached_input": 0.15,
+        "output": 7.5,
+        "effective_from": "2027-01-01"
+      },
+      "promo_until": "2026-12-31"
+    },
+    "gemini-4-hydrogen-medium": {
+      "family": "gemini",
+      "tier": "cheap",
+      "status": "current",
+      "description": "Default tier for mechanical and survey work",
+      "promo": {
+        "cloud_input": 0.75,
+        "studio_input": 1.5,
+        "cached_input": 0.075,
+        "output": 3.75
+      },
+      "standard": {
+        "input": 1.5,
+        "cached_input": 0.15,
+        "output": 7.5,
+        "effective_from": "2027-01-01"
+      },
+      "promo_until": "2026-12-31"
+    }
+  },
+  "budgets": {
+    "_comment": "Consumed by hand, not by code: there is no live balance API here.",
+    "freemodel": {
+      "weekly_usd": 132.0,
+      "per_5h_usd": 20.0,
+      "covers": [
+        "claude",
+        "chatgpt"
+      ]
+    },
+    "opencode_go": {
+      "prepaid_usd": 100.0,
+      "free_daily_quota": true,
+      "expires_days": 30
+    },
+    "commandcode": {
+      "prepaid_usd": 100.0,
+      "free_daily_quota": false,
+      "expires_days": 30
+    },
+    "gemini": {
+      "accounts": 4,
+      "monthly_usd_per_account": 20.0,
+      "base_quota_resets_hours": 5
+    }
+  }
+}

@@ -32,8 +32,8 @@
       "models": {
         "code": "opencode-go/deepseek-v4.1-flash",
         "fast": "opencode-go/deepseek-v4.1-flash",
-        "review": "opencode-go/deepseek-v4-pro",
-        "discuss": "opencode-go/deepseek-v4-pro"
+        "review": "opencode-go/deepseek-v4.1-flash",
+        "discuss": "opencode-go/deepseek-v4.1-flash"
       },
       "writes_on": [
         "code"
@@ -42,7 +42,7 @@
       "command_write": "python tools/opencode_delegate.py \"{task}\" --agent solo-code-engineer --model {model} --directory {dir} --enforce-scope",
       "cost": {
         "cheap": "opencode-go/deepseek-v4.1-flash",
-        "strong": "opencode-go/deepseek-v4-pro"
+        "strong": "opencode-go/deepseek-v4.1-flash"
       }
     },
     "gemini": {
@@ -63,7 +63,7 @@
     "claude": {
       "kind": "freemodel",
       "models": {
-        "code": "claude-sonnet-4-6",
+        "code": "claude-sonnet-5-5",
         "fast": "claude-haiku-5-5",
         "review": "claude-opus-5-5",
         "discuss": "claude-opus-5-5"
@@ -87,8 +87,8 @@
       "models": {
         "code": "gpt-6.2-sol",
         "fast": "gpt-6-luna",
-        "review": "gpt-6.2-sol",
-        "discuss": "gpt-6.2-sol"
+        "review": "gpt-6.2-astra",
+        "discuss": "gpt-6.2-astra"
       },
       "effort": {
         "review": "high",
@@ -100,7 +100,7 @@
       "command": "python tools/free_delegate.py \"{task}\" --platform chatgpt --model {model}{effort}",
       "cost": {
         "cheap": "gpt-6-luna",
-        "strong": "gpt-6.2-sol"
+        "strong": "gpt-6.2-astra"
       },
       "command_write": "python tools/free_delegate.py \"{task}\" --platform chatgpt --model {model}{effort} --directory {dir} --write --enforce-scope"
     }

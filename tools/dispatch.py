@@ -110,14 +110,141 @@ def classify(task: str) -> str:
     return "code"
 
 
+#: Every model id starts with the namespace its lane serves. A Gemini id begins
+#: `gemini-`, a Claude id `claude-`, a GPT id `gpt-`, and a DeepSeek id carries
+#: the `opencode-go/` prefix. This is what a lane boundary looks like in a string.
+#: A prefix alone is too coarse for the `opencode-go` gateway: it serves a few
+#: models from other families too, and measured 2026-11-29 a Claude id under that
+#: prefix passed a `deepseek` lane check. The DeepSeek lane is the one place where
+#: the model NAME has to be checked as well.
+_LANE_PREFIX = {
+    "deepseek": ("opencode-go/deepseek-",),
+    "gemini": ("gemini-",),
+    "claude": ("claude-",),
+    "chatgpt": ("gpt-",),
+}
+
+
+PRICING = ROOT / "tools" / "config" / "model-pricing.json"
+
+
+def _pricing_ids() -> set[str]:
+    """Every model id tools/config/model-pricing.json declares."""
+    try:
+        data = json.loads(PRICING.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set()
+    return set(data.get("models", {}))
+
+
+def _deepseek_ids() -> set[str]:
+    """Every id the OpenCode catalog declares under `opencode-go/`.
+
+    `python tools/dispatch.py ...` puts `tools/`, not the repo root, on sys.path,
+    so `from tools import opencode_engine` failed and the empty set made the
+    membership check a no-op for the DeepSeek lane: measured 2026-11-30, an
+    invented `opencode-go/deepseek-invented` reached `--model`.
+    """
+    try:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from tools import opencode_engine
+    except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+        print(
+            f"dispatch: cannot read the OpenCode catalog ({exc}); no DeepSeek id "
+            "can be validated, so no DeepSeek arm is usable",
+            file=sys.stderr,
+        )
+        return set()
+    out: set[str] = set()
+    for key, entry in opencode_engine._PROVIDER_MODELS.items():
+        out.add(f"opencode-go/{key}")
+        out.add(f"opencode-go/{entry['modelID']}")
+    return out
+
+
+def known_model_ids(family_key: str) -> set[str]:
+    """The catalogue that decides whether an id exists for this family."""
+    return _deepseek_ids() if family_key == "deepseek" else _pricing_ids()
+
+
+def model_exists_for_lane(family_key: str, model: str | None) -> bool:
+    """True when `model` is both on `family_key`'s lane and in its catalogue.
+
+    A lane check alone lets `gemini-4-hydrogen-unknown` through: it starts with
+    `gemini-` and resolves nowhere. Measured 2026-11-30, a hand-written fleet
+    planned `antigravity_delegate.py ... --model gemini-4-hydrogen-unknown`.
+    A family with no catalogue of its own (a project-defined arm) is not checked.
+    """
+    if not model or not model_matches_lane(family_key, model):
+        return False
+    if family_key not in _LANE_PREFIX:
+        return True
+    # An unreadable catalogue is not permission to emit any id: the caller skips
+    # the arm and says why. The empty case is loud on stderr from _deepseek_ids.
+    return model in known_model_ids(family_key)
+
+
+def model_matches_lane(family_key: str, model: str | None) -> bool:
+    """True when `model` belongs to `family_key`'s lane.
+
+    Measured 2026-11-29: a project override could set
+    `{"models": {"gemini": {"review": "opencode-go/deepseek-v4.1-flash"}}}`, and
+    `plan()` printed `antigravity_delegate.py ... --model
+    opencode-go/deepseek-v4.1-flash` -- one CLI asked to run another lane's model.
+    Antigravity serves Gemini only; DeepSeek never travels through it.
+    """
+    if not model:
+        return False
+    prefixes = _LANE_PREFIX.get(family_key)
+    if not prefixes:
+        return True
+    return any(model.startswith(p) for p in prefixes)
+
+
 def pick_model(family_key, role, fam_cfg, project, cost):
     tier = fam_cfg.get("cost", {})
     if cost in ("cheap", "strong") and tier.get(cost):
-        return tier[cost]
+        if model_exists_for_lane(family_key, tier[cost]):
+            return tier[cost]
+        # Silence here was a real defect: measured 2026-11-30, `--cost cheap` on
+        # a `claude` family whose cost.cheap was `gpt-6-luna` planned
+        # `claude-opus-5-5` with no indication that the request was not honoured.
+        import sys as _sys
+
+        print(
+            f"dispatch: ignored cost.{cost}={tier[cost]!r} for {family_key} -- "
+            f"not a known model on the {family_key} lane",
+            file=_sys.stderr,
+        )
     override = project.get("models", {}).get(family_key, {}).get(role)
-    if override:
+    if override and model_exists_for_lane(family_key, override):
         return override
-    return fam_cfg.get("models", {}).get(role)
+    if override:
+        # Refuse rather than emit a command for the wrong lane. Landing on the
+        # family default is a working plan; a cross-lane id is a broken one.
+        import sys as _sys
+
+        print(
+            f"dispatch: ignored models.{family_key}.{role}={override!r} -- "
+            f"not a known model on the {family_key} lane",
+            file=_sys.stderr,
+        )
+    default = fam_cfg.get("models", {}).get(role)
+    if not model_exists_for_lane(family_key, default):
+        # The family default itself is off-lane; that is a broken fleet config,
+        # not a choice. Measured 2026-11-29: a `claude` family whose default was
+        # `gpt-6.2-sol` planned `free_delegate.py --platform claude --model
+        # gpt-6.2-sol`, and no test looked at `families.<arm>.models`.
+        import sys as _sys
+
+        print(
+            f"dispatch: families.{family_key}.models.{role}={default!r} is not a "
+            f"known model on the {family_key} lane",
+            file=_sys.stderr,
+        )
+        return None
+    return default
 
 
 def pick_effort(family_key, role, fam_cfg, project):
@@ -220,6 +347,13 @@ def plan(task, enabled, fleet, project, probe, cost, last_write, directory="."):
             note(cand + ":tool-missing")
             continue
         model = pick_model(cand, role, fam, project, cost)
+        if model is None:
+            # `pick_model` warns when a family default is off-lane and returns
+            # None for a role the family does not declare. Either way the arm
+            # cannot run: measured 2026-11-29, `plan` selected it anyway and
+            # formatted `--model None` into the command.
+            note(f"{cand}:no-model-for-{role}")
+            continue
         if fam.get("kind") == "freemodel" and probe.get(model) not in (None, "ok"):
             note(f"{cand}:{model}={probe.get(model)}")
             continue

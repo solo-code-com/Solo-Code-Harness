@@ -777,6 +777,7 @@ def test_decide_route_low_confidence_stops_with_none(monkeypatch):
     assert decision["brain"] == "none"
     assert "jev" not in decision
     assert "confidence" in decision["jev_note"]
+    assert decision["model"] is None
 
 
 def test_decide_route_blocks_low_safety_noul_and_accepts_high_noul(monkeypatch):
@@ -795,6 +796,7 @@ def test_decide_route_blocks_low_safety_noul_and_accepts_high_noul(monkeypatch):
     blocked = router.decide_route(CASES["simple_edit"])
     assert blocked["worker"] == "none"
     assert blocked["brain"] == "none"
+    assert blocked["model"] is None
     assert "jev" not in blocked
     assert "unsafe" in blocked["jev_note"]
     assert "0.01" in blocked["jev_note"]
@@ -930,6 +932,7 @@ def test_decide_route_undeclared_worker_stops_with_none(monkeypatch):
     assert decision["brain"] == "none"
     assert "jev" not in decision
     assert "undeclared" in decision["jev_note"]
+    assert decision["model"] is None
 
 
 def test_gemini_decide_translates_failures_and_scrubs_key(monkeypatch):
@@ -1102,3 +1105,82 @@ def test_module_entry_point_exits_through_main(monkeypatch):
         runpy.run_path(str(ROOT / "tools" / "router.py"), run_name="__main__")
 
     assert exc_info.value.code == 0
+
+
+def test_an_antigravity_route_carries_no_deepseek_model():
+    """Measured 2026-11-29: `survey` paired `cli:antigravity` with the
+    `fast-broad` role and printed `model: opencode-go/deepseek-v4.1-flash`.
+    Antigravity serves Gemini only, so that pairing cannot run."""
+    decision = router.route("survey the codebase")
+    if decision["worker"] == "cli:antigravity":
+        model = decision.get("model")
+        assert not (model or "").startswith("opencode-go/"), (
+            f"an Antigravity route carries a DeepSeek model: {model}"
+        )
+
+
+def test_a_worker_that_delegates_nothing_carries_no_model():
+    """`worker: none` means the orchestrator answers in place, so no model runs.
+
+    Measured 2026-11-30: `route("review the auth module", force_worker="none")`
+    printed `model: opencode-go/deepseek-v4.1-flash`.
+    """
+    decision = router.route("review the auth module", force_worker="none")
+    assert decision["worker"] == "none"
+    assert decision["model"] is None
+
+
+def test_every_declared_worker_is_classified():
+    """A new worker id must be given a vendor on purpose, not by a default.
+
+    Measured 2026-11-30: a `_DEFAULT_WORKER_VENDOR = "deepseek"` classified a
+    hypothetical `cli:claude` as DeepSeek, so it was handed a DeepSeek model and
+    its own vendor's ids were dropped.
+    """
+    assert set(router._WORKER_VENDOR) == router.DECLARED_WORKERS
+
+
+def test_an_unclassified_worker_carries_no_model():
+    """Fail closed: a worker nobody classified cannot run any model."""
+    assert router._worker_lane_mismatch(
+        "cli:unwritten", "opencode-go/deepseek-v4.1-flash"
+    )
+
+
+def test_every_classified_worker_rejects_another_vendors_model():
+    """Each worker runs exactly one vendor's models."""
+    for worker, vendor in router._WORKER_VENDOR.items():
+        if vendor is None:
+            assert router._worker_lane_mismatch(
+                worker, "opencode-go/deepseek-v4.1-flash"
+            )
+            continue
+        own = {
+            "deepseek": "opencode-go/deepseek-v4.1-flash",
+            "gemini": "gemini-4-hydrogen-high",
+            "claude": "claude-opus-5-5",
+            "chatgpt": "gpt-6.2-astra",
+        }[vendor]
+        assert router._worker_lane_mismatch(worker, own) is False, worker
+        assert router._worker_lane_mismatch(
+            worker, "gpt-6.2-sol" if vendor != "chatgpt" else "gemini-4-hydrogen-high"
+        ), worker
+
+
+def test_every_early_stop_clears_the_model(monkeypatch):
+    """`worker: none` means no delegation, so no model may survive it.
+
+    Measured 2026-11-30: with both advisor backends down,
+    `decide_route("review the auth module")` returned `worker: none` next to
+    `model: opencode-go/deepseek-v4.1-flash`.
+    """
+    from tools import router as _router
+
+    def boom(*_a, **_k):
+        raise _router.DecisionError("down")
+
+    monkeypatch.setattr(_router, "_gemini_decide", boom)
+    monkeypatch.setattr(_router, "_jev_decide", boom)
+    decision = _router.decide_route("review the auth module")
+    assert decision["worker"] == "none"
+    assert decision["model"] is None

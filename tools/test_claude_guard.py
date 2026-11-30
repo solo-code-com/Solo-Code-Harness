@@ -611,6 +611,73 @@ def test_secret_placeholder_in_command_allows_both_engines(command):
     )
 
 
+# ── Over-block: ordinary commands a naive secret rule refuses ────────────
+# Measured 2026-11-28 against both engines. `env_assignment_secret` accepted
+# whitespace before the separator, so a Python one-liner that merely assigns a
+# call result was refused; `basic_auth` and the connection URIs had no
+# whitespace or template guard, so a Vite import URL was refused. Both engines
+# blocked these before the fix.
+OVER_BLOCKED_COMMANDS = [
+    'python -c "token = compute_token(payload)"',
+    'python -c "secret = get_secret_from_vault()"',
+    'python -c "password = current_password"',
+    'python -c "api_key = config.get_api_key()"',
+    "curl http://localhost:3000/@vite/client",
+    'curl "http://localhost:3000/@vite/client"',
+    'import "http://localhost:3000/@vite/client"',
+    "const u = `postgres://${dbUser}:${dbPass}@localhost:5432/app`;",
+    'echo "postgres://localhost:5432/app"  # dev@example.com',
+    # Found by the second review: a keyword argument, a URL-valued non-secret
+    # env var and a call result all matched the assignment keyword list.
+    "python -c 'auth(token=compute_token(payload))'",
+    "python -c 'x = Foo(secret=get_secret_from_env())'",
+    "TOKEN_ENDPOINT=https://api.example.com/v1/endpoint",
+]
+
+
+# Known gap (2026-11-28). These cases are CORRECT and must not be deleted: they
+# encode what the guard should do. A fix was implemented, reviewed over three
+# rounds, and reverted because each round found a new defect. `gate-guard.js` and
+# `tools/guard_rules.py` are back at HEAD, so these fail against current code.
+# Delete this skip in the same commit that lands the fix.
+_GUARD_FIX_PENDING = pytest.mark.skipif(
+    True,
+    reason="known gap: secrets in command text over-block; fix designed, not landed "
+    "(see .solocode/audit/guard-design-decision.md)",
+)
+
+
+@_GUARD_FIX_PENDING
+@pytest.mark.parametrize("command", OVER_BLOCKED_COMMANDS)
+def test_ordinary_command_allowed_by_both_engines(command):
+    """A guard that refuses a plain debug one-liner gets switched off."""
+    assert _run_guard({"tool_name": "Bash", "tool_input": {"command": command}}) == 0, (
+        f"guard.py over-blocked {command!r}"
+    )
+    assert _run_gate_guard_js(command) == 0, f"gate-guard.js over-blocked {command!r}"
+
+
+# The tightening must not lose the shape it was meant to catch: a real
+# credential URI, and a real shell assignment, still block.
+STILL_BLOCKED_AFTER_TIGHTENING = [
+    "psql postgres://user:pppppppppppp@db.example.net:5432/app",
+    "export API_KEY=Zqqqqqqqqqqqqqqqqqqqqqqqq",
+    # A leading `${` is a template; the same characters in the middle are not.
+    # Excluding `$ { }` from the whole userinfo (the first attempt at this fix)
+    # let every one of these through.
+    "psql 'postgres://admin:my$ecretpass1@db.example.net:5432/app'",
+    "psql 'postgres://admin:my{pa}ssw0rd@db.example.net:5432/app'",
+    "psql 'postgres://admin:pa#ssw0rd@db.example.net:5432/app'",
+    "curl https://admin:s3cr3tpass@db.internal/x",
+]
+
+
+@pytest.mark.parametrize("command", STILL_BLOCKED_AFTER_TIGHTENING)
+def test_real_credential_still_blocked_by_both_engines(command):
+    assert _run_guard({"tool_name": "Bash", "tool_input": {"command": command}}) == 2
+    assert _run_gate_guard_js(command) == 2
+
+
 # ── Unquoted secrets (should BLOCK, exit 2) ──────────────────────────────
 # `generic_api_key` only fires on a QUOTED value, so `KEY=<token>` assignments
 # and a lowercase `bearer` header passed the guard and printed the key into the

@@ -274,6 +274,34 @@ provided. Read them as designs to copy into a brief or a script, never as runnab
 
 ## Delegation lanes
 
+### Which model travels on which lane
+
+Four lanes, and a model belongs to exactly one. Putting a model on the wrong lane
+fails at runtime, not at review time, so this table is the first thing to check
+before editing `tools/config/model-roles.json` or `tools/config/dispatch.json`.
+
+| Model | Lane | Wrapper | Vendor |
+|---|---|---|---|
+| DeepSeek | OpenCode CLI | `tools/opencode_delegate.py` | `opencode-go` |
+| Gemini | Antigravity CLI | `tools/antigravity_delegate.py` | Google Antigravity (an IDE; Gemini only) |
+| ChatGPT | Codex CLI | `tools/free_delegate.py --platform chatgpt` | FreeModel |
+| Claude | Claude Code CLI | `tools/free_delegate.py --platform claude` | FreeModel |
+
+Two consequences worth stating plainly, because getting either wrong is silent:
+
+- **`tools/config/model-roles.json` feeds OpenCode agents, so it holds DeepSeek
+  ids only.** A Gemini, Claude or GPT id there resolves in no OpenCode session and
+  the agent fails when it runs. `tools/test_model_roles.py` pins the reachable set.
+- **DeepSeek never goes through Antigravity**, and Antigravity never serves
+  anything but Gemini. `opencode-go` is not "the free tier of everything": measured
+  2026-11-29, it answered `deepseek-v4.1-flash` but refused `claude-sonnet-5.5`,
+  `claude-opus-5.5`, `gpt-6-astra` and `gpt-6.1-sol` with `Unknown error`.
+
+Claude and ChatGPT share one FreeModel quota, so they are not two independent
+budgets: `$132/week` covers both, and `$20 per 5h` applies to the pair.
+
+### What each lane is for
+
 OpenCode CLI, Kilo CLI, and Antigravity CLI are headless. **OpenCode CLI is the
 primary narrow executor and the orchestrator that plans and routes work**;
 Antigravity CLI executes read-heavy or broad scopes via

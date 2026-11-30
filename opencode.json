@@ -5,43 +5,43 @@
   "default_agent": "solocode-orchestrator",
   "agents": {
     "architect": {
-      "model": "opencode-go/claude-haiku-5-5"
+      "model": "opencode-go/deepseek-v4.1-flash"
     },
     "planner": {
-      "model": "opencode-go/claude-haiku-5-5"
+      "model": "opencode-go/deepseek-v4.1-flash"
     },
     "code-reviewer": {
-      "model": "opencode-go/gpt-5.6-luna"
+      "model": "opencode-go/deepseek-v4.1-flash"
     },
     "security-auditor": {
-      "model": "opencode-go/gpt-5.6-luna"
+      "model": "opencode-go/deepseek-v4.1-flash"
     },
     "python-reviewer": {
-      "model": "opencode-go/gpt-5.6-luna"
+      "model": "opencode-go/deepseek-v4.1-flash"
     },
     "typescript-reviewer": {
-      "model": "opencode-go/gpt-5.6-luna"
+      "model": "opencode-go/deepseek-v4.1-flash"
     },
     "database-reviewer": {
-      "model": "opencode-go/gpt-5.6-luna"
+      "model": "opencode-go/deepseek-v4.1-flash"
     },
     "code-skeptic": {
-      "model": "opencode-go/gemini-4-argon-contributor"
+      "model": "opencode-go/deepseek-v4.1-flash"
     },
     "web-performance-auditor": {
-      "model": "opencode-go/qwen3.8-flash"
+      "model": "opencode-go/deepseek-v4.1-flash"
     },
     "test-engineer": {
-      "model": "opencode-go/qwen3.8-flash"
+      "model": "opencode-go/deepseek-v4.1-flash"
     },
     "tdd-guide": {
-      "model": "opencode-go/qwen3.8-flash"
+      "model": "opencode-go/deepseek-v4.1-flash"
     },
     "refactor-cleaner": {
-      "model": "opencode-go/qwen3.8-flash"
+      "model": "opencode-go/deepseek-v4.1-flash"
     },
     "code-simplifier": {
-      "model": "opencode-go/qwen3.8-flash"
+      "model": "opencode-go/deepseek-v4.1-flash"
     },
     "solo-code-engineer": {
       "model": "opencode-go/deepseek-v4.1-flash"

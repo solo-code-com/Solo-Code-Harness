@@ -6,13 +6,18 @@ a session. It describes what exists and adds no rules. For rules see `AGENTS.md`
 
 ## 1. What runs this, and who may write
 
-Three roles (`SPEC.md` section 0.2):
+Four lanes, each carrying exactly one vendor (`AGENTS.md` has the table):
 
-| Role | Who | What |
-|---|---|---|
-| Orchestrator | agent `solocode-orchestrator` | holds the context, splits the task, dispatches workers, verifies the diff |
-| Deep code | DeepSeek via the OpenCode CLI; `dsh` for DeepSeek-native work | implements the brief |
-| Quick work | Gemini via the Antigravity CLI | lookups and read-heavy passes; its tokens are free |
+| Lane | Model | Reached through | What |
+|---|---|---|---|
+| Orchestrator + deep code | DeepSeek | `tools/opencode_delegate.py` (OpenCode CLI) | holds the context, splits the task, implements the brief |
+| Quick work + review | Gemini | `tools/antigravity_delegate.py` (Antigravity CLI) | lookups, read-heavy passes, the first review |
+| Second review | ChatGPT | `tools/free_delegate.py --platform chatgpt` (codex CLI) | a review from outside the DeepSeek/Gemini pair |
+| Escalation | Claude | `tools/free_delegate.py --platform claude` (claude CLI) | breaks a tie the other two cannot |
+
+`tools/config/model-roles.json` feeds the OpenCode agents, so it holds DeepSeek ids
+only: a Gemini, Claude or GPT id there fails when the agent runs. Gemini never
+travels on the OpenCode lane, and DeepSeek never travels on Antigravity.
 
 The orchestrator holds the context, splits the task, dispatches, and verifies the diff.
 Its agent config declares `edit: deny`, enforced at runtime rather than by convention:

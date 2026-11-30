@@ -1505,3 +1505,9 @@ Moved verbatim out of `MEMORY.md`; the tooling these bullets name no longer exis
   failed open in six spellings - a marker now silences the code and agent rules on its line, never a
   secret. Lesson: when one mechanism owns five of 21 review findings and no tracked file uses it,
   delete it instead of patching it again.
+- 2026-11-27: Coverage ratchet paid with tests, never `--update`: 30 new tests lift `tools/router.py`,
+  `tools/task_receipt.py` and `.github/scripts/boundary_audit.py` over their baselines (+34.9 points for
+  boundary_audit). Root cause of 388 junk files in `.solocode/task-receipts/`: `receipt_dir: Path =
+  DEFAULT_RECEIPT_DIR` binds at import, so patching the constant changed nothing - both functions now take
+  `None` and resolve it at call time. `docs/README.md` carried 55 `](docs/x)` links that resolved to
+  `docs/docs/x`; rewritten to `](x)`.

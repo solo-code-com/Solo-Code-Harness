@@ -1,15 +1,15 @@
 {
   "_comment": "The roles map is reference only and is not edited by generators.",
   "roles": {
-    "deep-reasoning": "opencode-go/claude-haiku-5-5",
-    "independent-review": "opencode-go/gpt-5.6-luna",
-    "adversarial-review": "opencode-go/gemini-4-argon-contributor",
-    "fast-broad": "opencode-go/qwen3.8-flash",
-    "mechanical": "opencode-go/qwen3.8-flash",
+    "deep-reasoning": "opencode-go/deepseek-v4.1-flash",
+    "independent-review": "opencode-go/deepseek-v4.1-flash",
+    "adversarial-review": "opencode-go/deepseek-v4.1-flash",
+    "fast-broad": "opencode-go/deepseek-v4.1-flash",
+    "mechanical": "opencode-go/deepseek-v4.1-flash",
     "default-executor": "opencode-go/deepseek-v4.1-flash",
     "orchestrator": "opencode-go/deepseek-v4.1-flash",
     "routing-brain": "opencode-go/deepseek-v4.1-flash",
-    "routing-brain-fallback": "opencode-go/claude-haiku-5-5"
+    "routing-brain-fallback": "opencode-go/deepseek-v4-pro"
   },
   "agents": {
     "architect": "deep-reasoning",
@@ -29,5 +29,8 @@
     "solocode-orchestrator": "orchestrator",
     "data": "default-executor"
   },
-  "routing_brains": ["opencode-go/deepseek-v4.1-flash", "opencode-go/claude-haiku-5-5"]
+  "routing_brains": [
+    "opencode-go/deepseek-v4.1-flash",
+    "opencode-go/deepseek-v4-pro"
+  ]
 }

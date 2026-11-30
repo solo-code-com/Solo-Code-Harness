@@ -111,15 +111,26 @@ _CLASSIFIERS: list[tuple[str, re.Pattern[str]]] = [
 #: A task matching no trigger is a small mechanical change (jev.md:50-55).
 DEFAULT_TASK_TYPE = "simple_edit"
 
-#: task_type -> (brain, worker, model role in model-roles.json). The brain field
-#: names the decision source that was actually consulted; until probe mode is
-#: wired, every decision comes from the rule table.
+#: task_type -> (brain, worker, role in model-roles.json). The brain field names
+#: the decision source that was actually consulted; until probe mode is wired,
+#: every decision comes from the rule table.
+#:
+#: The worker and the role must name the SAME lane, or the plan asks one CLI to
+#: run another lane's model. `survey` used to pair `cli:antigravity` with the
+#: `fast-broad` role, which resolves to a DeepSeek id: measured 2026-11-29,
+#: `python tools/router.py "survey the codebase"` printed
+#: `worker: cli:antigravity, model: opencode-go/deepseek-v4.1-flash`. DeepSeek
+#: never travels through Antigravity, which serves Gemini only.
+#:
+#: So a survey names no role at all: the Antigravity wrapper takes the Gemini id
+#: from its own default (`gemini-4-hydrogen-medium`), the same way
+#: `antigravity_delegate.py --model` expects a hydrogen id and nothing else.
 _ROUTES: dict[str, tuple[str, str, str | None]] = {
     "question": ("rules", "none", None),
     "simple_edit": ("rules", "cli:opencode", "default-executor"),
     "complex": ("rules", "cli:opencode", "default-executor"),
     "review": ("rules", "subagent:code-reviewer", "independent-review"),
-    "survey": ("rules", "cli:antigravity", "fast-broad"),
+    "survey": ("rules", "cli:antigravity", None),
     "destructive": ("rules", "none", None),
 }
 
@@ -261,6 +272,62 @@ def _check_worker(worker: str) -> str:
     return worker
 
 
+#: Which vendor each declared worker serves. Every worker is listed on purpose:
+#: a default would be a guess about a worker nobody has written yet. Measured
+#: 2026-11-30, `_DEFAULT_WORKER_VENDOR = "deepseek"` classified a hypothetical
+#: `cli:claude` as DeepSeek and paired it with a DeepSeek model. A worker missing
+#: from this map is a mismatch for any model, and
+#: `test_every_declared_worker_is_classified` fails until it is added.
+_WORKER_VENDOR = {
+    "subagent:explore": "deepseek",  # OpenCode subagent
+    "subagent:code-reviewer": "deepseek",  # OpenCode subagent
+    "cli:opencode": "deepseek",  # opencode-go
+    "cli:kilo": "deepseek",  # same model, different relay
+    "in_process:solo-code-engineer": "deepseek",  # OpenCode primary agent
+    "cli:antigravity": "gemini",  # Antigravity is an IDE and serves Gemini only
+    "none": None,  # no delegation happens, so no model may run
+}
+_VENDOR_PREFIX = {
+    "deepseek": ("opencode-go/deepseek-",),
+    "gemini": ("gemini-",),
+    "claude": ("claude-",),
+    "chatgpt": ("gpt-",),
+}
+
+
+def _worker_lane_mismatch(worker: str, model: str | None) -> bool:
+    """True when `model` belongs to a vendor this `worker` cannot run."""
+    if not model:
+        return False
+    # An unclassified worker is a mismatch: `None` is also the value for `none`,
+    # which carries no model at all. Measured 2026-11-30,
+    # `route("review the auth module", force_worker="none")` still printed
+    # `model: opencode-go/deepseek-v4.1-flash`.
+    vendor = _WORKER_VENDOR.get(worker)
+    if vendor is None:
+        return True
+    prefixes = _VENDOR_PREFIX.get(vendor, ())
+    return not any(model.startswith(p) for p in prefixes)
+
+
+def _accept_worker(decision: dict, choice: str) -> tuple[dict, str]:
+    """Install an advisor's worker choice, clearing a model its lane cannot run.
+
+    Returns the updated decision and a note for the caller to append to its own
+    reason: the caller rewrites `reason` afterwards, so setting it here lost the
+    note. `route()` clears the model the same way for a forced worker; the two
+    advisor paths build their dict directly and skipped that check -- measured
+    2026-11-29, an advisor answering `cli:antigravity` on a DeepSeek-routed task
+    produced `worker: cli:antigravity, model: opencode-go/deepseek-v4.1-flash`.
+    """
+    updated = {**decision, "worker": choice}
+    note = ""
+    if _worker_lane_mismatch(choice, updated.get("model")):
+        updated["model"] = None
+        note = f"; {choice} serves a different vendor, so the rule table's model was dropped"
+    return updated, note
+
+
 def route(task: str, *, force_worker: str | None = None) -> dict:
     """Classify `task` and return the routing decision. No network, no model call.
 
@@ -273,12 +340,21 @@ def route(task: str, *, force_worker: str | None = None) -> dict:
     brain, worker, role = _ROUTES[task_type]
     if force_worker is not None:
         worker = force_worker
+    worker = _check_worker(worker)
+    # A worker serves one vendor. Antigravity serves Gemini only, so a decision
+    # that names it must not carry a DeepSeek id: measured 2026-11-29,
+    # `route("review the auth module", force_worker="cli:antigravity")` printed
+    # `model: opencode-go/deepseek-v4.1-flash`, a command that cannot run.
+    model = _model_for(role)
+    if _worker_lane_mismatch(worker, model):
+        role = None
+        model = None
     max_seconds, max_prompt_chars = _BUDGETS[task_type]
     return {
         "task_type": task_type,
         "brain": brain,
-        "worker": _check_worker(worker),
-        "model": _model_for(role),
+        "worker": worker,
+        "model": model,
         "reason": _reason(task, task_type, match),
         "budget": {"max_seconds": max_seconds, "max_prompt_chars": max_prompt_chars},
         "evidence": _evidence(),
@@ -503,6 +579,7 @@ def decide_route(
             **decision,
             "worker": "none",
             "brain": "none",
+            "model": None,
             "jev_note": "; ".join(failures),
             "advisor": None,
         }
@@ -515,6 +592,7 @@ def decide_route(
             **decision,
             "worker": "none",
             "brain": "none",
+            "model": None,
             "jev_note": f"undeclared worker {choice!r}{suffix}",
             "advisor": answers,
         }
@@ -523,6 +601,7 @@ def decide_route(
             **decision,
             "worker": "none",
             "brain": "none",
+            "model": None,
             "jev_note": (
                 f"low intent confidence {group_confidence:.2f} < "
                 f"{min_confidence:.2f} label {confidence:.2f}{suffix}"
@@ -534,6 +613,7 @@ def decide_route(
             **decision,
             "worker": "none",
             "brain": "none",
+            "model": None,
             "jev_note": f"unsafe noul {noul:.2f} < {_DECIDE_UNSAFE_NOUL:.2f}{suffix}",
             "advisor": answers,
         }
@@ -541,17 +621,19 @@ def decide_route(
     accepted_note = (
         f"accepted; fallback after {'; '.join(failures)}" if failures else "accepted"
     )
-    return {
-        **decision,
-        "worker": choice,
-        "brain": used_backend,
-        "reason": (
-            f"{used_backend}: choice={choice!r} label_confidence={confidence:.2f} "
-            f"group_confidence={group_confidence:.2f} safety={noul:.2f}"
-        ),
-        "jev_note": accepted_note,
-        "advisor": answers,
-    }
+    accepted, lane_note = _accept_worker(decision, choice)
+    accepted.update(
+        {
+            "brain": used_backend,
+            "reason": (
+                f"{used_backend}: choice={choice!r} label_confidence={confidence:.2f} "
+                f"group_confidence={group_confidence:.2f} safety={noul:.2f}{lane_note}"
+            ),
+            "jev_note": accepted_note,
+            "advisor": answers,
+        }
+    )
+    return accepted
 
 
 def jev_route(
@@ -596,17 +678,19 @@ def jev_route(
             "jev_note": f"unsafe noul {noul:.2f} < {_DECIDE_UNSAFE_NOUL:.2f}",
         }
 
-    return {
-        **decision,
-        "worker": choice,
-        "brain": "jev",
-        "reason": (
-            f"jev: choice={choice!r} label_confidence={confidence:.2f} "
-            f"group_confidence={group_confidence:.2f} safety={noul:.2f}"
-        ),
-        "jev": answers,
-        "jev_note": "accepted",
-    }
+    accepted, lane_note = _accept_worker(decision, choice)
+    accepted.update(
+        {
+            "brain": "jev",
+            "reason": (
+                f"jev: choice={choice!r} label_confidence={confidence:.2f} "
+                f"group_confidence={group_confidence:.2f} safety={noul:.2f}{lane_note}"
+            ),
+            "jev": answers,
+            "jev_note": "accepted",
+        }
+    )
+    return accepted
 
 
 def shadow_decision(task: str, decision: dict) -> dict:

@@ -268,10 +268,11 @@ def test_generated_opencode_json_gates_disabled_skills(tmp_path):
     # the solocode-orchestrator agent orchestrates and can spawn solo-code-engineer via its `task:` block, so
     # the orchestrator is the default and the executor stays reachable.
     assert data["default_agent"] == "solocode-orchestrator"
-    # The orchestrator agent runs on the free DeepSeek V4.1 Flash.
-    expected_orchestrator_model = "opencode-go/deepseek-v4.1-flash"
-    assert (
-        data["agents"]["solocode-orchestrator"]["model"] == expected_orchestrator_model
+    # The orchestrator must run on the DeepSeek lane, whatever model that lane
+    # assigns. Comparing one literal made a deliberate re-assignment a code edit.
+    orchestrator = data["agents"]["solocode-orchestrator"]["model"]
+    assert orchestrator.startswith("opencode-go/deepseek-"), (
+        f"the orchestrator runs {orchestrator!r}, which is not on the DeepSeek lane"
     )
     # Legacy `permission` object (Kilo's bundled OpenCode v1 rejects `permissions`).
     assert "permissions" not in data
