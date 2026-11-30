@@ -226,29 +226,24 @@ disable it. Bash is never gated; the orchestrator still runs its own verificatio
 
 Enforcement differs per engine:
 
-- **Kilo Code**: `.kilo/hooks/pre-tool-use/executor-mode.js` (same matcher, in every
-  `hooks.json` profile except `minimal`).
-- **OpenCode**: no hook layer, so the gate lives in the agent permission lists.
-  `.opencode/plugins/harness/index.js` registers an `agent.transform` that re-reads the
-  toggle and rewrites ONE permission entry on ONE agent, `GATED_AGENT`
-  (`solocode-orchestrator`, named in the plugin. Renaming that agent means updating that
-  constant). Permission lists resolve last-match-wins, so the tail entry is what the
-  runtime acts on. Every other agent is untouched in both states, deliberately: the
+- **Kilo Code**: `.kilo/hooks/pre-tool-use/executor-mode.js` blocks the tool call with
+  exit 2. `.gemini/antigravity/handoff/inbox/` and `.solocode/executor-mode` are exempt,
+  so a gated session can still hand off a plan and switch the gate off.
+- **OpenCode**: no hook layer, so `.opencode/plugins/harness/index.js` registers an
+  `agent.transform` that re-reads the toggle and appends a wildcard deny on ONE agent,
+  `GATED_AGENT` (`solocode-orchestrator`), then a short list of exact-file allows after
+  it. Renaming that agent means updating that constant. Permission lists resolve
+  last-match-wins, so the appended tail wins. Every other agent is untouched: the
   reviewers also declare `edit: * deny`, so "any denying agent" would unlock all of them.
-  The entry carries `harness: "executor-mode"` and is stripped before the next append, so
-  a reload never grows the list or mistakes its own decision for the agent's declaration.
-  `tools/opencode_delegate.py` still omits `--auto` for the orchestrator, so the split
-  holds without the plugin.
+  The appended entries carry `harness: "executor-mode"` and are stripped before the next
+  append, so a reload never grows the list. `tools/opencode_delegate.py` still omits
+  `--auto` for the orchestrator, so the split holds without the plugin. There is a
+  per-path exemption (`SMALL_EDIT_PATHS`) and no block message here.
 
-The two engines enforce it differently:
-
-- **Kilo** blocks the tool call: exit 2 with a reminder to verify delegated work instead of
-  trusting a worker's report. `.gemini/antigravity/handoff/inbox/` and
-  `.solocode/executor-mode` are exempt, so a gated session can still hand off a plan and
-  switch the gate off.
-- **OpenCode** has no per-path exemption and no block message: it rewrites one wildcard
-  permission entry, coarser than the agent's own list, because the orchestrator either
-  edits or it does not.
+A small-edit exception keeps the gate affordable. The plugin cannot express "one line",
+so the exception is a short list of exact file paths, appended as allows after the deny.
+Each is a prose file whose edits the gates still check, and none is a wildcard. It is
+listed in the plugin as `SMALL_EDIT_PATHS` and stays a human-reviewed list.
 
 Disable with `echo off > .solocode/executor-mode`. Accepted off-values: `off`, `0`,
 `disabled`, `false`, `no` (case-insensitive, trailing `# comment` ignored). Anything

@@ -14,6 +14,7 @@ four byte-identical. Skips cleanly without node.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -110,6 +111,17 @@ const returned = plugin.setup({})
 process.stdout.write(JSON.stringify({ type: typeof returned }))
 """
 
+# Calls the plugin's exported escape guard directly, the way the transform does.
+# A test must not rewrite the module constant, so the poisoned list goes through
+# this helper instead of through the file.
+SAFE_PATHS_JS = """
+import { pathToFileURL } from "node:url"
+
+const [indexJs, pathsJson] = process.argv.slice(2)
+const plugin = await import(pathToFileURL(indexJs).href)
+process.stdout.write(JSON.stringify(plugin.safeSmallEditPaths(JSON.parse(pathsJson))))
+"""
+
 
 def _require_node() -> None:
     if shutil.which("node") is None:
@@ -117,12 +129,19 @@ def _require_node() -> None:
 
 
 def _matches(pattern: str, resource: str) -> bool:
-    """The subset of the runtime's resource matching these fakes use."""
-    if pattern == "*":
-        return True
-    if pattern.startswith("*."):
-        return resource.endswith(pattern[1:])
-    return pattern == resource
+    """The runtime's resource matcher, reproduced from opencode.exe.
+
+    Metacharacters are escaped, then "*" and "?" become wildcards; the result is
+    anchored and slash-normalised. "." still matches "/", which is why a "docs/**"
+    pattern reaches docs/../tools/x.py instead of staying inside docs.
+    """
+    path = resource.replace("\\", "/")
+    regex = pattern.replace("\\", "/")
+    regex = re.sub(r"[.+^${}()|[\]\\]", lambda match: "\\" + match.group(0), regex)
+    regex = regex.replace("*", ".*").replace("?", ".")
+    if regex.endswith(" .*"):
+        regex = regex[:-3] + "( .*)?"
+    return re.match("^" + regex + "$", path, re.IGNORECASE | re.DOTALL) is not None
 
 
 def _effect(permissions: list[dict], resource: str = "*") -> str:
@@ -144,6 +163,11 @@ def _appended(effect: str) -> dict:
         "effect": effect,
         "harness": "executor-mode",
     }
+
+
+def _marked(permissions: list[dict]) -> list[dict]:
+    """The entries this plugin appended, in append order."""
+    return [entry for entry in permissions if entry.get("harness") == "executor-mode"]
 
 
 def _run(
@@ -186,6 +210,30 @@ def _run_once(
     return _run(tmp_path, [state], originals)[-1]
 
 
+def _safe_paths(tmp_path: Path, paths: list[str]) -> list[str]:
+    """Call the plugin's exported escape guard with a candidate list."""
+    _require_node()
+    script = tmp_path / "safe_paths.mjs"
+    script.write_text(SAFE_PATHS_JS, encoding="utf-8")
+    proc = subprocess.run(  # noqa: S603 — fixed argv, node on PATH, no shell
+        ["node", str(script), str(PLUGIN), json.dumps(paths)],
+        capture_output=True,
+        text=True,
+        cwd=str(tmp_path),
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
+
+
+def _configured_small_edit_paths() -> list[str]:
+    """The literal SMALL_EDIT_PATHS from the plugin source, which is not exported."""
+    text = PLUGIN.read_text(encoding="utf-8")
+    block = re.search(r"const SMALL_EDIT_PATHS = \[(.*?)\]", text, re.DOTALL)
+    assert block is not None, "SMALL_EDIT_PATHS not found"
+    return re.findall(r'"([^"]*)"', block.group(1))
+
+
 # ── Static guards ────────────────────────────────────────────────────────
 
 
@@ -225,7 +273,7 @@ def test_absent_toggle_keeps_the_gate_on(tmp_path):
     """No file means ON, so the named agent must stay denied."""
     agents = _run_once(tmp_path)
     assert _effect(agents[GATED_AGENT]) == "deny"
-    assert agents[GATED_AGENT][-1] == _appended("deny")
+    assert _marked(agents[GATED_AGENT])[0] == _appended("deny")
 
 
 def test_off_toggle_grants_write_where_config_denied(tmp_path):
@@ -258,10 +306,10 @@ def test_unreadable_or_empty_toggle_fails_closed(tmp_path):
 def test_off_values_are_exactly_the_documented_set(tmp_path, state, is_off):
     agents = _run_once(tmp_path / state, state)
     if is_off:
-        assert agents[GATED_AGENT][-1] == _appended("allow")
+        assert _marked(agents[GATED_AGENT])[0] == _appended("allow")
         assert _effect(agents[GATED_AGENT]) == "allow"
     else:
-        assert agents[GATED_AGENT][-1] == _appended("deny")
+        assert _marked(agents[GATED_AGENT])[0] == _appended("deny")
         assert _effect(agents[GATED_AGENT]) == "deny"
 
 
@@ -278,7 +326,7 @@ def test_workers_and_reviewers_are_untouched_when_the_gate_is_on(tmp_path):
 def test_orchestrator_is_denied_when_the_gate_is_on(tmp_path):
     agents = _run_once(tmp_path, "on")
     assert _effect(agents[GATED_AGENT]) == "deny"
-    assert agents[GATED_AGENT][-1] == _appended("deny")
+    assert _marked(agents[GATED_AGENT])[0] == _appended("deny")
 
 
 def test_last_match_wins(tmp_path):
@@ -286,7 +334,7 @@ def test_last_match_wins(tmp_path):
     for name, state, intent in (("on", None, "deny"), ("off", "off", "allow")):
         agents = _run_once(tmp_path / name, state)
         touched = agents[GATED_AGENT]
-        assert touched[-1]["effect"] == intent, touched
+        assert _marked(touched)[0]["effect"] == intent, touched
         assert _effect(touched) == intent
 
 
@@ -335,6 +383,76 @@ def test_on_denies_even_when_the_agent_declares_a_narrow_allow(tmp_path):
     agents = _run_once(tmp_path, "on", narrow)
     assert _effect(agents[GATED_AGENT], "x.md") == "deny"
     assert agents[GATED_AGENT][:2] == narrow[GATED_AGENT]
+
+
+# ── Executor mode: the small-edit exception ───────────────────────────────
+
+
+def test_small_edit_allow_is_an_exact_file_not_a_directory_wildcard(tmp_path):
+    """Only the listed prose files pass; a sibling in docs/ stays denied."""
+    agents = _run_once(tmp_path, "on")
+    permissions = agents[GATED_AGENT]
+    assert _configured_small_edit_paths() == [
+        "docs/how-harness-works.md",
+        "docs/code-review-checklist.md",
+    ]
+    for path in _configured_small_edit_paths():
+        assert _effect(permissions, path) == "allow", path
+    assert _effect(permissions, "docs/some-other-file.md") == "deny"
+    assert _effect(permissions, "docs/requirements/model-role-assignment.md") == "deny"
+
+
+def test_traversal_path_is_not_allowed(tmp_path):
+    """A configured entry must not match docs/../tools/x.py in the runtime matcher.
+
+    The literal entries are checked as well as the resolved list: the escape guard
+    would drop a wildcard at load time, so the resolved list alone cannot show that
+    the entry itself reaches outside docs/.
+    """
+    agents = _run_once(tmp_path, "on")
+    target = "docs/../tools/free_delegate.py"
+    assert _effect(agents[GATED_AGENT], target) == "deny"
+    for entry in _configured_small_edit_paths():
+        assert not _matches(entry, target), entry
+
+
+def test_small_edit_paths_are_not_appended_when_the_gate_is_off(tmp_path):
+    """Off needs no exception, so only the wildcard allow is appended."""
+    agents = _run_once(tmp_path, "off")
+    assert _marked(agents[GATED_AGENT]) == [_appended("allow")]
+
+
+def test_safe_small_edit_paths_rejects_every_escape_shape(tmp_path):
+    """Only an exact relative file path with a directory survives the guard."""
+    paths = [
+        "docs/a.md",
+        "docs/./a.md",
+        "docs/a.md ",
+        "docs/*.md",
+        "docs/a?.md",
+        "C:/x",
+        "docs/..",
+        "docs\\a/b.md",
+        "docs/",
+        "*",
+        "**",
+        "?",
+        "",
+        "C:\\x",
+        "/abs.md",
+        "../out.md",
+        "a/../b.md",
+        "bare.md",
+        "docs\\a.md",
+    ]
+    assert _safe_paths(tmp_path, paths) == ["docs/a.md"]
+
+
+def test_safe_small_edit_paths_keeps_the_real_config(tmp_path):
+    """A future edit that silently drops a configured path must fail here."""
+    configured = _configured_small_edit_paths()
+    assert configured, "SMALL_EDIT_PATHS is empty"
+    assert _safe_paths(tmp_path, configured) == configured
 
 
 def test_setup_never_throws(tmp_path):

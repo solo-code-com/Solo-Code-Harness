@@ -60,10 +60,10 @@ call `Edit`/`Write`/`MultiEdit`. Default is ON, and a missing or unreadable file
 it on, so a fresh clone fails closed. Kilo Code enforces it with
 `.kilo/hooks/pre-tool-use/executor-mode.js`. OpenCode has no hook layer, so
 `.opencode/plugins/harness/index.js` reads the same file through an `agent.transform` and
-rewrites one permission entry on one named agent, the orchestrator. The other agents are
-untouched in both states, because the reviewers also declare `edit: deny` and the gate
-must not unlock them. Bash is never gated, so the orchestrator still runs its own
-verification.
+appends a wildcard `edit` entry to one named agent, the orchestrator, plus a short list of
+exact-file allows for prose under `SMALL_EDIT_PATHS`. The other agents are untouched in
+both states, because the reviewers also declare `edit: deny` and the gate must not unlock
+them. Bash is never gated, so the orchestrator still runs its own verification.
 
 The second applies to a worker. A wrapper that can write captures the tree first and
 prints a snapshot id. `tools/restore.py apply <id> --yes` restores every file byte for

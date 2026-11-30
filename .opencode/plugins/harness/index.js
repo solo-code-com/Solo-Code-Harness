@@ -15,9 +15,10 @@
 // them all. Absent, unreadable or empty is ON (fail closed, so a fresh clone or
 // a deleted toggle cannot silently disable the gate); exactly off, 0, disabled,
 // false or no (case-insensitive, a trailing "# comment" stripped) turns it off.
-// Permission lists resolve last-match-wins, which is why appending one
+// Permission lists resolve last-match-wins, which is why appending a wildcard
 // { action: "edit", resource: "*", effect } entry to the tail overrides the
-// declaration the orchestrator file put before it.
+// declaration the orchestrator file put before it. A short, explicit allow list
+// appended after that wildcard is the one exception: the small-edit paths below.
 
 import { execFileSync } from "node:child_process"
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
@@ -58,6 +59,52 @@ const OFF_VALUES = new Set(["off", "0", "disabled", "false", "no"])
 // documents that requirement.
 const GATED_AGENT = "solocode-orchestrator"
 
+// Exact paths the orchestrator may still edit while the gate is on. Kept as an
+// explicit list, not a glob: a wildcard here is a hole, and a path that is not
+// listed stays denied. Every entry is one prose file whose edits the gates still
+// check, so the exception stays as narrow as the reason given for it. Add a line
+// only for a file whose change is mechanical and covered by a test. A path that
+// is later deleted simply matches nothing; that is not an error, so no existence
+// check is done here.
+const SMALL_EDIT_PATHS = [
+  "docs/how-harness-works.md",
+  "docs/code-review-checklist.md",
+]
+
+// Exported so the escape guard can be tested without rewriting this module. The
+// list is exact paths, so a wildcard, a drive letter, a traversal segment or a
+// bare filename is a config mistake and is dropped rather than trusted: "*" and
+// "?" become runtime wildcards, "C:\\x" normalises to "C:/x", and an entry with
+// no "/" would match that filename anywhere in the tree.
+//
+// Several guards below overlap on purpose: "*" is caught by both
+// !path.includes("*") and path.includes("/"), and "C:\\x" by both the backslash
+// rule and the drive rule. The overlap is deliberate because the list is
+// hand-edited, so an edit that removes one guard must not silently open a shape
+// the other guard was never meant to cover alone.
+export function safeSmallEditPaths(paths) {
+  return paths.filter(
+    (path) =>
+      typeof path === "string" &&
+      path.length > 0 &&
+      !path.includes("..") &&
+      !path.includes("\\") &&
+      !path.includes("*") &&
+      !path.includes("?") &&
+      !path.startsWith("/") &&
+      !/^[A-Za-z]:/.test(path) &&
+      // A redundant "." segment or stray whitespace would make the entry match
+      // nothing at runtime, so it is rejected as a config mistake instead of
+      // becoming a rule that silently does not apply.
+      !path.includes("./") &&
+      path.trim() === path &&
+      path.includes("/") &&
+      // A trailing slash names a directory, not a file: it would grant a whole
+      // subtree through what is supposed to be an exact-file list.
+      !path.endsWith("/"),
+  )
+}
+
 // Marks an entry this plugin appended. The runtime resolves a permission list
 // with findLast((entry) => entry.action === action && entry.resource matches)
 // and reads entry.effect, so it never consults any other key: the extra property
@@ -96,15 +143,20 @@ export function applyExecutorMode(ctx) {
   // from inspecting the current tail: a previous decision must never be read
   // back as the agent's declaration.
   //
-  // No per-path exemption here, unlike the Kilo hook: this gate only exists in
-  // the agent config, so the blocked write is the edit itself and the remedy is
-  // the shell command that writes the toggle -- shell is never gated. Kilo
-  // needed its exemption because a blocked write could never flip the toggle
-  // from inside a session.
+  // The only per-path exemption is SMALL_EDIT_PATHS, and it is deliberately
+  // small: shell is never gated, so flipping the toggle never needs an edit
+  // exemption here. Kilo's hook needed one because a blocked write could never
+  // flip its own toggle from inside a session.
   ctx.agent.transform((handle) => {
     try {
       const enabled = executorModeEnabled(directory)
       const effect = enabled ? "deny" : "allow"
+      // Filtered once per run, not per agent: an unsafe entry is dropped and
+      // logged so a later edit to the constant cannot become a path escape.
+      const smallEditPaths = safeSmallEditPaths(SMALL_EDIT_PATHS)
+      if (smallEditPaths.length !== SMALL_EDIT_PATHS.length) {
+        note(directory, "executor-mode: dropped unsafe small-edit path(s)")
+      }
       const ids = agentIds(handle)
       if (ids.length === 0) {
         note(directory, "executor-mode: agent list empty or unnamed, nothing to gate")
@@ -128,14 +180,18 @@ export function applyExecutorMode(ctx) {
             // are never read or rewritten, so each run starts from the agent
             // file rather than from a previous decision and the list never grows.
             const declared = permissions.filter((entry) => entry?.harness !== GATE_MARKER)
-            // A single wildcard entry, deliberately coarser than the agent's own
-            // list, because the orchestrator is either allowed to edit or it is
-            // not. Narrow declared rules stay untouched underneath and simply
-            // lose to this tail entry under last-match-wins.
-            agent.permissions = [
-              ...declared,
-              { action: "edit", resource: "*", effect, harness: GATE_MARKER },
-            ]
+            // The wildcard is deliberately coarser than the agent's own list:
+            // while ON the orchestrator is otherwise not allowed to edit at all.
+            // Narrow declared rules stay untouched underneath and lose to it under
+            // last-match-wins. The small-edit allows follow it, so only those paths
+            // survive the deny; when OFF they are not appended at all.
+            const appended = [{ action: "edit", resource: "*", effect, harness: GATE_MARKER }]
+            if (enabled) {
+              for (const resource of smallEditPaths) {
+                appended.push({ action: "edit", resource, effect: "allow", harness: GATE_MARKER })
+              }
+            }
+            agent.permissions = [...declared, ...appended]
             return agent
           })
           note(directory, `executor-mode ${enabled ? "on" : "off"}: ${GATED_AGENT} edit ${effect}`)
