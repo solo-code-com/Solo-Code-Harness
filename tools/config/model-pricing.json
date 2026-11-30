@@ -1,5 +1,5 @@
 {
-  "_comment": "Static model catalogue for the FreeModel arms (Claude Code, Codex) and Gemini. NOT generated from the provider: measured 2026-11-29, GET https://api.freemodel.dev/v1/models returns 5 gpt ids and omits gpt-6.2-sol and gpt-6.2-astra, both of which answer a live request. The CLI's own model picker lists 8, and that list is the source of truth here. A provider that serves a model discovery does not report is exactly why this file exists: .solocode/free_arm/models.json is a probe cache and must not be used to validate dispatch.json. Update this file when the provider's picker changes, and say the date you read it.",
+  "_comment": "Static model catalogue for the FreeModel arms (Claude Code, Codex) and Gemini. Maintained by hand, NOT generated from the provider: measured 2026-11-29, GET https://api.freemodel.dev/v1/models returns 5 gpt ids and omits several ids that still answer. `codex debug models` is a catalogue compiled into the CLI -- it answers even with an invalid key, so it does not prove the gateway serves a given id. The gateway substitutes silently: an id it does not serve is answered by gpt-6-sol (measured 2026-11-30 for gpt-6.2-sol, gpt-6.2-astra, gpt-5.6-sol, gpt-5.6-terra and gpt-5.6-luna), so a probe \"kind\" of \"ok\" does not prove the requested model ran. Ids marked \"served\": \"self\" below were verified to answer as themselves on 2026-11-30. .solocode/free_arm/models.json is a probe cache and must not be used to validate dispatch.json. Update this file when a model is re-measured, and say the date you read it.",
   "unit": "USD per 1M tokens",
   "sources": {
     "openai": "the Codex CLI model picker, transcribed 2026-11-29",
@@ -19,7 +19,8 @@
       "description": "Fast, go-to model for coding and everyday work",
       "input": 2.0,
       "cached_input": 0.1,
-      "output": 10.0
+      "output": 10.0,
+      "served": "substituted: gpt-6-sol"
     },
     "gpt-6.2-astra": {
       "family": "chatgpt",
@@ -28,7 +29,8 @@
       "description": "Most capable model for complex coding and professional work",
       "input": 8.0,
       "cached_input": 0.4,
-      "output": 40.0
+      "output": 40.0,
+      "served": "substituted: gpt-6-sol"
     },
     "gpt-6.1-terra": {
       "family": "chatgpt",
@@ -37,7 +39,8 @@
       "description": "Efficient; excels at visual understanding and computer use",
       "input": 1.0,
       "cached_input": 0.05,
-      "output": 5.0
+      "output": 5.0,
+      "served": "self"
     },
     "gpt-6.1-sol": {
       "family": "chatgpt",
@@ -46,7 +49,8 @@
       "description": "Previous generation for coding and everyday work",
       "input": 2.0,
       "cached_input": 0.1,
-      "output": 10.0
+      "output": 10.0,
+      "served": "self"
     },
     "gpt-6-astra": {
       "family": "chatgpt",
@@ -55,7 +59,8 @@
       "description": "Previous generation most capable",
       "input": 10.0,
       "cached_input": 1.0,
-      "output": 50.0
+      "output": 50.0,
+      "served": "self"
     },
     "gpt-6-sol": {
       "family": "chatgpt",
@@ -64,7 +69,8 @@
       "description": "Legacy model for coding and everyday work",
       "input": 2.0,
       "cached_input": 0.2,
-      "output": 10.0
+      "output": 10.0,
+      "served": "self"
     },
     "gpt-6-luna": {
       "family": "chatgpt",
@@ -73,7 +79,8 @@
       "description": "Fast and affordable model for easier tasks",
       "input": 0.1,
       "cached_input": 0.01,
-      "output": 0.5
+      "output": 0.5,
+      "served": "self"
     },
     "gpt-5.6-sol": {
       "family": "chatgpt",
@@ -86,7 +93,30 @@
       "standard_input": 5.0,
       "standard_cached_input": 0.5,
       "standard_output": 30.0,
-      "promo_until": "2026-11-30"
+      "promo_until": "2026-11-30",
+      "served": "substituted: gpt-6-sol"
+    },
+    "gpt-5.6-terra": {
+      "family": "chatgpt",
+      "tier": "cheap",
+      "status": "legacy",
+      "description": "Legacy; measured only as a substituted alias",
+      "input": null,
+      "cached_input": null,
+      "output": null,
+      "served": "substituted: gpt-6-sol",
+      "price_note": "not published in this repo; measured only for served-model substitution"
+    },
+    "gpt-5.6-luna": {
+      "family": "chatgpt",
+      "tier": "cheap",
+      "status": "legacy",
+      "description": "Legacy; measured only as a substituted alias",
+      "input": null,
+      "cached_input": null,
+      "output": null,
+      "served": "substituted: gpt-6-luna",
+      "price_note": "not published in this repo; measured only for served-model substitution"
     },
     "claude-opus-5-5": {
       "family": "claude",

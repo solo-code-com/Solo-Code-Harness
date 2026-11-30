@@ -1159,11 +1159,11 @@ def test_every_classified_worker_rejects_another_vendors_model():
             "deepseek": "opencode-go/deepseek-v4.1-flash",
             "gemini": "gemini-4-hydrogen-high",
             "claude": "claude-opus-5-5",
-            "chatgpt": "gpt-6.2-astra",
+            "chatgpt": "gpt-6-astra",
         }[vendor]
         assert router._worker_lane_mismatch(worker, own) is False, worker
         assert router._worker_lane_mismatch(
-            worker, "gpt-6.2-sol" if vendor != "chatgpt" else "gemini-4-hydrogen-high"
+            worker, "gpt-6-astra" if vendor != "chatgpt" else "gemini-4-hydrogen-high"
         ), worker
 
 

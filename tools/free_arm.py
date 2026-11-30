@@ -108,6 +108,7 @@ def probe_openai(oa, key, model):
     t = time.time()
     text = ""
     kind = "ok"
+    served = None
     try:
         req = urllib.request.Request(
             f"{oa}/v1/responses",
@@ -132,6 +133,8 @@ def probe_openai(oa, key, model):
                 except ValueError:
                     continue
                 tp = j.get("type", "")
+                if tp == "response.created":
+                    served = (j.get("response") or {}).get("model")
                 if tp.endswith("output_text.delta"):
                     text += j.get("delta", "")
                 elif tp in ("response.completed", "response.done"):
@@ -142,6 +145,8 @@ def probe_openai(oa, key, model):
                     )
                     break
         text = strip_zw(text).strip()
+        if kind == "ok" and served and served != model:
+            return "substituted", round(time.time() - t, 1), f"served {served}"[:60]
         return ("ok" if text else kind), round(time.time() - t, 1), text[:20]
     except urllib.error.HTTPError as e:
         return (

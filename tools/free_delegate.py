@@ -7,7 +7,7 @@ wrappers hold. Reads FREEMODEL_API from the nearest .env (walking up), so each
 project uses its own key and no machine-wide setup is needed.
 
   python tools/free_delegate.py "<brief>" --platform claude  --model claude-opus-5-5 --effort high
-  python tools/free_delegate.py "<brief>" --platform chatgpt --model gpt-6.2-sol --directory src --enforce-scope
+  python tools/free_delegate.py "<brief>" --platform chatgpt --model gpt-6.1-sol --directory src --enforce-scope
   python tools/free_delegate.py "<brief>" --platform claude --write --restore-on-failure
 
 Behaviour:
@@ -17,7 +17,7 @@ Behaviour:
     `-s read-only` otherwise. `-a never` is what stops the headless approval
     rejection that killed earlier arm runs.
   * The zero-width characters Claude emits are stripped before the result prints.
-  * A provider overload (429/502/503/504/timeout) is retried with backoff, then the
+  * A provider overload (429/502/503/504) is retried with backoff, then the
     next id in --fallback is tried, so one dead model does not fail the run.
   * A writing run snapshots the directory first (restore.py) and prints the id;
     --restore-on-failure puts every file under that directory back byte for byte.
@@ -55,10 +55,9 @@ OVERLOAD_HINTS = (
     "503",
     "504",
     "524",
-    "timed out",
-    "timeout",
     "reconnecting",
 )
+TIMEOUT_HINTS = ("timed out", "timeout", "deadline exceeded")
 
 
 def strip_zw(text: str) -> str:
@@ -105,6 +104,36 @@ def _stderr(message: str) -> None:
     sys.stderr.flush()
 
 
+EVIDENCE_MAX_LINES = 40
+EVIDENCE_MAX_CHARS = 4000
+EVIDENCE_PREFIX = "  | "
+
+
+def _bounded_evidence(text: str) -> str:
+    """Tail of a captured stream, bounded by lines and characters.
+
+    Keeps the END of the text, never post-slices: a verdict line is the last
+    thing a failing child prints, so truncating from the front keeps it.
+    """
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    budget = EVIDENCE_MAX_CHARS
+    kept: list[str] = []
+    for line in reversed(lines):
+        if len(kept) >= EVIDENCE_MAX_LINES:
+            break
+        candidate = f"{EVIDENCE_PREFIX}{line}"
+        if len(candidate) > budget:
+            if budget > 0:
+                kept.append(candidate[-budget:])
+            break
+        kept.append(candidate)
+        # One char more than the line, for the newline that will rejoin them.
+        budget -= len(candidate) + 1
+    return "\n".join(reversed(kept))
+
+
 def find_env_file(start: Path) -> Path | None:
     """Nearest .env walking up from `start`, so a project ships its own key."""
     directory = start.resolve()
@@ -134,10 +163,12 @@ def read_env(path: Path) -> dict[str, str]:
 
 
 def classify_failure(text: str) -> str:
-    """Name a provider failure: overloaded, denied, or error."""
+    """Name a provider failure: overloaded, denied, timeout, or error."""
     low = (text or "").lower()
     if "user not found" in low or "unauthorized" in low or "invalid api key" in low:
         return "denied"
+    if any(hint in low for hint in TIMEOUT_HINTS):
+        return "timeout"
     if any(hint in low for hint in OVERLOAD_HINTS):
         return "overloaded"
     return "error"
@@ -359,8 +390,15 @@ def run_argv(
             stdin=subprocess.DEVNULL,
             check=False,
         )
-    except subprocess.TimeoutExpired:
-        return 124, "", "timed out"
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout or ""
+        err = exc.stderr or ""
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", errors="replace")
+        if isinstance(err, bytes):
+            err = err.decode("utf-8", errors="replace")
+        note = f"timed out after {timeout}s"
+        return 124, out, f"{err}\n{note}" if err else note
     except OSError as exc:
         return 127, "", str(exc)
     return proc.returncode, proc.stdout, proc.stderr
@@ -525,11 +563,19 @@ def delegate(args: argparse.Namespace) -> int:
         started = time.time()
         for model in model_chain(args.model, args.fallback):
             for attempt in range(1, args.retries + 2):
-                last_msg = directory / ".solocode-free-last-message.txt"
+                # Inside .solocode so git and the workspace snapshot both ignore it:
+                # a root-level scratch file looked like a scope violation to a
+                # concurrent arm and was staged by `git add -A`. The pid keeps two
+                # concurrent read-only runs (which take no lock) from unlinking
+                # each other's file.
+                last_msg = (
+                    directory / ".solocode" / f"free-last-message-{os.getpid()}.txt"
+                )
                 if args.platform == "claude":
                     argv = build_claude_argv(prefix, prompt, model, args.effort, write)
                 else:
                     with contextlib.suppress(OSError):
+                        last_msg.parent.mkdir(parents=True, exist_ok=True)
                         last_msg.unlink()
                     argv = build_codex_argv(
                         prefix, prompt, model, args.effort, directory, write, last_msg
@@ -544,8 +590,10 @@ def delegate(args: argparse.Namespace) -> int:
                         parsed = strip_zw(last_msg.read_text(encoding="utf-8")).strip()
                     if not parsed:
                         parsed = parse_codex_output(out)
-                    with contextlib.suppress(OSError):
-                        last_msg.unlink()
+                # Unconditional: a failed attempt must not leave the scratch file
+                # behind. Claude never sets -o, so the unlink is a no-op there.
+                with contextlib.suppress(OSError):
+                    last_msg.unlink()
                 ok = code == 0 and bool(parsed.strip())
                 attempts.append(
                     {
@@ -559,11 +607,21 @@ def delegate(args: argparse.Namespace) -> int:
                 if ok:
                     text, rc = parsed, 0
                     break
-                failure = classify_failure(out + "\n" + err)
+                if code == 124:
+                    failure = "timeout"
+                else:
+                    failure = classify_failure(out + "\n" + err)
                 _stderr(
                     f"free_delegate: {model} attempt {attempt} failed ({failure}, exit {code})"
                 )
-                if failure in ("denied", "error") and attempt >= 2:
+                for label, captured in (("stdout", out), ("stderr", err)):
+                    block = _bounded_evidence(captured)
+                    if block:
+                        _stderr(f"  --- {label} (tail) ---")
+                        _stderr(block)
+                if failure == "timeout" or (
+                    failure in ("denied", "error") and attempt >= 2
+                ):
                     break
                 time.sleep(min(2.0 * attempt, 6.0))
             if rc == 0:

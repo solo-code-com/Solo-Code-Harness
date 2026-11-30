@@ -13,7 +13,9 @@ Usage:
 
 from __future__ import annotations
 
+import ast
 import importlib.util
+import io
 import sys
 from pathlib import Path
 
@@ -207,3 +209,281 @@ def test_missing_validator_exits_non_zero() -> None:
 
     assert result["passed"] is False
     assert result["skipped"] is False
+
+
+def _evidence_lines(module, out: str) -> list[str]:
+    """The console lines that carry the failure-evidence prefix."""
+    return [
+        line for line in out.splitlines() if line.startswith(module.EVIDENCE_PREFIX)
+    ]
+
+
+def _evidence_block(out: str, stream: str = "stdout") -> str:
+    """The raw evidence block for one stream, label excluded.
+
+    Needed for an over-long line: the block keeps that line's END, so it no
+    longer starts with EVIDENCE_PREFIX and a prefix scan would miss it.
+    """
+    label = f"  --- {stream} (tail) ---\n"
+    if label not in out:
+        return ""
+    block = out.split(label, 1)[1]
+    for other in ("stdout", "stderr"):
+        marker = f"  --- {other} (tail) ---\n"
+        if marker in block:
+            block = block.split(marker, 1)[0]
+    return block
+
+
+def test_failing_command_prints_stdout_evidence(capsys) -> None:
+    """Pytest reports to stdout, and the gate printed only stderr, so a red
+    Pytest gate showed `FAILED` and nothing else. The stdout tail must reach
+    the console."""
+    module = _load_checklist()
+    result = module.run_check(
+        "Failing stdout",
+        [sys.executable, "-c", "print('boom-evidence'); raise SystemExit(1)"],
+    )
+    out = capsys.readouterr().out
+
+    assert result["passed"] is False
+    assert "boom-evidence" in out
+    # Labelled, so a reader knows which stream the tail came from.
+    assert "--- stdout (tail) ---" in out
+
+
+def test_passing_command_prints_no_evidence(capsys) -> None:
+    """A green check must stay quiet; evidence belongs to the failure path."""
+    module = _load_checklist()
+    result = module.run_check(
+        "Passing quiet", [sys.executable, "-c", "print('all good')"]
+    )
+    out = capsys.readouterr().out
+
+    assert result["passed"] is True
+    assert "all good" not in out
+    assert "--- stdout (tail) ---" not in out
+    assert _evidence_lines(module, out) == []
+
+
+def test_failure_dump_is_bounded(capsys) -> None:
+    """200 lines of tool output must not flood the gate: the dump is capped at
+    30 evidence lines, and it keeps the tail where the verdict sits."""
+    module = _load_checklist()
+    script = "for i in range(200):\n    print(f'line-{i}')\nraise SystemExit(1)"
+    module.run_check("Chatty", [sys.executable, "-c", script])
+    out = capsys.readouterr().out
+    evidence = _evidence_lines(module, out)
+
+    assert 0 < len(evidence) <= 30
+    assert "line-199" in out
+
+
+def test_failure_keeps_full_stdout_in_result(capsys) -> None:
+    """The bounded dump is a console concern only: the returned dict keeps the
+    untruncated stdout in `output`, as callers already expect."""
+    module = _load_checklist()
+    payload = "x" * 5000
+    script = f"print({payload!r})\nraise SystemExit(1)"
+    result = module.run_check("Long stdout", [sys.executable, "-c", script])
+    out = capsys.readouterr().out
+    block = _evidence_block(out)
+
+    assert result["output"] == payload + "\n"
+    # Non-vacuous: evidence must actually exist, and stay within the cap.
+    assert 0 < len(block.splitlines()) <= module.EVIDENCE_MAX_LINES
+    assert len(block.rstrip("\n")) <= module.EVIDENCE_MAX_CHARS
+
+
+def test_over_long_line_keeps_its_end(capsys) -> None:
+    """A single line longer than the character budget must keep its END, not its
+    head: the verdict sits at the end. The whole block, prefix included, stays
+    within EVIDENCE_MAX_CHARS."""
+    module = _load_checklist()
+    script = "print('x' * 4992 + 'ENDMARK')\nraise SystemExit(1)"
+    module.run_check("One long line", [sys.executable, "-c", script])
+    out = capsys.readouterr().out
+    block = _evidence_block(out)
+
+    assert "ENDMARK" in block
+    assert len(block.rstrip("\n")) <= module.EVIDENCE_MAX_CHARS
+
+
+def test_failing_command_prints_stderr_evidence(capsys) -> None:
+    """stderr is a separate stream; the gate must label and show its tail too."""
+    module = _load_checklist()
+    writes_to_stderr = (
+        "import sys; print('stderr-evidence', file=sys.stderr); raise SystemExit(1)"
+    )
+    module.run_check("Failing stderr", [sys.executable, "-c", writes_to_stderr])
+    out = capsys.readouterr().out
+
+    assert "--- stderr (tail) ---" in out
+    assert "stderr-evidence" in out
+
+
+def _main_called_names(source: str | None = None) -> set[str]:
+    """Every function/method name called inside main()'s body."""
+    text = source if source is not None else CHECKLIST.read_text(encoding="utf-8")
+    tree = ast.parse(text)
+    main = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "main"
+    )
+    names: set[str] = set()
+    for node in ast.walk(main):
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name):
+                names.add(func.id)
+            elif isinstance(func, ast.Attribute):
+                names.add(func.attr)
+    return names
+
+
+def test_checklist_runs_the_documented_gates() -> None:
+    """Two documented gates were never wired into main(), so they could not fail.
+
+    Text is not evidence: each gate name also appears where its helper is
+    defined, so `name in source` passed after the wiring was deleted. The call
+    must be reached from main()'s body instead.
+    """
+    called = _main_called_names()
+
+    assert {
+        "no_skips_check",
+        "harness_fingerprint_check",
+        "boundary_audit_check",
+        "coverage_ratchet_check",
+        "schema_validation_check",
+    } <= called
+
+    # The inline gates pass their label to run_check as an argument, so the
+    # label is not itself a called name.
+    assert "run_check" in called
+    source = CHECKLIST.read_text(encoding="utf-8")
+    assert "Secret Scan" in source
+    assert "Pytest" in source
+
+    # Making the call is not enough: a result nobody appends is printed nowhere
+    # and can never fail the summary. A bare count would break on every gate
+    # added or removed, so this asks only that the collection still exists
+    # (measured 7 today).
+    assert source.count("results.append") >= 5
+
+
+def test_gate_parser_detects_a_missing_call() -> None:
+    """Pins the parser: the same extraction must lose a gate that is not wired.
+
+    The fixture is synthetic on purpose. Reading the live file would make this
+    test go red for the wrong reason while checklist.py is being mutated, and
+    then it could no longer tell a broken parser from a broken gate.
+    """
+    source = (
+        "def main():\n"
+        "    skips_result = no_skips_check(project_path)\n"
+        "    return skips_result\n"
+    )
+    mutated = "\n".join(
+        line
+        for line in source.splitlines()
+        if "no_skips_check(project_path)" not in line
+    )
+
+    assert "no_skips_check" in _main_called_names(source)
+    assert "no_skips_check" not in _main_called_names(mutated)
+    # Negative control for the collected-result check above: a fixture with no
+    # results.append proves that assertion can fail, rather than always passing.
+    assert "results.append" not in mutated
+
+
+def test_failure_evidence_does_not_crash_on_an_ascii_console(monkeypatch) -> None:
+    """A cp1252 console raised UnicodeEncodeError on a check mark in the
+    evidence, so the gate died before it could print its summary. Undecodable
+    characters degrade; they must not take the run down."""
+    module = _load_checklist()
+
+    class AsciiOnly:
+        encoding = "ascii"
+
+        def write(self, text):
+            text.encode("ascii")
+            return len(text)
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(sys, "stdout", AsciiOnly())
+    module._print_failure_evidence("has \u2713 in it", "")
+
+    # And a console that can encode it still receives the text: degrading is
+    # not silencing.
+    captured = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", captured)
+    module._print_failure_evidence("has \u2713 in it", "")
+    assert "has \u2713 in it" in captured.getvalue()
+
+
+def test_no_skips_check_skips_a_project_without_the_script(tmp_path, capsys) -> None:
+    """A project that never opted into the policy is not failed by it."""
+    module = _load_checklist()
+    assert module.no_skips_check(tmp_path) is None
+    assert "skipping No-Skips Policy" in capsys.readouterr().out
+
+
+def test_no_skips_check_fails_on_an_unjustified_skip(tmp_path) -> None:
+    """Proves the gate inspects a tree rather than always passing."""
+    module = _load_checklist()
+    scripts = tmp_path / ".github" / "scripts"
+    scripts.mkdir(parents=True)
+    (scripts / "check_skips.py").write_text(
+        (ROOT / ".github" / "scripts" / "check_skips.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    # Split so the repo's own no-skips scan does not flag this fixture file.
+    marker = "@pytest.mark." + "skip"
+    (tools / "test_x.py").write_text(
+        f"import pytest\n\n\n{marker}\ndef test_x():\n    assert True\n",
+        encoding="utf-8",
+    )
+
+    result = module.no_skips_check(tmp_path)
+
+    assert result is not None
+    assert result["passed"] is False
+
+
+def test_harness_fingerprint_check_returns_none_without_a_lock(
+    tmp_path, capsys
+) -> None:
+    """A non-root checkout has no lock to compare and must not be failed."""
+    module = _load_checklist()
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "garden.py").write_text("", encoding="utf-8")
+    assert module.harness_fingerprint_check(tmp_path) is None
+    assert "skipping Harness Fingerprint" in capsys.readouterr().out
+
+
+def test_harness_fingerprint_check_detects_drift(tmp_path) -> None:
+    """A stub garden is enough: copying the real one would be slow, not clearer.
+
+    The `__init__.py` matters: without it the repo's regular `tools` package
+    wins the import and the stub is never loaded.
+    """
+    module = _load_checklist()
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "__init__.py").write_text("", encoding="utf-8")
+    (tools / "garden.py").write_text(
+        "def check_harness_fingerprint(root):\n    return ['lock_stale: drift']\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".harness.lock").write_text("", encoding="utf-8")
+
+    result = module.harness_fingerprint_check(tmp_path)
+
+    assert result is not None
+    assert result["passed"] is False

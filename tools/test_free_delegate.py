@@ -354,3 +354,243 @@ def test_ignored_fence_is_refused(tmp_path, monkeypatch, capsys):
     )
     assert rc == 2
     assert "snapshot-ignored" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("timed out", "timeout"),
+        ("deadline exceeded", "timeout"),
+        ("timeout", "timeout"),
+        ("HTTP 503", "overloaded"),
+        ("Reconnecting... 1/5", "overloaded"),
+    ],
+)
+def test_classify_failure_timeout_is_its_own_kind(text, expected):
+    """A timeout must not be reported as an overload.
+
+    Measured incident: a wrapper printed "overloaded, exit 124" for a run that
+    had only exhausted its own timeout, so the retry policy went straight back to
+    the same dead model. The timeout hints are checked before OVERLOAD_HINTS for
+    that reason, which is why "HTTP 503" and "Reconnecting..." must still read as
+    overloaded.
+    """
+    assert fd.classify_failure(text) == expected
+
+
+def test_run_argv_keeps_partial_streams_on_timeout(monkeypatch):
+    """A timed-out run keeps what the child printed, with the reason appended.
+
+    TimeoutExpired exposes `.stdout`/`.stderr` and takes them as `output=`/
+    `stderr=`; both halves of a timed-out attempt used to be discarded.
+    """
+
+    def timeout_run(*_args, **_kwargs):
+        raise fd.subprocess.TimeoutExpired(
+            cmd=["cli"], timeout=2, output="PART", stderr="ERRPART"
+        )
+
+    monkeypatch.setattr(fd.subprocess, "run", timeout_run)
+    code, out, err = fd.run_argv(["cli"], Path("."), 2)
+    assert (code, out, err) == (124, "PART", "ERRPART\ntimed out after 2s")
+    assert fd.classify_failure(err) == "timeout"
+
+    def timeout_run_no_stderr(*_args, **_kwargs):
+        raise fd.subprocess.TimeoutExpired(cmd=["cli"], timeout=2, output="PART")
+
+    # With no stderr, the note stands alone rather than after a blank line.
+    monkeypatch.setattr(fd.subprocess, "run", timeout_run_no_stderr)
+    code, out, err = fd.run_argv(["cli"], Path("."), 2)
+    assert (code, out) == (124, "PART")
+    assert err == "timed out after 2s"
+
+
+def test_bounded_evidence_keeps_the_tail():
+    """Evidence is a bounded tail: the verdict line is the last thing printed."""
+    many = "\n".join(f"line-{index}" for index in range(200))
+    block = fd._bounded_evidence(many)
+    lines = block.splitlines()
+    assert len(lines) <= fd.EVIDENCE_MAX_LINES
+    assert lines[-1].endswith("line-199")
+    assert all(line.startswith(fd.EVIDENCE_PREFIX) for line in lines)
+
+    long_line = fd._bounded_evidence("A" * 5000)
+    assert len(long_line) <= fd.EVIDENCE_MAX_CHARS
+    assert long_line.endswith("A")
+
+    assert fd._bounded_evidence("   \n\n ") == ""
+    assert fd._bounded_evidence("") == ""
+
+
+def _delegate_args(**overrides):
+    argv = ["brief", "--platform", "claude", "--model", "m", "--directory", "."]
+    args = fd.build_parser().parse_args(argv)
+    for key, value in overrides.items():
+        setattr(args, key, value)
+    return args
+
+
+def test_failed_attempt_prints_bounded_evidence(tmp_path, monkeypatch, capsys):
+    """A failed attempt dumps both streams; a passing one prints nothing extra."""
+    env_file = tmp_path / ".env"
+    env_file.write_text("FREEMODEL_API=fe_test\n", encoding="utf-8")
+    monkeypatch.setattr(fd, "find_env_file", lambda start: env_file)
+    monkeypatch.setattr(fd, "resolve_binary", lambda *a, **k: [sys.executable])
+    monkeypatch.setattr(fd, "snapshot_root", lambda: {})
+    monkeypatch.setattr(fd, "log_session", lambda *a, **k: None)
+    monkeypatch.setattr(fd, "log_run", lambda *a, **k: None)
+    monkeypatch.setattr(fd.time, "sleep", lambda *_a: None)
+
+    def failing_run(*_args, **_kwargs):
+        return 1, "OUT_MARK", "ERR_MARK"
+
+    monkeypatch.setattr(fd, "run_argv", failing_run)
+    assert fd.delegate(_delegate_args()) == fd.PROVIDER_EXIT_CODE
+    err = capsys.readouterr().err
+    assert "OUT_MARK" in err
+    assert "ERR_MARK" in err
+    assert "--- stdout (tail) ---" in err
+    assert "--- stderr (tail) ---" in err
+
+    def passing_run(*_args, **_kwargs):
+        return 0, "fine", ""
+
+    monkeypatch.setattr(fd, "run_argv", passing_run)
+    assert fd.delegate(_delegate_args()) == 0
+    err = capsys.readouterr().err
+    assert "--- stdout (tail) ---" not in err
+    assert "--- stderr (tail) ---" not in err
+
+
+def test_timeout_is_not_retried_on_the_same_model(tmp_path, monkeypatch):
+    """A timeout stops the per-model loop; an overload keeps spending attempts."""
+    env_file = tmp_path / ".env"
+    env_file.write_text("FREEMODEL_API=fe_test\n", encoding="utf-8")
+    monkeypatch.setattr(fd, "find_env_file", lambda start: env_file)
+    monkeypatch.setattr(fd, "resolve_binary", lambda *a, **k: [sys.executable])
+    monkeypatch.setattr(fd, "snapshot_root", lambda: {})
+    monkeypatch.setattr(fd, "log_session", lambda *a, **k: None)
+    monkeypatch.setattr(fd, "log_run", lambda *a, **k: None)
+    monkeypatch.setattr(fd.time, "sleep", lambda *_a: None)
+
+    timeout_calls = []
+
+    def timeout_run(*_args, **_kwargs):
+        timeout_calls.append(1)
+        return 124, "OUT_MARK", "timed out after 5s"
+
+    monkeypatch.setattr(fd, "run_argv", timeout_run)
+    fd.delegate(_delegate_args(retries=2))
+    assert len(timeout_calls) == 1
+
+    overload_calls = []
+
+    def overloaded_run(*_args, **_kwargs):
+        overload_calls.append(1)
+        return 1, "HTTP 503", "rate limit"
+
+    monkeypatch.setattr(fd, "run_argv", overloaded_run)
+    fd.delegate(_delegate_args(retries=2))
+    # retries=2 allows 3 attempts; "overloaded" is not in the break tuple, so it
+    # spends all of them, unlike the timeout above which stops at the first.
+    assert len(overload_calls) == 3
+
+
+def test_exit_124_is_a_timeout_even_if_stdout_says_overloaded(tmp_path, monkeypatch):
+    """Text alone mislabels the clock: a 503 that prints "timeout" on stdout.
+
+    The runner's own timeout is exit 124, so the exit code decides before any
+    hint scan, and the attempt is not retried on the same model.
+    """
+    env_file = tmp_path / ".env"
+    env_file.write_text("FREEMODEL_API=fe_test\n", encoding="utf-8")
+    monkeypatch.setattr(fd, "find_env_file", lambda start: env_file)
+    monkeypatch.setattr(fd, "resolve_binary", lambda *a, **k: [sys.executable])
+    monkeypatch.setattr(fd, "snapshot_root", lambda: {})
+    monkeypatch.setattr(fd, "log_session", lambda *a, **k: None)
+    monkeypatch.setattr(fd, "log_run", lambda *a, **k: None)
+    monkeypatch.setattr(fd.time, "sleep", lambda *_a: None)
+
+    calls = []
+
+    def overloaded_text_run(*_args, **_kwargs):
+        calls.append(1)
+        return 124, "503 Service Unavailable", "overloaded"
+
+    monkeypatch.setattr(fd, "run_argv", overloaded_text_run)
+    fd.delegate(_delegate_args(retries=2))
+
+    # Only one attempt: the exit code, not the "overloaded" text, chose the kind.
+    assert len(calls) == 1
+
+
+def test_scratch_file_is_written_under_dot_solocode(tmp_path, monkeypatch):
+    """Codex -o lands in .solocode/, and the file is gone once the run returns."""
+    env_file = tmp_path / ".env"
+    env_file.write_text("FREEMODEL_API=fe_test\n", encoding="utf-8")
+    monkeypatch.setattr(fd, "find_env_file", lambda start: env_file)
+    monkeypatch.setattr(fd, "resolve_binary", lambda *a, **k: [sys.executable])
+    monkeypatch.setattr(fd, "log_session", lambda *a, **k: None)
+    monkeypatch.setattr(fd, "log_run", lambda *a, **k: None)
+
+    captured = []
+    parent_existed_before_write = []
+
+    def recording_run(argv, *_args, **_kwargs):
+        captured.append(argv)
+        scratch = Path(argv[argv.index("-o") + 1])
+        # Recorded before the fake touches anything: creating this parent is the
+        # code under test's job, so a fake that makes it first proves nothing.
+        parent_existed_before_write.append(scratch.parent.exists())
+        # `codex exec -o <path>` writes the final answer there; mimic it so the
+        # file really exists for the cleanup assertion below.
+        scratch.parent.mkdir(parents=True, exist_ok=True)
+        scratch.write_text("answer", encoding="utf-8")
+        return 0, "answer", ""
+
+    monkeypatch.setattr(fd, "run_argv", recording_run)
+    args = _delegate_args(
+        platform="chatgpt", directory=str(tmp_path), timeout=1, retries=0
+    )
+    assert fd.delegate(args) == 0
+
+    argv = captured[0]
+    scratch = Path(argv[argv.index("-o") + 1])
+    assert parent_existed_before_write == [True]
+    assert scratch.parent.resolve() == (tmp_path / ".solocode").resolve()
+    assert scratch.name.startswith("free-last-message-")
+    assert scratch.name.endswith(".txt")
+    assert not scratch.exists()
+    assert not (tmp_path / ".solocode-free-last-message.txt").exists()
+
+
+def test_two_runs_do_not_share_a_scratch_path(tmp_path, monkeypatch):
+    """A read-only run takes no directory lock, so two concurrent runs would
+    unlink each other's scratch file. The name carries the process id."""
+    env_file = tmp_path / ".env"
+    env_file.write_text("FREEMODEL_API=fe_test\n", encoding="utf-8")
+    monkeypatch.setattr(fd, "find_env_file", lambda start: env_file)
+    monkeypatch.setattr(fd, "resolve_binary", lambda *a, **k: [sys.executable])
+    monkeypatch.setattr(fd, "log_session", lambda *a, **k: None)
+    monkeypatch.setattr(fd, "log_run", lambda *a, **k: None)
+
+    captured = []
+
+    def recording_run(argv, *_args, **_kwargs):
+        captured.append(argv[argv.index("-o") + 1])
+        return 0, "answer", ""
+
+    monkeypatch.setattr(fd, "run_argv", recording_run)
+    args = _delegate_args(
+        platform="chatgpt", directory=str(tmp_path), timeout=1, retries=0
+    )
+
+    # The pid is the only thing that can distinguish the two names in one
+    # process, so it is the only thing patched.
+    monkeypatch.setattr(fd.os, "getpid", lambda: 1111)
+    assert fd.delegate(args) == 0
+    monkeypatch.setattr(fd.os, "getpid", lambda: 2222)
+    assert fd.delegate(args) == 0
+
+    assert len(captured) == 2
+    assert captured[0] != captured[1]

@@ -128,15 +128,6 @@ _LANE_PREFIX = {
 PRICING = ROOT / "tools" / "config" / "model-pricing.json"
 
 
-def _pricing_ids() -> set[str]:
-    """Every model id tools/config/model-pricing.json declares."""
-    try:
-        data = json.loads(PRICING.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return set()
-    return set(data.get("models", {}))
-
-
 def _deepseek_ids() -> set[str]:
     """Every id the OpenCode catalog declares under `opencode-go/`.
 
@@ -163,9 +154,32 @@ def _deepseek_ids() -> set[str]:
     return out
 
 
+def _pricing_ids_for_family(family_key: str) -> set[str]:
+    """Every pricing id whose entry's own `family` is `family_key`.
+
+    An entry with no `family` key belongs to no family, so it is excluded from
+    every set (fail closed). An unreadable file yields the empty set.
+    """
+    try:
+        data = json.loads(PRICING.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set()
+    return {
+        key
+        for key, entry in data.get("models", {}).items()
+        if isinstance(entry, dict) and entry.get("family") == family_key
+    }
+
+
 def known_model_ids(family_key: str) -> set[str]:
-    """The catalogue that decides whether an id exists for this family."""
-    return _deepseek_ids() if family_key == "deepseek" else _pricing_ids()
+    """The catalogue that decides whether an id exists for this family.
+
+    Pricing ids are filtered by each entry's own `family` field, so this answers
+    "which ids exist for this family", not "which ids exist anywhere".
+    """
+    if family_key == "deepseek":
+        return _deepseek_ids()
+    return _pricing_ids_for_family(family_key)
 
 
 def model_exists_for_lane(family_key: str, model: str | None) -> bool:
@@ -235,7 +249,10 @@ def pick_model(family_key, role, fam_cfg, project, cost):
         # The family default itself is off-lane; that is a broken fleet config,
         # not a choice. Measured 2026-11-29: a `claude` family whose default was
         # `gpt-6.2-sol` planned `free_delegate.py --platform claude --model
-        # gpt-6.2-sol`, and no test looked at `families.<arm>.models`.
+        # gpt-6.2-sol`, and no test looked at `families.<arm>.models`. That id is
+        # also not served as itself: measured 2026-11-30, the gateway answers
+        # `gpt-6.2-sol` with `gpt-6-sol`, so it answers while a different model
+        # does the work.
         import sys as _sys
 
         print(

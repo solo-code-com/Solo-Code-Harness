@@ -48,6 +48,8 @@ Các tài liệu trong `docs/` được phân thành 3 nhóm trạng thái:
 | [`INTEGRATION_PLAN.md`](INTEGRATION_PLAN.md) | Kế hoạch Porting | 2024-11-03 | Claude Sonnet 5 | `Historical Archive` | Kế hoạch tích hợp đa engine, phân kỳ Phase 0-3. |
 | [`PLUGINS_GUIDE.md`](PLUGINS_GUIDE.md) | Kế hoạch Porting | — | — | `Reference` | Danh mục package lõi của monorepo DeepSeek Harness. |
 | [`PLUGIN_LIMITATIONS.md`](PLUGIN_LIMITATIONS.md) | Kế hoạch Porting | — | — | `Reference` | Giới hạn và khả năng của Cordis Plugin System trong DeepSeek Harness. |
+| [`requirements/model-role-assignment.md`](requirements/model-role-assignment.md) | Yêu cầu & Thiết kế | 2026-11-29 | Orchestrator | `Active` | Yêu cầu mỗi model chỉ thuộc đúng một làn vận chuyển, gồm bốn làn (DeepSeek/OpenCode, Gemini/Antigravity, ChatGPT/Codex, Claude/Claude Code) và mục đích của từng làn. |
+| [`reviews/model-roles-review-log.md`](reviews/model-roles-review-log.md) | Cross-Review | 2026-11-30 | Orchestrator + Gemini/Claude/GPT | `Historical Archive` | Bản ghi một trang lâu bền cho các vòng review trên commit `6c8cc4d`, kèm lý do số đếm của nó khác 23 mà tài liệu yêu cầu nêu. |
 
 ---
 
@@ -94,6 +96,11 @@ Hồ sơ đối chiếu và kiểm tra chéo giữa các tác tử AI độc l�
   - Yêu cầu review vòng 2: [`deepseek-cross-review-antigravity-round2.md`](deepseek-cross-review-antigravity-round2.md)
 - Rà soát công cụ bên ngoài:
   - [`review-open-code-review-2026-09-16.md`](review-open-code-review-2026-09-16.md): Báo cáo thẩm định bộ công cụ `open-code-review`.
+
+### Nhóm 7: Yêu Cầu & Nhật Ký Review Model
+Nhóm tài liệu chốt yêu cầu phân vai model theo làn vận chuyển và lưu vết các vòng review đa engine:
+- [`requirements/model-role-assignment.md`](requirements/model-role-assignment.md): Yêu cầu chuẩn (R1-R10) buộc mỗi model đi đúng một làn, kèm số đo 2026-11-29 cho biết `opencode-go` từ chối những id nào.
+- [`reviews/model-roles-review-log.md`](reviews/model-roles-review-log.md): Nhật ký một trang cho các vòng review trên commit `6c8cc4d`, các defect nghiêm trọng nhất và lý do số đếm không khớp con số 23 trong tài liệu yêu cầu.
 
 ---
 

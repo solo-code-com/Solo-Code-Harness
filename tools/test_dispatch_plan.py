@@ -255,11 +255,13 @@ def test_record_writes_the_chosen_family(monkeypatch, tmp_path):
 
 
 # ── Every dispatch id must exist for the CLI it is handed to ──────────────
-# Measured 2026-11-29: `GET https://api.freemodel.dev/v1/models` returns five gpt
-# ids and omits `gpt-6.2-sol` and `gpt-6.2-astra`, both of which answer a live
-# request. So `.solocode/free_arm/models.json` (a probe cache) cannot validate
-# this file: it would reject the very models the owner picked. The static
-# catalogue in tools/config/model-pricing.json is the source of truth instead.
+# `GET https://api.freemodel.dev/v1/models` returns five gpt ids and omits
+# several that still answer, so `.solocode/free_arm/models.json` (a probe cache)
+# cannot validate this file. The static catalogue in
+# tools/config/model-pricing.json is the source of truth instead -- and it also
+# records whether the gateway serves an id as itself. Measured 2026-11-30,
+# `gpt-6.2-sol` and `gpt-6.2-astra` answer as `gpt-6-sol`, so an id that answers
+# is not necessarily the model that ran.
 
 PRICING = Path(__file__).resolve().parent / "config" / "model-pricing.json"
 FLEET = Path(__file__).resolve().parent / "config" / "dispatch.json"
@@ -379,10 +381,47 @@ def test_a_same_lane_override_is_honoured():
 
 
 def test_model_matches_lane_accepts_every_family_namespace():
+    """`gpt-6-astra` stands in for the 6.2 ids, which the gateway answers as gpt-6-sol."""
     assert dispatch.model_matches_lane("deepseek", "opencode-go/deepseek-v4.1-flash")
     assert dispatch.model_matches_lane("gemini", "gemini-4-hydrogen-high")
     assert dispatch.model_matches_lane("claude", "claude-sonnet-5-5")
-    assert dispatch.model_matches_lane("chatgpt", "gpt-6.2-astra")
+    assert dispatch.model_matches_lane("chatgpt", "gpt-6-astra")
     assert not dispatch.model_matches_lane("gemini", "opencode-go/deepseek-v4.1-flash")
-    assert not dispatch.model_matches_lane("claude", "gpt-6.2-astra")
+    assert not dispatch.model_matches_lane("claude", "gpt-6-astra")
     assert not dispatch.model_matches_lane("chatgpt", "claude-opus-5-5")
+
+
+# ── A family catalogue must not leak another family's ids ─────────────────
+# Measured 2026-11-30: known_model_ids("chatgpt") and known_model_ids("claude")
+# both returned all 14 pricing ids, because the set was never filtered by each
+# entry's own "family" field. Only the lane prefix check held the boundary.
+
+
+def test_known_model_ids_are_filtered_by_family():
+    """The real pricing file must partition cleanly by its family field."""
+    chatgpt = dispatch.known_model_ids("chatgpt")
+    claude = dispatch.known_model_ids("claude")
+    assert "gpt-6-astra" in chatgpt
+    assert "gpt-6-astra" not in claude
+    assert "claude-opus-5-5" in claude
+    assert "claude-opus-5-5" not in chatgpt
+
+
+def test_known_model_ids_excludes_an_entry_without_a_family(tmp_path, monkeypatch):
+    """An entry with no family key belongs to no family, not every family."""
+    pricing = tmp_path / "model-pricing.json"
+    pricing.write_text(
+        json.dumps(
+            {"models": {"gpt-6-astra": {"family": "chatgpt"}, "mystery-model": {}}}
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(dispatch, "PRICING", pricing)
+    assert "mystery-model" not in dispatch.known_model_ids("chatgpt")
+    assert "mystery-model" not in dispatch.known_model_ids("claude")
+    assert dispatch.known_model_ids("chatgpt") == {"gpt-6-astra"}
+
+
+def test_known_model_ids_deepseek_lane_is_unchanged():
+    """The DeepSeek catalogue is the OpenCode catalog, not the pricing file."""
+    assert dispatch.known_model_ids("deepseek") == dispatch._deepseek_ids()

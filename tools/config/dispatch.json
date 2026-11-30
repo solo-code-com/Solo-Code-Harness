@@ -85,10 +85,10 @@
     "chatgpt": {
       "kind": "freemodel",
       "models": {
-        "code": "gpt-6.2-sol",
+        "code": "gpt-6.1-sol",
         "fast": "gpt-6-luna",
-        "review": "gpt-6.2-astra",
-        "discuss": "gpt-6.2-astra"
+        "review": "gpt-6-astra",
+        "discuss": "gpt-6-astra"
       },
       "effort": {
         "review": "high",
@@ -100,7 +100,7 @@
       "command": "python tools/free_delegate.py \"{task}\" --platform chatgpt --model {model}{effort}",
       "cost": {
         "cheap": "gpt-6-luna",
-        "strong": "gpt-6.2-astra"
+        "strong": "gpt-6-astra"
       },
       "command_write": "python tools/free_delegate.py \"{task}\" --platform chatgpt --model {model}{effort} --directory {dir} --write --enforce-scope"
     }

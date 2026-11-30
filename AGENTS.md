@@ -193,8 +193,8 @@ gotchas and decisions in `.kilo/memory/MEMORY.md`.
 ### Wrap-Up (before ending session)
 
 1. Log the session: `state.add_session_entry(engine=..., model=..., summary="...")` -
-   the newest entries are read first next session. No hook logs it for you now that the
-   Claude engine is gone: each engine calls `tools/shared_state.py` itself.
+   the newest entries are read first next session. Each engine calls
+   `tools/shared_state.py` itself.
 2. Record settled decisions in `.kilo/memory/MEMORY.md`'s `## Decisions` section.
 
 ### Context Compaction Continuity (CRITICAL)
@@ -208,9 +208,8 @@ soon-to-be-compacted summary.**
    established behavior, a policy change - gets one bullet immediately, not at end of
    session.
 2. One run of `python tools/generate_harness.py` (any `--harness` value) syncs the
-   instruction, agent and skill-body mirrors; nothing is copied by hand. No engine keeps
-   a MEMORY.md mirror since the Copilot and Claude engines were removed, so
-   `.kilo/memory/` is the only copy.
+   instruction, agent and skill-body mirrors; nothing is copied by hand. `.kilo/memory/`
+   is the only copy of MEMORY.md.
 3. The OpenCode plugin writes an objective checkpoint (branch, sha, message count) to
    `.solocode/context-checkpoint.json` before compaction, and `.opencode/plugins/harness`
    logs its own failures. A checkpoint is a reminder, not the decision: writing the bullet
@@ -243,10 +242,39 @@ Disable with `echo off > .solocode/executor-mode`. Accepted off-values: `off`, `
 `disabled`, `false`, `no` (case-insensitive, trailing `# comment` ignored). Anything
 else, including an empty file, keeps the gate closed.
 
-### Choosing a worker engine (routing table)
+## Delegation lanes
 
-Propose a worker **proactively** when the work fits; which engines are available depends on
-the environment, and that is a prompt to consider delegation, not to always delegate.
+Four lanes, one model each. A model on the wrong lane fails at runtime, not at review
+time, so check this table before editing `tools/config/model-roles.json` or
+`tools/config/dispatch.json`.
+
+| Model | Lane | Wrapper | Vendor |
+|---|---|---|---|
+| DeepSeek | OpenCode CLI | `tools/opencode_delegate.py` | `opencode-go` |
+| Gemini | Antigravity CLI | `tools/antigravity_delegate.py` | Google Antigravity (an IDE; Gemini only) |
+| ChatGPT | Codex CLI | `tools/free_delegate.py --platform chatgpt` | FreeModel |
+| Claude | Claude Code CLI | `tools/free_delegate.py --platform claude` | FreeModel |
+
+- **`tools/config/model-roles.json` feeds OpenCode agents, so it holds DeepSeek
+  ids only.** A Gemini, Claude or GPT id there resolves in no OpenCode session and
+  the agent fails when it runs. `tools/test_model_roles.py` pins the reachable set.
+- **DeepSeek never goes through Antigravity**, and Antigravity never serves
+  anything but Gemini. Measured 2026-11-29: `opencode-go` answered
+  `deepseek-v4.1-flash` but refused `claude-sonnet-5.5`, `claude-opus-5.5`,
+  `gpt-6-astra` and `gpt-6.1-sol` with `Unknown error`.
+
+Claude and ChatGPT share one FreeModel quota: `$132/week` covers both, and
+`$20 per 5h` applies to the pair.
+
+### Which work goes to which lane
+
+Propose a worker **proactively** when the work fits; availability depends on the
+environment, and that is a prompt to consider delegation, not to always delegate.
+
+OpenCode CLI, Kilo CLI and Antigravity CLI are headless. **OpenCode CLI is the primary
+narrow executor and the orchestrator that plans and routes work**; Antigravity CLI takes
+read-heavy or broad scopes. Writes require `--auto-approve` and an explicit `--allow-dir`;
+the wrapper locks the shared-state directory and checks the post-run workspace scope.
 
 | Work shape | Route to | Why |
 |---|---|---|
@@ -261,93 +289,41 @@ the environment, and that is a prompt to consider delegation, not to always dele
 | UI verification, screenshots, recordings | **Antigravity GUI handoff** | The CLI cannot verify a rendered UI |
 | Small mechanical edit, boilerplate, one test | **OpenCode CLI** | Headless — costs the user nothing |
 | Scoped code writing behind an explicit fence | Antigravity CLI if broad, OpenCode CLI if narrow | Both need the fence stated in writing |
-| Architecture / product / security decisions | **Neither — do it here** | Judgment is not delegable. The native advisor tool may be invoked for a second opinion; it pairs the main model with a stronger advisor model. |
+| Architecture / product / security decisions | **Neither — do it here** | Judgment is not delegable; the native advisor tool pairs the main model with a stronger model for a second opinion. |
 | Anything needing this conversation's history | **Neither — do it here** | Workers are context-blind |
 
-**Delegation, not workflow.** The native Workflow tool went with the Claude Code engine (removed 2026-11-24), so there is no `parallel()`/`pipeline()` runtime. Parallel work is parallel *delegations*: one wrapper call per item, run concurrently, each with its own fence. Thresholds that still hold: **one delegation** under ~200 items with the brief inside one context; **split it** above that, or when each item needs its own fence.
+**Delegation, not workflow.** The native Workflow tool went with the Claude Code engine (removed 2026-11-24), so there is no `parallel()`/`pipeline()` runtime: parallel work is *parallel delegations*, one wrapper call per item, run concurrently, each with its own fence, and `.agents/workflows/*.js` are designs to copy into a brief, never runnable commands. Thresholds: **one delegation** under ~200 items with the brief inside one context; **split it** above that, or when each item needs its own fence.
 
-## Workflow templates are reference only
-
-`.agents/workflows/*.js` still exist, but no installed engine loads them: they call
-`parallel()`, `pipeline()`, `agent()` and `phase()`, which only the removed Workflow runtime
-provided. Read them as designs to copy into a brief or a script, never as runnable commands.
-
-## Delegation lanes
-
-### Which model travels on which lane
-
-Four lanes, and a model belongs to exactly one. Putting a model on the wrong lane
-fails at runtime, not at review time, so this table is the first thing to check
-before editing `tools/config/model-roles.json` or `tools/config/dispatch.json`.
-
-| Model | Lane | Wrapper | Vendor |
-|---|---|---|---|
-| DeepSeek | OpenCode CLI | `tools/opencode_delegate.py` | `opencode-go` |
-| Gemini | Antigravity CLI | `tools/antigravity_delegate.py` | Google Antigravity (an IDE; Gemini only) |
-| ChatGPT | Codex CLI | `tools/free_delegate.py --platform chatgpt` | FreeModel |
-| Claude | Claude Code CLI | `tools/free_delegate.py --platform claude` | FreeModel |
-
-Two consequences worth stating plainly, because getting either wrong is silent:
-
-- **`tools/config/model-roles.json` feeds OpenCode agents, so it holds DeepSeek
-  ids only.** A Gemini, Claude or GPT id there resolves in no OpenCode session and
-  the agent fails when it runs. `tools/test_model_roles.py` pins the reachable set.
-- **DeepSeek never goes through Antigravity**, and Antigravity never serves
-  anything but Gemini. `opencode-go` is not "the free tier of everything": measured
-  2026-11-29, it answered `deepseek-v4.1-flash` but refused `claude-sonnet-5.5`,
-  `claude-opus-5.5`, `gpt-6-astra` and `gpt-6.1-sol` with `Unknown error`.
-
-Claude and ChatGPT share one FreeModel quota, so they are not two independent
-budgets: `$132/week` covers both, and `$20 per 5h` applies to the pair.
-
-### What each lane is for
-
-OpenCode CLI, Kilo CLI, and Antigravity CLI are headless. **OpenCode CLI is the
-primary narrow executor and the orchestrator that plans and routes work**;
-Antigravity CLI executes read-heavy or broad scopes via
-`tools/antigravity_delegate.py`. Writes require `--auto-approve` and an explicit
-`--allow-dir`; the wrapper takes a shared-state directory lock and checks the
-post-run workspace scope. Antigravity GUI handoff remains a fallback for UI work.
-
-**Verification is mandatory.** Every controlled test of worker engines
-produced at least one error invisible in their own self-summary. Their
-evidence is reliable; their self-assessment is not. Re-run their commands,
-run the real gates, and mutation-test any new check they write.
+**Verification is mandatory.** Every controlled test of worker engines produced at least
+one error invisible in its own self-summary: the evidence is reliable, the self-assessment
+is not. Re-run the commands, run the real gates, and mutation-test any new check.
 - In an A/B drill, keep the verifier outside every worker's readable tree: a worker rooted
-  at the drill directory reads a sibling `verifier/` folder and runs the external suite
-  itself, so only an arm fenced to its own subdirectory stays blind.
-- Re-count the numbers in a worker's evidence table, not just its verdict: one PASS review
-  with a real command per row still reported 10 tests for a 5-test file.
-
-Full decision guide: `.kilo/skill/gemini-delegation/SKILL.md`.
+  at the drill directory reads a sibling `verifier/` folder and runs the suite itself, so
+  only an arm fenced to its own subdirectory stays blind.
+- Re-count a worker's evidence table, not just its verdict: one PASS review with a real
+  command per row still reported 10 tests for a 5-test file.
 
 ### Antigravity as a CLI worker
 
-**solocode-orchestrator, running in OpenCode, is the orchestrator.** It holds the global
-context, splits the task, dispatches, and verifies the diff. Gemini through `agy` is one
-of the workers it reaches, alongside the OpenCode and Kilo CLI lanes.
-
-Gemini earns its relay on breadth: it reads many files cheaply, so it takes repo-wide
-surveys, independent review, and UI verification. It also writes, but only inside an
-explicit fence. Four facts the routing table does not carry:
+**solocode-orchestrator runs in OpenCode: it dispatches and verifies the diff, reaching
+Gemini through `agy`** alongside the OpenCode and Kilo CLI lanes. Four more facts:
 
 - `--auto-approve` and `--allow-tools` are mutually exclusive; combining them exits 2.
 - `--allow-dir` is resolved relative to `--target-dir`, not the repo root, and must be a
-  proper subdirectory of it; `.` is rejected. A repo-root file therefore has no fence:
-  setting `--target-dir` to the parent only works when that parent is small, because the
-  wrapper snapshots the whole target.
+  proper subdirectory; `.` is rejected. A repo-root file therefore has no fence: setting
+  `--target-dir` to the parent only works when that parent is small, because the wrapper
+  snapshots the whole target.
 - A write into a control path (`tools/`, `.kilo/hooks/`, `.github/scripts/`, `AGENTS.md`)
   is refused with exit 3 unless `--allow-control-paths` is passed. Pass it only when the
   task is maintaining this harness.
-- Tier: `gemini-4-hydrogen-medium` is the floor; `-high` for review and for any verdict that
-  gates a merge. `-low` is for read-only lookups only, never for edits or behind
-  `--auto-approve`. If Hydrogen is unavailable the run fails and says so rather than
-  downgrading to a retired id. A timeout is a budget failure, not a quality one: 600 s
-  generation-only, 900 s with commands.
+- Tier: `gemini-4-hydrogen-medium` is the floor; `-high` for review and any merge-gating
+  verdict. `-low` is for read-only lookups only, never for edits or behind
+  `--auto-approve`. If Hydrogen is unavailable the run fails rather than downgrading to a
+  retired id. A timeout is a budget failure, not a quality one: 600 s generation-only,
+  900 s with commands.
 
-GUI handoff, for rendered UI only: write the plan to
-`.gemini/antigravity/handoff/inbox/<slug>-plan.md`. Full guide:
-`.gemini/antigravity/orchestrators/cli-worker-delegation.md` and
+GUI handoff for rendered UI: plan to `.gemini/antigravity/handoff/inbox/<slug>-plan.md`.
+Full guides: `.gemini/antigravity/orchestrators/cli-worker-delegation.md` and
 `.kilo/skill/gemini-delegation/SKILL.md`.
 
 ## Git Commit Convention

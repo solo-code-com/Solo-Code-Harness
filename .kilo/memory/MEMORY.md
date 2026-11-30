@@ -44,7 +44,7 @@ High-signal context for session start. History belongs in `decisions-archive.md`
   (FreeModel, $132/week shared). model-roles.json holds DeepSeek ids only.
   The catalog may list more; a DEFAULT may not. `dispatch.py` refuses a
   cross-lane override and `router.py` never pairs Antigravity with a DeepSeek
-  id. Requirement: .solocode/requirements/model-role-assignment.md.
+  id. Requirement: docs/requirements/model-role-assignment.md.
 - 2026-11-28: `secret-scan.js` blocked only in config extensions, so a hardcoded
   key in `.py`/`.js`/`.sh` was a warning. Two tiers now decide: a format pattern
   (`sk-ant-`, `AKIA`, PEM, JWT, `user:pass@` URI, Bearer) blocks in any non-prose

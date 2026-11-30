@@ -13,6 +13,7 @@ Priority:
 """
 
 import argparse
+import contextlib
 import subprocess
 import sys
 from pathlib import Path
@@ -114,6 +115,115 @@ def boundary_audit_check(project_path: Path) -> dict | None:
     )
 
 
+def no_skips_check(project_path: Path) -> dict | None:
+    """Run the no-skips policy when the project opted into one.
+
+    `check_skips.py` is documented as a mandatory gate, but no runner invoked
+    it, so an unjustified `@pytest.mark.skip` passed every automated gate.
+    Returns None when the script is absent: a project without it never opted
+    in, and this gate must not fail it.
+    """
+    script = project_path / ".github" / "scripts" / "check_skips.py"
+    if not script.exists():
+        print_warning("check_skips.py not found, skipping No-Skips Policy")
+        return None
+    return run_check(
+        "No-Skips Policy",
+        [sys.executable, str(script), str(project_path / "tools")],
+        timeout=120,
+    )
+
+
+# Full garden took over 600 seconds here, and a gate nobody can afford gets
+# deleted. This program calls only the fingerprint check; `-c` keeps the
+# checklist dependency-free, with no import from tools/ at module level.
+FINGERPRINT_PROGRAM = (
+    "import sys; from pathlib import Path\n"
+    "sys.path.insert(0, {root})\n"
+    "from tools.garden import check_harness_fingerprint\n"
+    "issues = check_harness_fingerprint(Path({root}))\n"
+    "[print('  ' + i) for i in issues]\n"
+    "sys.exit(1 if issues else 0)\n"
+)
+
+
+def harness_fingerprint_check(project_path: Path) -> dict | None:
+    """Compare .harness.lock's fingerprint through garden's single check.
+
+    Delegates to `tools.garden.check_harness_fingerprint` in a subprocess, so
+    the checklist stays green only when the lock matches the shipped files. A
+    non-root checkout has no lock to compare, so it warns and returns None
+    rather than failing on an absent file.
+    """
+    garden = project_path / "tools" / "garden.py"
+    lock = project_path / ".harness.lock"
+    if not (garden.exists() and lock.exists()):
+        print_warning("No .harness.lock found, skipping Harness Fingerprint")
+        return None
+    program = FINGERPRINT_PROGRAM.format(root=repr(str(project_path)))
+    return run_check(
+        "Harness Fingerprint",
+        [sys.executable, "-c", program],
+        timeout=120,
+    )
+
+
+# A failing check's only evidence is its own report, and pytest writes that to
+# stdout -- dumping stderr alone left a red gate with nothing to debug. Bounded,
+# because an unbounded dump from a chatty tool buries the summary it explains.
+EVIDENCE_MAX_LINES = 30
+EVIDENCE_MAX_CHARS = 4000
+EVIDENCE_PREFIX = "  | "
+
+
+def _bounded_evidence(text: str) -> str:
+    """Return a prefixed tail of one captured stream, or "" when it is empty.
+
+    Exists because `run_check` discarded stdout on failure, and pytest reports
+    there: a red Pytest gate printed `FAILED` with zero evidence. The tail is
+    kept, not the head, because a failing tool states its verdict last. Both the
+    line budget and the character budget are counted with EVIDENCE_PREFIX
+    included, and an over-long line keeps its end rather than its head, so the
+    final line of the block is never clipped afterwards.
+    """
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    budget = EVIDENCE_MAX_CHARS
+    kept: list[str] = []
+    for line in reversed(lines):
+        if len(kept) >= EVIDENCE_MAX_LINES:
+            break
+        candidate = f"{EVIDENCE_PREFIX}{line}"
+        if len(candidate) > budget:
+            if budget > 0:
+                kept.append(candidate[-budget:])
+            break
+        kept.append(candidate)
+        # One char more than the line, for the newline that will rejoin them.
+        budget -= len(candidate) + 1
+    return "\n".join(reversed(kept))
+
+
+def _print_failure_evidence(stdout: str, stderr: str) -> None:
+    """Print a bounded, labelled tail of both streams after a failed check.
+
+    Evidence carries check marks and Vietnamese text, so a console that cannot
+    encode a character must not crash the gate mid-run: main() switches both
+    streams to errors="replace", and this write path repeats the replacement for
+    a stream that could not be reconfigured at all.
+    """
+    for label, text in (("stdout", stdout), ("stderr", stderr)):
+        block = _bounded_evidence(text)
+        if block:
+            payload = f"  --- {label} (tail) ---\n{block}"
+            try:
+                print(payload)
+            except UnicodeEncodeError:
+                encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+                print(payload.encode(encoding, "replace").decode(encoding))
+
+
 def run_check(
     name: str, command: list[str], timeout: int = 120, required: bool = True
 ) -> dict:
@@ -138,8 +248,7 @@ def run_check(
             print_success(f"{name}: PASSED")
         else:
             print_error(f"{name}: FAILED")
-            if result.stderr:
-                print(f"  {result.stderr[:300]}")
+            _print_failure_evidence(result.stdout, result.stderr)
         return {
             "name": name,
             "passed": passed,
@@ -222,6 +331,12 @@ def schema_validation_check(project_path: Path) -> dict | None:
 
 
 def main():
+    # A non-UTF-8 console must not crash the gate part-way through a run: the
+    # evidence of a failing check carries check marks and Vietnamese text.
+    # Only undecodable characters change to "?"; the user's encoding stays.
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(AttributeError, ValueError):
+            stream.reconfigure(errors="replace")
     parser = build_parser()
     args = parser.parse_args()
 
@@ -275,6 +390,11 @@ def main():
     # P2: Tests
     print_header("P2: TESTS")
 
+    # Harness Fingerprint — the lock must match the shipped harness files
+    fingerprint_result = harness_fingerprint_check(project_path)
+    if fingerprint_result is not None:
+        results.append(fingerprint_result)
+
     # Boundary Audit — ensure no project code leaked into harness dirs
     boundary_result = boundary_audit_check(project_path)
     if boundary_result is not None:
@@ -314,6 +434,11 @@ def main():
         )
     else:
         print_warning("guard.py not found, skipping Guard Hook check")
+
+    # No-Skips Policy — an unjustified skip must fail the gate
+    skips_result = no_skips_check(project_path)
+    if skips_result is not None:
+        results.append(skips_result)
 
     # Python pytest suite under tools/
     tools_dir = project_path / "tools"
