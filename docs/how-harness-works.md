@@ -58,9 +58,12 @@ Two gates control writes.
 The first applies to the orchestrator: `.solocode/executor-mode` toggles whether it may
 call `Edit`/`Write`/`MultiEdit`. Default is ON, and a missing or unreadable file leaves
 it on, so a fresh clone fails closed. Kilo Code enforces it with
-`.kilo/hooks/pre-tool-use/executor-mode.js`. OpenCode has no hook layer, which is why its
-split is an agent-level `edit: deny` plus the wrapper's missing `--auto`. Bash is never
-gated, so the orchestrator still runs its own verification.
+`.kilo/hooks/pre-tool-use/executor-mode.js`. OpenCode has no hook layer, so
+`.opencode/plugins/harness/index.js` reads the same file through an `agent.transform` and
+rewrites one permission entry on one named agent, the orchestrator. The other agents are
+untouched in both states, because the reviewers also declare `edit: deny` and the gate
+must not unlock them. Bash is never gated, so the orchestrator still runs its own
+verification.
 
 The second applies to a worker. A wrapper that can write captures the tree first and
 prints a snapshot id. `tools/restore.py apply <id> --yes` restores every file byte for
