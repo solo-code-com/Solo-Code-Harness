@@ -29,7 +29,7 @@
       },
       {
         "id": "pre:secret-scan",
-        "matcher": "Write|Edit|MultiEdit",
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit",
         "hook": "node .kilo/hooks/pre-tool-use/secret-scan.js",
         "description": "Scan content for hardcoded secrets before writing files"
       },
@@ -41,7 +41,7 @@
       },
       {
         "id": "pre:executor-mode",
-        "matcher": "Write|Edit|MultiEdit",
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit",
         "hook": "node .kilo/hooks/pre-tool-use/executor-mode.js",
         "description": "Default-ON: block direct file writes, force delegation to a worker (.solocode/executor-mode toggle)"
       },

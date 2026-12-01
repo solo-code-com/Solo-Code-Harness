@@ -53,6 +53,14 @@ function git(directory, args) {
 // engines reading one file must not disagree about what "off" means.
 const OFF_VALUES = new Set(["off", "0", "disabled", "false", "no"])
 
+// ASCII-only strip, byte-identical to stripAscii in the Kilo hook. A full
+// Unicode trim also removes U+FEFF and U+00A0, so a toggle of `off` followed by
+// a non-ASCII space would read as off here while the other engines keep the gate
+// ON. Both strip space, tab, CR and LF, and nothing else.
+function stripAscii(value) {
+  return value.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "")
+}
+
 // The agent this gate governs. Named, not inferred: every reviewer also declares
 // `edit: * deny`, so "any denying agent" would unlock the reviewers too. A
 // renamed orchestrator needs this constant updated; AGENTS.md, "Executor mode",
@@ -121,7 +129,7 @@ function executorModeEnabled(directory) {
   } catch {
     return true
   }
-  const value = raw.split("#", 1)[0].trim().toLowerCase()
+  const value = stripAscii(raw.split("#", 1)[0]).toLowerCase()
   return !OFF_VALUES.has(value)
 }
 

@@ -11,8 +11,8 @@ interactive Kilo session. Stdlib-only Python (no jq/bash) for Windows.
 Protocol:
   - Reads the tool call JSON from stdin: {tool_name, tool_input, ...}.
   - Bash: blocks destructive commands and leaked secrets in the command string.
-  - Edit/Write/MultiEdit: blocks writes to protected config files and blocks
-    content containing hardcoded secrets.
+  - Edit/Write/MultiEdit/NotebookEdit: blocks writes to protected config files
+    and blocks content containing hardcoded secrets.
   - Blocks by printing a deny decision to stdout and exiting 2.
   - Allows by exiting 0 with no output (normal permission flow applies).
 """
@@ -725,9 +725,9 @@ def deny(reason: str) -> None:
 #   file contains off|0|disabled|false -> disabled
 #   any other content      -> ENABLED
 #
-# SCOPE, STATED HONESTLY: this gates Edit/Write/MultiEdit only. Bash is
-# deliberately NOT gated, so `python -c`, heredocs, `sed -i` and `>` still
-# write files. This is a speed bump plus an audit trail, not a sandbox --
+# SCOPE, STATED HONESTLY: this gates Edit/Write/MultiEdit/NotebookEdit only.
+# Bash is deliberately NOT gated, so `python -c`, heredocs, `sed -i` and `>`
+# still write files. This is a speed bump plus an audit trail, not a sandbox --
 # chosen over a stricter gate because Bash-write blocking is an unwinnable
 # arms race that also breaks legitimate verification scripts.
 EXECUTOR_MODE_OFF_VALUES: frozenset[str] = frozenset(
@@ -741,13 +741,31 @@ EXECUTOR_MODE_OFF_VALUES: frozenset[str] = frozenset(
 )
 
 # Paths the orchestrator must still write for delegation itself to work.
-# Kept deliberately short: every entry is a hole in the gate.
+# Kept deliberately short: every entry is a hole in the gate. An entry ending
+# with "/" matches as a prefix; every other entry matches exactly, so a stale
+# `.solocode/executor-mode.bak` does not inherit the toggle's exemption.
 EXECUTOR_MODE_ALLOWED_PREFIXES: tuple[str, ...] = (
     # Gemini/Antigravity handoff briefs -- writing the plan IS the delegation.
     ".gemini/antigravity/handoff/inbox/",
     # The toggle itself, so the mode can be turned off without hand-editing.
     ".solocode/executor-mode",
 )
+
+#: The exact set the JavaScript gate strips. `String.trim()` also removes
+#: U+FEFF, so a toggle written with a UTF-8 BOM must not read as off in either
+#: gate; a form feed or vertical tab is deliberately NOT here, because the
+#: Kilo hook treats `off\f` as a malformed value and keeps the gate ON, and a
+#: more permissive Python spelling would turn the gate off where the other
+#: engine refuses. Both gates strip space, tab, CR and LF, and nothing else.
+_ASCII_WHITESPACE = " \t\r\n"
+
+
+#: The stdin payload size past which the Kilo hook (executor-mode.js) stops
+#: reading and denies, so a write past the cap is never inspected there. This
+#: gate applies the same cap to a write payload, and decides it BEFORE the
+#: exemption for the same reason: an uninspectable payload cannot be trusted to
+#: name the path it really writes, so delegation plumbing is no exception.
+EXECUTOR_MODE_MAX_PAYLOAD = 1024 * 1024
 
 
 def project_root() -> Path:
@@ -766,7 +784,10 @@ def executor_mode_enabled(root: Path | None = None) -> bool:
         raw = state_file.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return True  # Absent or unreadable -> default-on.
-    return raw.strip().split("#", 1)[0].strip().lower() not in EXECUTOR_MODE_OFF_VALUES
+    return (
+        raw.strip(_ASCII_WHITESPACE).split("#", 1)[0].strip(_ASCII_WHITESPACE).lower()
+        not in EXECUTOR_MODE_OFF_VALUES
+    )
 
 
 def executor_mode_exempt(file_path: str, root: Path | None = None) -> bool:
@@ -781,20 +802,49 @@ def executor_mode_exempt(file_path: str, root: Path | None = None) -> bool:
     except (ValueError, OSError):
         # Outside the repo (or unresolvable): not delegation plumbing.
         rel_str = path.as_posix().lstrip("./")
-    return rel_str.startswith(EXECUTOR_MODE_ALLOWED_PREFIXES)
+    return any(
+        rel_str.startswith(entry) if entry.endswith("/") else rel_str == entry
+        for entry in EXECUTOR_MODE_ALLOWED_PREFIXES
+    )
 
 
 def main() -> int:
     try:
-        payload = json.load(sys.stdin)
+        raw = sys.stdin.read()
+        payload = json.loads(raw)
     except (json.JSONDecodeError, ValueError):
         return 0  # No parseable input — do not block.
 
+    # The toggle is read before the payload is inspected: when executor mode is
+    # OFF the gate is disabled, and a malformed payload cannot produce a write,
+    # so a shape error is not a reason to deny. A well-formed payload still goes
+    # through the protected-file and secret checks below.
+    executor_on = executor_mode_enabled()
+
+    # Type-check the payload and every field before any string operation: a
+    # malformed payload must deny, never raise. A client reads a crash as a
+    # non-blocking error, so an exception here silently opens the gate.
+    if not isinstance(payload, dict):
+        if not executor_on:
+            return 0
+        deny("tool call payload is not a JSON object, so it cannot be inspected.")
     tool = payload.get("tool_name", "")
-    tool_input = payload.get("tool_input", {}) or {}
+    if not isinstance(tool, str):
+        if not executor_on:
+            return 0
+        deny("tool call payload has no string tool_name, so it cannot be inspected.")
+    tool_input = payload.get("tool_input", {})
+    if tool_input is None:
+        tool_input = {}
+    if not isinstance(tool_input, dict):
+        if not executor_on:
+            return 0
+        deny("tool call payload has no object tool_input, so it cannot be inspected.")
 
     if tool == "Bash":
         command = tool_input.get("command", "") or ""
+        if not isinstance(command, str):
+            deny("Bash payload has no string command, so it cannot be inspected.")
         hit = find_destructive(command)
         if hit:
             deny(
@@ -817,19 +867,78 @@ def main() -> int:
                 )
         return 0
 
-    if tool in ("Edit", "Write", "MultiEdit"):
-        file_path = tool_input.get("file_path", "") or ""
+    if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+        # A real NotebookEdit payload names its target with tool_input.notebook_path
+        # (plus new_source) and writes that notebook. It has no file_path of its
+        # own, so a payload that also carries one must not borrow its exemption.
+        if tool == "NotebookEdit":
+            file_path = tool_input.get("notebook_path")
+        else:
+            file_path = tool_input.get("file_path")
+        # The gate's own denial still comes last, so the more specific security
+        # messages below win when both would fire.
+        if not isinstance(file_path, str) or not file_path:
+            if executor_on:
+                deny(
+                    "write tool payload has no string file_path, so the target "
+                    "cannot be inspected."
+                )
+            file_path = ""
         basename = os.path.basename(file_path)
         if basename in PROTECTED_FILES:
             deny(
                 f"'{basename}' is a protected config file. Confirm before editing linter/formatter config."
             )
-        # Scan proposed content for secrets.
-        full_content = tool_input.get("content", "") or ""
-        content = full_content or tool_input.get("new_string", "") or ""
-        fragments = tool_input.get("edits", []) or []
+        # Every content field is type-checked before it reaches a string
+        # operation, so a malformed payload denies instead of raising. With the
+        # gate OFF the field cannot produce a write, so it is not a denial.
+        for name, value in (
+            ("content", tool_input.get("content")),
+            ("new_string", tool_input.get("new_string")),
+            ("new_source", tool_input.get("new_source")),
+        ):
+            if value is not None and not isinstance(value, str):
+                if not executor_on:
+                    return 0
+                deny(
+                    f"write tool payload field '{name}' is not a string, so it "
+                    f"cannot be inspected."
+                )
+        fragments = tool_input.get("edits")
+        if fragments is None:
+            fragments = []
+        if not isinstance(fragments, list):
+            if not executor_on:
+                return 0
+            deny(
+                "write tool payload field 'edits' is not a list, so it cannot "
+                "be inspected."
+            )
         for edit in fragments:
-            content += "\n" + (edit.get("new_string", "") or "")
+            if not isinstance(edit, dict):
+                if not executor_on:
+                    return 0
+                deny(
+                    "write tool payload has an edit that is not an object, so it "
+                    "cannot be inspected."
+                )
+            fragment = edit.get("new_string")
+            if fragment is not None and not isinstance(fragment, str):
+                if not executor_on:
+                    return 0
+                deny(
+                    "write tool payload has an edit whose new_string is not a "
+                    "string, so it cannot be inspected."
+                )
+        # Scan proposed content for secrets. A notebook cell's new_source is
+        # content too, so a credential typed into one is inspected like a Write.
+        full_content = tool_input.get("content") or ""
+        content = full_content or tool_input.get("new_string") or ""
+        new_source = tool_input.get("new_source") or ""
+        if new_source:
+            content = f"{content}\n{new_source}" if content else new_source
+        for edit in fragments:
+            content += "\n" + (edit.get("new_string") or "")
         secret = find_secret(content)
         if secret:
             deny(
@@ -842,9 +951,16 @@ def main() -> int:
         )
         if risk_issue:
             deny(risk_issue)
-        # Executor mode last: the security denials above carry more specific,
-        # more urgent messages, so they should win when both would fire.
-        if executor_mode_enabled() and not executor_mode_exempt(file_path):
+        # The size cap outranks the exemption, exactly as in the Kilo hook: a
+        # payload past the read cap cannot be inspected, so a write of any size
+        # to delegation plumbing is denied too.
+        if executor_on and len(raw) > EXECUTOR_MODE_MAX_PAYLOAD:
+            deny(
+                f"write tool payload is {len(raw)} bytes, past the "
+                f"{EXECUTOR_MODE_MAX_PAYLOAD}-byte read cap, so it cannot be "
+                f"inspected. Split the write or route it to a worker."
+            )
+        if executor_on and not executor_mode_exempt(file_path):
             deny(
                 f"executor mode is ON -- the orchestrator does not write files "
                 f"directly. Route this change to a worker:\n"

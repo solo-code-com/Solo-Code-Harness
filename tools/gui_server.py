@@ -236,6 +236,12 @@ def change_summary(root: Path = ROOT) -> dict[str, str]:
 # ── executor mode (mirrors .claude/hooks/guard.py) ───────────────────────────
 _EXECUTOR_OFF = frozenset({"off", "0", "disabled", "false", "no"})
 
+#: The exact set every other reader strips (executor-mode.js, guard_hook.py and
+#: the OpenCode plugin). A full Unicode strip also removes U+FEFF and U+00A0, so
+#: `off` followed by a non-ASCII space would read as off here while the other
+#: engines keep the gate ON. Space, tab, CR and LF, and nothing else.
+_ASCII_WHITESPACE = " \t\r\n"
+
 # Per-worker write fence, for the console's status panel. "read-only" means the
 # wrapper refuses writes without an explicit flag; "unfenced" means the delegate
 # wrapper enforces no write boundary of its own.
@@ -253,7 +259,10 @@ def executor_mode_enabled(root: Path = ROOT) -> bool:
         raw = (root / ".solocode" / "executor-mode").read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return True
-    return raw.strip().split("#", 1)[0].strip().lower() not in _EXECUTOR_OFF
+    return (
+        raw.strip(_ASCII_WHITESPACE).split("#", 1)[0].strip(_ASCII_WHITESPACE).lower()
+        not in _EXECUTOR_OFF
+    )
 
 
 def executor_mode_set(on: bool, root: Path = ROOT) -> None:

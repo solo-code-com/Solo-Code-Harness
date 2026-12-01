@@ -184,6 +184,35 @@ function isExcludedPath(filePath) {
   return excluded.some(dir => filePath.includes(`/${dir}/`) || filePath.includes(`\\${dir}\\`));
 }
 
+// Every field that can carry the text a write tool puts on disk. A payload may
+// carry several at once -- a NotebookEdit always has new_source, and an edit
+// payload can add content beside it -- so each present field is scanned.
+// Taking the first non-empty one let content or text hide a credential in
+// new_source.
+const CONTENT_FIELDS = [
+  'content',
+  'new_str',
+  'text',
+  'CodeContent',
+  'ReplacementContent',
+  'ReplacementChunks',
+  'new_source',
+];
+
+function contentTexts(toolInput) {
+  const texts = [];
+  for (const field of CONTENT_FIELDS) {
+    const value = toolInput[field];
+    if (typeof value === 'string') {
+      if (value) texts.push(value);
+    } else if (field === 'ReplacementChunks' && value) {
+      // A chunk list is content too; the JSON round-trip keeps it scannable.
+      texts.push(JSON.stringify(value));
+    }
+  }
+  return texts;
+}
+
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
@@ -218,8 +247,20 @@ process.stdin.on('end', () => {
   }
 
   const toolInput = input.tool_input || {};
-  const filePath = toolInput.file_path || toolInput.path || toolInput.TargetFile || toolInput.AbsolutePath || toolInput.DirectoryPath || toolInput.uri || '';
-  const content = toolInput.content || toolInput.new_str || toolInput.text || toolInput.CodeContent || toolInput.ReplacementContent || (toolInput.ReplacementChunks ? JSON.stringify(toolInput.ReplacementChunks) : '') || '';
+  // A NotebookEdit writes notebook_path, so that is the path the prose/config
+  // tier is judged on; file_path is not its target (tools/guard_hook.py reads
+  // the same field). Without this, `file_path: README.md` made a notebook cell
+  // look like prose and its credential merely warned.
+  const notebookPath = input.tool_name === 'NotebookEdit'
+    && typeof toolInput.notebook_path === 'string'
+    && toolInput.notebook_path
+    ? toolInput.notebook_path
+    : '';
+  const filePath = notebookPath || toolInput.file_path || toolInput.path || toolInput.TargetFile || toolInput.AbsolutePath || toolInput.DirectoryPath || toolInput.uri || toolInput.notebook_path || '';
+  // A notebook cell's new_source is content too: NotebookEdit writes the cell
+  // through it, so a credential typed into one is scanned like a Write -- and
+  // every other content field present is scanned alongside it, not instead.
+  const content = contentTexts(toolInput).join('\n');
 
   // Skip excluded paths
   if (isExcludedPath(filePath)) {
