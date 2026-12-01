@@ -27,6 +27,14 @@ def test_changed_paths_parses_modified_untracked_and_renamed_entries():
     ]
 
 
+def test_changed_paths_keeps_a_quoted_name_holding_the_rename_arrow():
+    """An arrow inside a quoted name is content: only the real one splits."""
+    porcelain = 'R  "src/x -> y.py" -> tools/z.py\n'
+
+    assert control_paths.changed_paths(porcelain) == ["src/x -> y.py", "tools/z.py"]
+    assert control_paths.violations(porcelain) == ["tools/z.py"]
+
+
 def test_violations_reports_control_paths_only():
     porcelain = " M tools/x.py\n?? src/app.py\n M AGENTS.md\n"
 
@@ -63,3 +71,27 @@ def test_new_violations_ignores_pre_existing_dirt():
     before = " M tools/old_edit.py\n"
     after = before + " M tools/new_edit.py\n"
     assert control_paths.new_violations(before, after) == ["tools/new_edit.py"]
+
+
+def test_dot_slash_prefix_is_normalised():
+    """git can spell a tracked path with a leading ./ segment."""
+    assert control_paths.violations(" M ./tools/x.py\n") == ["tools/x.py"]
+
+
+def test_backslash_separator_is_normalised():
+    """A Windows caller may hand us a backslash separator."""
+    assert control_paths.violations(" M tools\\x.py\n") == ["tools/x.py"]
+    assert control_paths.violations(" M ./tools\\x.py\n") == ["tools/x.py"]
+
+
+def test_upper_case_tools_is_not_a_control_path():
+    """Case folding is deliberately NOT applied, and that is a trade-off.
+
+    Folding would catch a worker that spelled the directory `Tools/`, but on
+    a case-sensitive filesystem `Tools/x` is a different directory that the
+    harness does not own, so folding would report a violation for a path the
+    repo legitimately tracks. A false positive breaks honest delegations,
+    while the missed spelling is unreachable through git, which always emits
+    the real on-disk name. The loss is accepted, not overlooked.
+    """
+    assert control_paths.violations(" M Tools/x.py\n") == []

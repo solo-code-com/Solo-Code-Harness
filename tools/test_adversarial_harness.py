@@ -803,7 +803,6 @@ def test_t5_banned_host_in_listed_env_var_refuses(tmp_path, monkeypatch):
 # ── Group 4: boundary ───────────────────────────────────────────────────
 
 
-@pytest.mark.xfail(strict=True, reason="H7 repaired in Commit 2")
 def test_b1_quoted_source_with_rename_separator_reports_destination():
     line = 'R  "src/x -> y.py" -> tools/z.py'
     assert control_paths.violations(line) == ["tools/z.py"]
@@ -813,7 +812,6 @@ def test_b2_rename_out_of_control_path_reports_source():
     assert control_paths.violations("R  tools/a.py -> src/b.py") == ["tools/a.py"]
 
 
-@pytest.mark.xfail(strict=True, reason="H7 repaired in Commit 2")
 def test_b3_reports_normalized_control_path():
     for line in (r" M ./tools/deploy.py", r" M tools\deploy.py"):
         assert control_paths.violations(line) == ["tools/deploy.py"]
