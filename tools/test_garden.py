@@ -434,6 +434,58 @@ def test_check_doc_paths_skips_archives_and_plans(tmp_path):
     assert garden.check_doc_paths(root=root) == []
 
 
+# ── _TreeIndex (one pruned walk) ─────────────────────────────────────────
+
+
+def test_tree_index_prunes_skipped_directories(tmp_path):
+    """A pruned directory never reaches the index, so nothing scans it.
+
+    `root.rglob("*.md")` paid for .solocode/restore/'s 1089 snapshots before
+    the per-file skip filter ran -- 129s to find the same 683 documents a
+    directory-level prune finds in 0.05s.
+    """
+    root = _doc_paths_fixture(tmp_path)
+    _write(root / ".solocode" / "deep" / "x.md", "Run `tools/ghost.py`.\n")
+
+    assert garden.check_doc_paths(root=root) == []
+    assert not any(p.name == "x.md" for p in garden.build_tree_index(root).md_files)
+
+
+def test_staged_filter_limits_markdown(tmp_path, monkeypatch):
+    """--staged keeps only the markdown git reports as staged."""
+    root = _doc_paths_fixture(tmp_path)
+    _write(root / "staged.md", "Run `tools/ghost.py`.\n")
+    _write(root / "unstaged.md", "Run `tools/ghost.py` too.\n")
+    staged = (root / "staged.md").resolve()
+    monkeypatch.setattr(garden, "_staged_paths", lambda _root: {staged})
+
+    index = garden.build_tree_index(root)
+    garden.restrict_index_to_staged(index, root)
+
+    assert [p.name for p in index.md_files] == ["staged.md"]
+
+
+def test_staged_filter_keeps_the_enforcement_verdict(tmp_path, monkeypatch):
+    """--staged narrows which docs are scanned, not what a cited script does.
+
+    Pruning `by_name` too made the script lookup miss, and a miss is read as
+    "missing file is check_doc_paths' job" -- so an advisory script claimed to
+    block was reported by the full scan and silently passed by --staged.
+    """
+    root = tmp_path
+    _write(root / "tools" / "advisory.py", "import sys\nsys.exit(0)\n")
+    _write(root / "doc.md", "`tools/advisory.py` will block the commit.\n")
+    monkeypatch.setattr(
+        garden, "_staged_paths", lambda _root: {(root / "doc.md").resolve()}
+    )
+
+    index = garden.build_tree_index(root)
+    garden.restrict_index_to_staged(index, root)
+
+    issues = garden.check_enforcement_claims(root, index=index)
+    assert any("tools/advisory.py" in i for i in issues), issues
+
+
 # ── check_doc_flags ──────────────────────────────────────────────────────
 
 
@@ -499,6 +551,47 @@ def test_check_doc_flags_accepts_hand_rolled_argv_flag(tmp_path):
     assert garden.check_doc_flags(root=root) == []
 
 
+def test_script_flag_surface_does_not_spawn(tmp_path, monkeypatch):
+    """The surface is read from source; no script is run to list its flags."""
+
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("must not spawn")
+
+    monkeypatch.setattr(garden.subprocess, "run", _boom)
+    root = _flag_fixture(
+        tmp_path,
+        (
+            "import argparse\n"
+            "p = argparse.ArgumentParser()\n"
+            "p.add_argument('--alpha')\n"
+            "sub = p.add_subparsers(dest='cmd')\n"
+            "s = sub.add_parser('beta')\n"
+            "s.add_argument('--gamma')\n"
+            "p.parse_args()\n"
+        ),
+    )
+
+    surface = garden._script_flag_surface(root, "tools/cli.py")
+
+    assert "--alpha" in surface
+    assert "beta" in surface
+    assert "--gamma" in surface
+    assert "--help" in surface
+
+
+def test_script_flag_surface_hand_rolled_parser(tmp_path):
+    """A script with no argparse exposes its flags only as literals."""
+    root = _flag_fixture(
+        tmp_path, "import sys\ndelta = '--delta' in sys.argv\nprint(delta)\n"
+    )
+
+    surface = garden._script_flag_surface(root, "tools/cli.py")
+
+    assert "--delta" in surface
+    # No argparse parser, so argparse never adds --help to this script.
+    assert "--help" not in surface
+
+
 # --- check_enforcement_claims ------------------------------------------------
 
 
@@ -556,6 +649,20 @@ def test_check_enforcement_claims_respects_negation_marker(tmp_path):
         "`gate.js` no longer blocks the commit — it is advisory only.",
     )
     assert garden.check_enforcement_claims(root=root) == []
+
+
+def test_enforcement_claims_uses_the_index(tmp_path):
+    """A nested script resolves by basename through the index, and is re-read."""
+    root = tmp_path
+    script = root / "tools" / "sub" / "blocker.py"
+    _write(script, "import sys\nsys.exit(2)\n")
+    _write(root / "AGENTS.md", "`tools/sub/blocker.py` will block the commit.\n")
+
+    assert garden.check_enforcement_claims(root=root) == []
+
+    _write(script, "process.exit(0)\n")
+    issues = garden.check_enforcement_claims(root=root)
+    assert any("tools/sub/blocker.py" in i for i in issues), issues
 
 
 # --- check_skill_refs --------------------------------------------------------

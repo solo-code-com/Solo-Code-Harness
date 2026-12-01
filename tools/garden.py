@@ -11,7 +11,8 @@ first-class primary engine — see .harness.lock and .kilo/memory/MEMORY.md
 "Decisions" section.
 
 Usage:
-    python tools/garden.py
+    python tools/garden.py             # full scan
+    python tools/garden.py --staged    # only staged markdown (interactive)
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import ast
 import json
 import os
 import re
-import subprocess  # noqa: S404 — runs `--help` on this repo's own scripts only
+import subprocess  # noqa: S404 — runs `git ls-files` / `git diff` only
 import sys
 from pathlib import Path
 
@@ -90,6 +91,78 @@ def _doc_scan_skip_dirs(root: Path) -> set[str]:
         if entry.is_dir() and entry.name not in tracked_top_level
     )
     return skip
+
+
+class _TreeIndex:
+    """One pruned walk, shared by the checks that mine markdown."""
+
+    def __init__(self, root: Path, skip_dirs: set[str]) -> None:
+        self.md_files: list[Path] = []
+        self.by_name: dict[str, list[Path]] = {}
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+            base = Path(dirpath)
+            for name in filenames:
+                path = base / name
+                self.by_name.setdefault(name, []).append(path)
+                if name.endswith(".md"):
+                    self.md_files.append(path)
+        # Sorted so the issue order is the one `sorted(root.rglob("*.md"))`
+        # produced: the checks published that order before this index existed.
+        self.md_files.sort()
+
+
+def build_tree_index(root: Path, skip_dirs: set[str] | None = None) -> _TreeIndex:
+    """Walk `root` once, pruning skip directories, and index what it finds.
+
+    `root.rglob("*.md")` pays for the whole tree before any filter runs: on this
+    repo it returned 741,413 paths in 129s because .solocode/restore/ holds 1089
+    snapshots of the same 683 markdown files. Pruning at the directory level is
+    the same answer in 0.05s. Deliberately not memoised -- the tests build fresh
+    trees, and a global keyed by root would serve a stale index after a write.
+    """
+    return _TreeIndex(
+        root, _doc_scan_skip_dirs(root) if skip_dirs is None else skip_dirs
+    )
+
+
+def _staged_paths(root: Path) -> set[Path] | None:
+    """Resolved paths git reports as staged, or None when git cannot answer."""
+    try:
+        proc = subprocess.run(  # noqa: S603 — fixed argv, no shell
+            ["git", "-C", str(root), "diff", "--cached", "--name-only"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return {
+        (root / line.strip()).resolve()
+        for line in proc.stdout.splitlines()
+        if line.strip()
+    }
+
+
+def restrict_index_to_staged(index: _TreeIndex, root: Path) -> None:
+    """Restrict the markdown list of `index` in place to what git has staged.
+
+    An interactive convenience only: the commit hook keeps running the full
+    scan, so a narrowed markdown list cannot let a gate pass that the full one
+    fails. `by_name` stays whole on purpose -- it is the lookup table that
+    locates a script's source, so narrowing it would change the *verdict* for a
+    script cited by a staged doc (a pruned entry reads as "no such file", which
+    check_enforcement_claims treats as a pass) rather than only changing which
+    documents get scanned. When git cannot answer, the index is left alone
+    rather than emptied.
+    """
+    keep = _staged_paths(root)
+    if keep is None:
+        return
+    index.md_files = [p for p in index.md_files if p.resolve() in keep]
 
 
 _HISTORICAL_DOCS_FILE = Path("tools") / "config" / "historical-docs.txt"
@@ -1081,7 +1154,7 @@ _PATH_NEGATION_MARKERS = (
 _RUNTIME_PATH_PREFIXES = (".solocode/", ".kilo/logs/", ".claude/logs/")
 
 
-def check_doc_paths(root: Path = ROOT) -> list[str]:
+def check_doc_paths(root: Path = ROOT, *, index: _TreeIndex | None = None) -> list[str]:
     """Verify that repo paths cited in docs actually resolve on disk.
 
     Motivated by three real cases that survived every gate for months:
@@ -1098,8 +1171,11 @@ def check_doc_paths(root: Path = ROOT) -> list[str]:
     issues: list[str] = []
     skip_dirs = _doc_scan_skip_dirs(root)
     top_level = {p.name for p in root.iterdir() if p.name not in skip_dirs}
+    if index is None:
+        index = build_tree_index(root)
+    historical = historical_docs(root)
 
-    for md in sorted(root.rglob("*.md")):
+    for md in index.md_files:
         # Check relative path parts from root, not absolute path
         try:
             rel_parts = md.relative_to(root).parts
@@ -1107,7 +1183,7 @@ def check_doc_paths(root: Path = ROOT) -> list[str]:
             continue
         if any(part in skip_dirs for part in rel_parts):
             continue
-        if md.relative_to(root).as_posix() in historical_docs(root):
+        if md.relative_to(root).as_posix() in historical:
             continue
         # Archives and plan snapshots describe history; paths may be gone by design.
         posix = md.as_posix()
@@ -1142,36 +1218,45 @@ def check_doc_paths(root: Path = ROOT) -> list[str]:
 def _script_flag_surface(root: Path, script: str) -> str:
     """Every string in which a valid flag for `script` could appear.
 
-    Combines top-level --help, each subcommand's --help, and the source
-    text itself. Union rather than any single source: argparse omits
-    subcommand flags from the top-level help, and hand-rolled sys.argv
-    parsers produce no help at all.
+    The source text is the surface, plus the string literals handed to
+    argparse's `add_argument` / `add_option` / `add_parser` calls. No process is
+    spawned: a literal flag string always appears in the file that defines the
+    parser, and a flag generated from a non-literal cannot be documented
+    reliably in the first place, so reading the source covers the flags that
+    running `--help` used to list -- including a hand-rolled sys.argv parser,
+    which produces no help output at all. `--help` is added when the file builds
+    an argparse parser, because argparse injects `-h/--help` into every parser
+    and subparser itself, so no literal in the file spells it out.
     """
-    parts: list[str] = []
     try:
-        parts.append((root / script).read_text(encoding="utf-8", errors="ignore"))
+        source = (root / script).read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return ""
 
-    def _help(*args: str) -> str:
-        try:
-            proc = subprocess.run(  # noqa: S603 — fixed argv, repo-local script
-                [sys.executable, script, *args],
-                capture_output=True,
-                text=True,
-                timeout=60,
-                cwd=root,
-            )
-            return proc.stdout + proc.stderr
-        except (OSError, subprocess.SubprocessError):
-            return ""
-
-    top = _help("--help")
-    parts.append(top)
-    # `{show,features,sessions}` — argparse's subcommand listing
-    for match in re.finditer(r"\{([a-z0-9_,-]+)\}", top):
-        for sub in match.group(1).split(","):
-            parts.append(_help(sub, "--help"))
+    parts = [source]
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+    wanted = {"add_argument", "add_option", "add_parser"}
+    argparse_help = False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = getattr(func, "attr", None) or getattr(func, "id", None)
+        if name in {"ArgumentParser", "add_parser"}:
+            argparse_help = True
+        if name not in wanted:
+            continue
+        for arg in node.args:
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                parts.append(arg.value)
+        for kw in node.keywords:
+            if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                parts.append(kw.value.value)
+    if argparse_help:
+        parts.append("--help")
     return "\n".join(parts)
 
 
@@ -1181,20 +1266,20 @@ _DOC_CMD = re.compile(
 _LONG_FLAG = re.compile(r"(--[a-z][a-z0-9-]*)")
 
 
-def check_doc_flags(root: Path = ROOT) -> list[str]:
-    """Verify CLI flags shown in docs actually exist in the script's --help.
+def check_doc_flags(root: Path = ROOT, *, index: _TreeIndex | None = None) -> list[str]:
+    """Verify CLI flags shown in docs actually exist in the script's source.
 
     check_doc_paths() proves a cited file exists; it cannot tell whether the
     *invocation* is real. Three `.gemini/` commands told agents to run
-    `python tools/garden.py --strict` -- garden.py never reads sys.argv at
-    all, so the flag was silently ignored and the docs implied a strict mode
-    that does not exist.
+    `python tools/garden.py --strict` -- garden.py reads no argument but
+    `--staged`, so the flag was silently ignored and the docs implied a strict
+    mode that does not exist.
 
     Only long flags on scripts inside tools/ and .github/scripts/ are
     checked. Verification is deliberately generous, because a false
     positive here would push someone to delete a working flag:
-      - subcommand flags are covered by also reading `<script> <sub>
-        --help` (argparse hides them from the top-level help);
+      - subcommand flags are covered by reading the literals passed to
+        `add_parser`, which argparse hides from the top-level help;
       - the flag is accepted if it appears in the script source at all,
         which covers tools that parse `sys.argv` by hand and therefore
         have no argparse help (e.g. security_scan.py's `--strict`).
@@ -1202,8 +1287,11 @@ def check_doc_flags(root: Path = ROOT) -> list[str]:
     issues: list[str] = []
     skip_dirs = _doc_scan_skip_dirs(root)
     help_cache: dict[str, str] = {}
+    if index is None:
+        index = build_tree_index(root)
+    historical = historical_docs(root)
 
-    for md in sorted(root.rglob("*.md")):
+    for md in index.md_files:
         # Check relative path parts from root, not absolute path
         try:
             rel_parts = md.relative_to(root).parts
@@ -1211,7 +1299,7 @@ def check_doc_flags(root: Path = ROOT) -> list[str]:
             continue
         if any(part in skip_dirs for part in rel_parts):
             continue
-        if md.relative_to(root).as_posix() in historical_docs(root):
+        if md.relative_to(root).as_posix() in historical:
             continue
         posix = md.as_posix()
         if "decisions-archive" in md.name or "/plans/" in posix:
@@ -1247,7 +1335,7 @@ def check_doc_flags(root: Path = ROOT) -> list[str]:
                     if flag not in help_text:
                         issues.append(
                             f"{md.relative_to(root).as_posix()}:{lineno} documents "
-                            f"`python {script} {flag}` — no such flag in --help"
+                            f"`python {script} {flag}` — no such flag in the script"
                         )
     return issues
 
@@ -1269,7 +1357,9 @@ _CAN_BLOCK = re.compile(
 )
 
 
-def check_enforcement_claims(root: Path = ROOT) -> list[str]:
+def check_enforcement_claims(
+    root: Path = ROOT, *, index: _TreeIndex | None = None
+) -> list[str]:
     """Verify that a script described as blocking can actually block.
 
     check_doc_paths/check_doc_flags prove a citation *resolves*; neither
@@ -1287,8 +1377,11 @@ def check_enforcement_claims(root: Path = ROOT) -> list[str]:
     issues: list[str] = []
     skip_dirs = _doc_scan_skip_dirs(root)
     verdict: dict[str, bool] = {}
+    if index is None:
+        index = build_tree_index(root)
+    historical = historical_docs(root)
 
-    for md in sorted(root.rglob("*.md")):
+    for md in index.md_files:
         # Check relative path parts from root, not absolute path
         try:
             rel_parts = md.relative_to(root).parts
@@ -1296,7 +1389,7 @@ def check_enforcement_claims(root: Path = ROOT) -> list[str]:
             continue
         if any(part in skip_dirs for part in rel_parts):
             continue
-        if md.relative_to(root).as_posix() in historical_docs(root):
+        if md.relative_to(root).as_posix() in historical:
             continue
         posix = md.as_posix()
         if "decisions-archive" in md.name or "/plans/" in posix:
@@ -1314,7 +1407,7 @@ def check_enforcement_claims(root: Path = ROOT) -> list[str]:
             for script in _SCRIPT_IN_BACKTICKS.findall(line):
                 if script not in verdict:
                     hits = []
-                    for p in root.rglob(script.split("/")[-1]):
+                    for p in index.by_name.get(script.rsplit("/", 1)[-1], []):
                         if not p.is_file():
                             continue
                         try:
@@ -1853,11 +1946,20 @@ def check_hook_references(root: Path = ROOT) -> list[str]:
     return issues
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     kilo = ROOT / ".kilo"
+    args = list(sys.argv[1:] if argv is None else argv)
 
     all_issues: list[str] = []
     skip_skills = _load_skip_skills()
+
+    # One pruned walk, shared by the three checks that mine markdown, so a full
+    # run walks the tree once instead of four times. `--staged` narrows it to
+    # the index for an interactive run; the commit hook always runs the full
+    # scan, so the narrowed form can only ever report less, never pass more.
+    index = build_tree_index(ROOT)
+    if "--staged" in args:
+        restrict_index_to_staged(index, ROOT)
 
     # Symlinks in the harness dirs -- every check below reads through them, so
     # a link can make a mirror compare equal while pointing outside the repo.
@@ -1973,7 +2075,7 @@ def main() -> int:
 
     # Document paths — do cited repo paths actually resolve?
     print("\n--- Document Paths ---")
-    path_issues = check_doc_paths(ROOT)
+    path_issues = check_doc_paths(ROOT, index=index)
     if path_issues:
         print("[DRIFT] Docs cite paths that do not exist:")
         for i in path_issues:
@@ -1984,7 +2086,7 @@ def main() -> int:
 
     # Document flags — do documented CLI invocations actually accept them?
     print("\n--- Document Flags ---")
-    flag_issues = check_doc_flags(ROOT)
+    flag_issues = check_doc_flags(ROOT, index=index)
     if flag_issues:
         print("[DRIFT] Docs document flags that do not exist:")
         for i in flag_issues:
@@ -2006,7 +2108,7 @@ def main() -> int:
 
     # Enforcement claims — can a script called "blocking" actually block?
     print("\n--- Enforcement Claims ---")
-    enforce_issues = check_enforcement_claims(ROOT)
+    enforce_issues = check_enforcement_claims(ROOT, index=index)
     if enforce_issues:
         print("[DRIFT] Docs claim enforcement that the script cannot perform:")
         for i in enforce_issues:
