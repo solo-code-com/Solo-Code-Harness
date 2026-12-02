@@ -22,7 +22,6 @@ script could not actually fix. All three are byte-for-byte copies now, so they
 are synced here and garden's advice holds true.
 
 Usage:
-    python tools/generate_harness.py --harness claude
     python tools/generate_harness.py --harness opencode
     python tools/generate_harness.py --harness all
     python tools/generate_harness.py --harness all --include-all
@@ -98,9 +97,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--harness",
         choices=["all", "opencode"],
         default="all",
-        help="Which engine to generate. 'all' emits claude + opencode. The "
-        ".copilot/.gemini instruction, memory and skill-body mirrors are synced "
-        "on every run, for any --harness value.",
+        help="Which engine to generate. 'all' emits the OpenCode engine; the "
+        ".gemini instruction, agent and skill mirrors are synced on every run, "
+        "for any --harness value.",
     )
     parser.add_argument(
         "--include-all",

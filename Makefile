@@ -6,15 +6,14 @@
 # Resolve Python: try python3, then python, then py (Windows launcher)
 PY := $(shell command -v python3 2>/dev/null || command -v python 2>/dev/null || echo py)
 
-.PHONY: help generate generate-claude validate garden lint-budget stdlib-only text-hygiene bypass-claims prose lint-pin test test-integration portfolio retention eval check security-scan gitleaks
+.PHONY: help generate validate garden lint-budget stdlib-only text-hygiene bypass-claims prose lint-pin test test-integration portfolio retention eval check security-scan gitleaks
 
 help:
 	@echo "Solo-Code Harness — Quality Gates"
 	@echo "=================================="
 	@echo ""
 	@echo "Development:"
-	@echo "  make generate           Regenerate the Claude Code engine from .kilo/ source"
-	@echo "  make generate-claude    Same as 'make generate' (alias)"
+	@echo "  make generate           Regenerate every engine mirror from .kilo/ source"
 	@echo "  make validate           Validate agent/skill frontmatter (.kilo/ + .opencode/skills)"
 	@echo "  make garden             Drift detection (.kilo/ <-> generated engines)"
 	@echo "  make lint-budget        Ratchet for S/BLE rules absent from .ruff.toml"
@@ -35,10 +34,7 @@ help:
 	@echo ""
 
 generate:
-	$(PY) tools/generate_harness.py --harness claude
-
-generate-claude:
-	$(PY) tools/generate_harness.py --harness claude
+	$(PY) tools/generate_harness.py --harness all
 
 validate:
 	$(PY) tools/validate_schemas.py
