@@ -56,8 +56,15 @@ from __future__ import annotations
 import contextlib
 import json
 import shutil
+import sys
 from pathlib import Path
 from typing import Any
+
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import workspace_snapshot  # noqa: E402
 
 TOOLS_DIR = Path(__file__).resolve().parent
 ROOT_DIR = TOOLS_DIR.parent
@@ -848,14 +855,23 @@ _BASE_BASH_RULES: list[tuple[str, str]] = [
 ]
 
 
-def _write_if_changed(path: Path, content: str) -> None:
+def _write_if_changed(path: Path, content: str, owned: set[Path] | None = None) -> None:
     """Write `content` as LF text, but only when it differs from what is there.
 
     An unconditional write bumps mtime, and `git status` then reports every
     generated artifact as modified while `git diff` shows nothing at all -- it
     compares stat first and only reads content on `git diff`. The retired Claude
     engine carried the same guard.
+
+    `owned` receives the path whether or not the bytes changed: ownership is
+    what the generator is responsible for, not what it rewrote.
     """
+    if owned is not None:
+        owned.add(path)
+    if workspace_snapshot.is_reparse_point(path.parent):
+        # Writing here would publish generated content outside the repository.
+        print(f"  [SKIP] {path.name} (parent is a reparse point)")
+        return
     if path.exists():
         with contextlib.suppress(OSError, UnicodeDecodeError):
             if path.read_text(encoding="utf-8") == content:
@@ -1007,7 +1023,9 @@ def _convert_agent_frontmatter(frontmatter: str) -> str:
     return "\n".join(rendered).rstrip("\n")
 
 
-def generate_agents(kilo_root: Path, opencode_root: Path) -> int:
+def generate_agents(
+    kilo_root: Path, opencode_root: Path, owned: set[Path] | None = None
+) -> int:
     src_dir = kilo_root / "agents"
     dst_dir = opencode_root / "agents"
     if not src_dir.is_dir():
@@ -1024,14 +1042,24 @@ def generate_agents(kilo_root: Path, opencode_root: Path) -> int:
         fm = _convert_agent_frontmatter(split[1].strip("\n"))
         body = split[2].lstrip("\n")
         new_content = f"---\n{fm}\n---\n{body}"
-        _write_if_changed(dst_dir / agent_file.name, new_content)
+        _write_if_changed(dst_dir / agent_file.name, new_content, owned)
         copied += 1
         print(f"  [GEN] agents/{agent_file.name}")
+    # A mirror file whose source was deleted is pruned: the manifest drops an
+    # entry no generator declares, so leaving the file behind turned a plain
+    # `rm .kilo/agents/<name>.md` into a permanent "unexpected:" exit 1.
+    for existing in sorted(p for p in dst_dir.glob("*.md") if p.is_file()):
+        if existing.name in {a.name for a in src_dir.glob("*.md")}:
+            continue
+        existing.unlink()
+        print(f"  [PRUNE] agents/{existing.name} (no source agent)")
     print(f"OpenCode agents generated: {copied}")
     return 0
 
 
-def generate_commands(kilo_root: Path, opencode_root: Path) -> int:
+def generate_commands(
+    kilo_root: Path, opencode_root: Path, owned: set[Path] | None = None
+) -> int:
     src_dir = kilo_root / "command"
     dst_dir = opencode_root / "commands"
     if not src_dir.is_dir():
@@ -1041,9 +1069,16 @@ def generate_commands(kilo_root: Path, opencode_root: Path) -> int:
     copied = 0
     for cmd_file in sorted(src_dir.glob("*.md")):
         content = cmd_file.read_text(encoding="utf-8")
-        _write_if_changed(dst_dir / cmd_file.name, content)
+        _write_if_changed(dst_dir / cmd_file.name, content, owned)
         copied += 1
         print(f"  [GEN] commands/{cmd_file.name}")
+    # Same rule as agents: a command deleted from .kilo/command/ leaves a mirror
+    # file nothing declares, which `strays()` reports on every run forever.
+    for existing in sorted(p for p in dst_dir.glob("*.md") if p.is_file()):
+        if existing.name in {c.name for c in src_dir.glob("*.md")}:
+            continue
+        existing.unlink()
+        print(f"  [PRUNE] commands/{existing.name} (no source command)")
     print(f"OpenCode commands generated: {copied}")
     return 0
 
@@ -1127,7 +1162,9 @@ def _instruction_skill_doc(path: Path) -> tuple[str, str]:
     return path.stem, description
 
 
-def generate_instruction_skills(kilo_root: Path, opencode_root: Path) -> int:
+def generate_instruction_skills(
+    kilo_root: Path, opencode_root: Path, owned: set[Path] | None = None
+) -> int:
     """Emit .kilo/instruction/*.md as on-demand OpenCode v2 skills.
 
     v2 loads only AGENTS.md for always-on guidance; file-type rules are better
@@ -1158,13 +1195,19 @@ def generate_instruction_skills(kilo_root: Path, opencode_root: Path) -> int:
         )
         skill_dir = dst_dir / src.stem
         skill_dir.mkdir(parents=True, exist_ok=True)
-        _write_if_changed(skill_dir / "SKILL.md", content)
+        _write_if_changed(skill_dir / "SKILL.md", content, owned)
         generated += 1
         print(f"  [GEN] skills/{src.stem}/SKILL.md")
     for existing in sorted(p for p in dst_dir.iterdir() if p.is_dir()):
-        if existing.name not in expected:
-            shutil.rmtree(existing)
-            print(f"  [PRUNE] skills/{existing.name}/ (no source instruction)")
+        if existing.name in expected:
+            continue
+        if workspace_snapshot.is_reparse_point(existing):
+            # rmtree on a junction raises OSError and takes the whole run down;
+            # the junction is already reported as blocked by the manifest.
+            print(f"  [SKIP] skills/{existing.name}/ (reparse point, not removing)")
+            continue
+        shutil.rmtree(existing)
+        print(f"  [PRUNE] skills/{existing.name}/ (no source instruction)")
     print(f"OpenCode instruction skills generated: {generated}")
     return 0
 
@@ -1173,6 +1216,7 @@ def generate_opencode_json(
     opencode_root: Path,
     root_dir: Path,
     disabled_skills: dict[str, str] | None = None,
+    owned: set[Path] | None = None,
 ) -> int:
     """Write root opencode.json in the OpenCode v2 schema.
 
@@ -1257,10 +1301,12 @@ def generate_opencode_json(
     }
     opencode_root.mkdir(parents=True, exist_ok=True)
     _write_if_changed(
-        root_dir / "opencode.json", json.dumps(root_config, indent=2) + "\n"
+        root_dir / "opencode.json", json.dumps(root_config, indent=2) + "\n", owned
     )
     _write_if_changed(
-        opencode_root / "opencode.json", json.dumps(local_config, indent=2) + "\n"
+        opencode_root / "opencode.json",
+        json.dumps(local_config, indent=2) + "\n",
+        owned,
     )
     note = (
         f" ({len(disabled_skills)} skill permission rule(s))" if disabled_skills else ""
@@ -1275,16 +1321,17 @@ def generate_all(
     root_dir: Path,
     *,
     skip_names: set[str] | None = None,
+    owned: set[Path] | None = None,
 ) -> int:
     # skip_names is retained for call-site compatibility; this engine no longer
     # mirrors skills (see prune_duplicate_skills).
     del skip_names
     opencode_root.mkdir(parents=True, exist_ok=True)
     print("--- OpenCode agents ---")
-    if generate_agents(kilo_root, opencode_root) != 0:
+    if generate_agents(kilo_root, opencode_root, owned) != 0:
         return 1
     print("--- OpenCode commands ---")
-    if generate_commands(kilo_root, opencode_root) != 0:
+    if generate_commands(kilo_root, opencode_root, owned) != 0:
         return 1
     print("--- OpenCode skills ---")
     if prune_duplicate_skills(kilo_root, opencode_root) != 0:
@@ -1292,12 +1339,12 @@ def generate_all(
     print("--- OpenCode instructions ---")
     if prune_instructions(opencode_root) != 0:
         return 1
-    if generate_instruction_skills(kilo_root, opencode_root) != 0:
+    if generate_instruction_skills(kilo_root, opencode_root, owned) != 0:
         return 1
     print("--- OpenCode config ---")
     if (
         generate_opencode_json(
-            opencode_root, root_dir, collect_disabled_skills(kilo_root)
+            opencode_root, root_dir, collect_disabled_skills(kilo_root), owned
         )
         != 0
     ):

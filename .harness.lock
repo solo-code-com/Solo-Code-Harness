@@ -11,9 +11,9 @@
 [harness]
 version = "4.3.1"
 source = "solo-code-io/solo-code-cli"
-generated_at = "2026-12-01T05:53:11Z"
+generated_at = "2026-12-02T01:37:01Z"
 mode = "root"
-content_fingerprint = "sha256:869297e696d6a0b6bfed88c6743acaa63863b6af20bd6189ad16790e85a2c253"
+content_fingerprint = "sha256:baddbc06c47a642bde58a0604f63efc4354c9911996f827b9d9fda69877c3201"
 # sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
 
 # --- ENGINE STATUS (v4.3.1) ---
@@ -77,6 +77,7 @@ paths = [
     ".github/workflows/release.yml",
     ".vscode/mcp.json",
     "tools/__init__.py",
+    "tools/affected_tests.py",
     "tools/agent_scope.py",
     "tools/antigravity_delegate.py",
     "tools/antigravity_probe.py",
@@ -124,6 +125,7 @@ paths = [
     "tools/jev_decide.py",
     "tools/kilo_cli_delegate.py",
     "tools/kilo_server_manager.py",
+    "tools/mirror_manifest.py",
     "tools/model_api.py",
     "tools/opencode-skip-skills.txt",
     "tools/opencode_delegate.py",
@@ -136,6 +138,7 @@ paths = [
     "tools/restore.py",
     "tools/retention.py",
     "tools/review_check.py",
+    "tools/review_pack.py",
     "tools/review_receipt.py",
     "tools/router.py",
     "tools/router_eval.py",
@@ -148,6 +151,7 @@ paths = [
     "tools/skills_engine.py",
     "tools/task_receipt.py",
     "tools/test_adversarial_harness.py",
+    "tools/test_affected_tests.py",
     "tools/test_agent_scope.py",
     "tools/test_antigravity_delegate.py",
     "tools/test_antigravity_probe.py",
@@ -186,6 +190,7 @@ paths = [
     "tools/test_kilo_executor_mode.py",
     "tools/test_kilo_server_manager.py",
     "tools/test_memory_manager_hook.py",
+    "tools/test_mirror_manifest.py",
     "tools/test_model_api.py",
     "tools/test_model_roles.py",
     "tools/test_no_freemodel.py",
@@ -200,6 +205,7 @@ paths = [
     "tools/test_restore.py",
     "tools/test_retention.py",
     "tools/test_review_check.py",
+    "tools/test_review_pack.py",
     "tools/test_review_receipt.py",
     "tools/test_router.py",
     "tools/test_router_eval.py",

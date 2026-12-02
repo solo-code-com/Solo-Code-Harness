@@ -66,11 +66,13 @@ def test_sync_is_idempotent(tmp_path):
     assert generate_harness.sync_instruction_mirrors(root / ".kilo", root) == 0
 
 
-def test_sync_does_not_invent_files(tmp_path):
-    """Engines carry different instruction subsets — don't add new ones.
+def test_sync_creates_a_missing_mirror_file(tmp_path):
+    """A new instruction file must reach the mirror, not wait for a hand copy.
 
-    garden.check_instructions() only diffs names present in both trees, so
-    creating files here would manufacture parity nobody asked for.
+    An earlier cut only updated files the mirror already carried, because engines
+    were assumed to carry different instruction subsets. Measured, the .gemini
+    instruction mirror carries exactly the files .kilo/instruction does, so
+    requiring a human to seed a new one turned a copy into a chore.
     """
     root = _fake_tree(tmp_path)
     _write(root / ".kilo" / "instruction" / "kilo-only.md", "X\n")
@@ -78,12 +80,22 @@ def test_sync_does_not_invent_files(tmp_path):
     generate_harness.sync_instruction_mirrors(root / ".kilo", root)
 
     for _, rel in MIRRORS:
-        assert not (root / rel / "kilo-only.md").exists(), "sync invented a file"
+        assert (root / rel / "kilo-only.md").read_text(encoding="utf-8") == "X\n"
 
 
-def test_sync_skips_absent_mirror_dirs(tmp_path):
+def test_sync_creates_an_absent_mirror_dir(tmp_path):
+    """A missing mirror directory is rebuilt, not skipped.
+
+    Skipping it added nothing to `owned`, so ensure() read every recorded entry
+    as pruned, rewrote the manifest without them and exited 0: deleting
+    .gemini/antigravity/instruction/ erased its entries in silence.
+    """
     _write(tmp_path / ".kilo" / "instruction" / "a.md", "A\n")
-    assert generate_harness.sync_instruction_mirrors(tmp_path / ".kilo", tmp_path) == 0
+
+    assert generate_harness.sync_instruction_mirrors(tmp_path / ".kilo", tmp_path) == 1
+    assert (tmp_path / ".gemini" / "antigravity" / "instruction" / "a.md").read_text(
+        encoding="utf-8"
+    ) == "A\n"
 
 
 def test_garden_remediation_command_actually_fixes_drift(tmp_path):
@@ -145,7 +157,14 @@ def test_memory_md_is_under_the_hard_cap():
         assert n < 8000, f"{engine}/memory/MEMORY.md is {n} chars (hard cap 8000)"
 
 
-# ─── skill body mirrors ──────────────────────────────────────────────────────
+# ─── skill mirrors ───────────────────────────────────────────────────
+#
+# A full byte copy, not a body splice. Gemini reads the same `name` and
+# `description` frontmatter Kilo does, and measured on 2026-12-01, 108 of the 110
+# .gemini skill files were already byte-identical to .kilo/. The two that were
+# not carried stale metadata -- one still named a retired model -- so preserving
+# the destination frontmatter preserved drift and left the manifest unable to
+# check the frontmatter at all.
 
 SKILL_MIRRORS = [
     (".gemini/antigravity", Path(".gemini") / "antigravity" / "skills"),
@@ -164,44 +183,95 @@ def _fake_skill_tree(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def test_skill_body_sync_repairs_drift(tmp_path):
+def test_skill_mirror_repairs_drift(tmp_path):
     root = _fake_skill_tree(tmp_path)
-    # Introduce drift in body of mirrors
-    _write(
-        root / ".gemini" / "antigravity" / "skills" / "plan" / "SKILL.md",
-        "---\ndescription: Gemini plan\n---\n# Plan\nDRIFTED body.\n",
-    )
+    mirror = root / ".gemini" / "antigravity" / "skills" / "plan" / "SKILL.md"
+    _write(mirror, "---\ndescription: Gemini plan\n---\n# Plan\nDRIFTED body.\n")
 
-    synced = generate_harness.sync_skill_body_mirrors(root / ".kilo", root)
+    synced = generate_harness.sync_skill_mirrors(root / ".kilo", root)
     assert synced == len(SKILL_MIRRORS)
 
-    gemini_text = (
-        root / ".gemini" / "antigravity" / "skills" / "plan" / "SKILL.md"
+    assert mirror.read_text(encoding="utf-8") == (
+        root / ".kilo" / "skill" / "plan" / "SKILL.md"
     ).read_text(encoding="utf-8")
-    assert "Gemini plan" in gemini_text
-    assert "Common instruction body." in gemini_text
-    assert "DRIFTED" not in gemini_text
+    assert "DRIFTED" not in mirror.read_text(encoding="utf-8")
 
     for label, rel in SKILL_MIRRORS:
         assert not garden.check_skill_content(root / ".kilo", root / rel, label)
 
 
-def test_skill_body_sync_is_idempotent(tmp_path):
+def test_skill_mirror_repairs_the_frontmatter_too(tmp_path):
+    """Keeping the destination frontmatter blessed its drift.
+
+    A mirror that said `Gemini plan` while the source said `Kilo plan` counted as
+    in sync as long as the bodies matched, so nothing could ever correct it --
+    including a frontmatter naming a retired model.
+    """
     root = _fake_skill_tree(tmp_path)
-    assert generate_harness.sync_skill_body_mirrors(root / ".kilo", root) == 0
+    mirror = root / ".gemini" / "antigravity" / "skills" / "plan" / "SKILL.md"
+
+    generate_harness.sync_skill_mirrors(root / ".kilo", root)
+
+    text = mirror.read_text(encoding="utf-8")
+    assert "Gemini plan" not in text
+    assert "Kilo plan" in text
 
 
-def test_skill_body_sync_does_not_invent_files(tmp_path):
+def test_skill_mirror_is_idempotent(tmp_path):
+    """The count is what was mirrored, not what was rewritten."""
+    root = _fake_skill_tree(tmp_path)
+    generate_harness.sync_skill_mirrors(root / ".kilo", root)
+
+    assert generate_harness.sync_skill_mirrors(root / ".kilo", root) == len(
+        SKILL_MIRRORS
+    )
+
+
+def test_skill_mirror_creates_a_new_skill(tmp_path):
+    """A new .kilo skill used to be permanently "unexpected".
+
+    The generator only updated skills the .gemini mirror already had, so the
+    manifest could never record the new one and every later run failed.
+    """
     root = _fake_skill_tree(tmp_path)
     _write(root / ".kilo" / "skill" / "kilo-only" / "SKILL.md", "---\n---\nBody\n")
-    generate_harness.sync_skill_body_mirrors(root / ".kilo", root)
+
+    generate_harness.sync_skill_mirrors(root / ".kilo", root)
+
     for _, rel in SKILL_MIRRORS:
-        assert not (root / rel / "kilo-only").exists()
+        assert (root / rel / "kilo-only" / "SKILL.md").read_text(
+            encoding="utf-8"
+        ) == "---\n---\nBody\n"
 
 
-def test_skill_body_sync_skips_absent_mirror_dirs(tmp_path):
+def test_skill_mirror_declares_every_file_it_owns(tmp_path):
+    """Ownership is declared, so an unchanged file is still the generator's."""
+    root = _fake_skill_tree(tmp_path)
+    owned: set[Path] = set()
+
+    generate_harness.sync_skill_mirrors(root / ".kilo", root, owned)
+
+    assert owned == {root / ".gemini" / "antigravity" / "skills" / "plan" / "SKILL.md"}
+
+
+def test_skill_mirror_creates_an_absent_mirror_dir(tmp_path):
+    """Same rule as the instruction mirror: an absent target is rebuilt."""
     _write(tmp_path / ".kilo" / "skill" / "a" / "SKILL.md", "---\n---\nBody\n")
-    assert generate_harness.sync_skill_body_mirrors(tmp_path / ".kilo", tmp_path) == 0
+
+    assert generate_harness.sync_skill_mirrors(tmp_path / ".kilo", tmp_path) == 1
+    assert (
+        tmp_path / ".gemini" / "antigravity" / "skills" / "a" / "SKILL.md"
+    ).is_file()
+
+
+def test_instruction_sync_declares_every_file_it_owns(tmp_path):
+    """Ownership is declared, so an unchanged file is still the generator's."""
+    root = _fake_tree(tmp_path)
+    owned: set[Path] = set()
+
+    generate_harness.sync_instruction_mirrors(root / ".kilo", root, owned)
+
+    assert owned == {root / rel / "rules-git.md" for _, rel in MIRRORS}
 
 
 def test_real_repo_skill_bodies_are_in_sync():
@@ -339,7 +409,7 @@ def test_harness_opencode_run_generates_the_opencode_engine(tmp_path, monkeypatc
 
     class _StubEngine:
         @staticmethod
-        def generate_all(kilo_root, opencode_dir, root, skip_names=None):
+        def generate_all(kilo_root, opencode_dir, root, skip_names=None, owned=None):
             calls.append((kilo_root, opencode_dir, root))
             return 3
 
@@ -393,13 +463,6 @@ def test_load_skip_list_names_each_entry(tmp_path, capsys):
     assert "- beta" in out
 
 
-def test_split_frontmatter_without_a_block_keeps_the_whole_text():
-    assert generate_harness._split_frontmatter("# Title\nbody\n") == (
-        "",
-        "# Title\nbody\n",
-    )
-
-
 # ─── agent mirrors ───────────────────────────────────────────────────────────
 
 AGENT_MIRRORS = [
@@ -432,14 +495,28 @@ def test_agent_sync_is_idempotent(tmp_path):
     assert generate_harness.sync_agent_mirrors(root / ".kilo", root) == 0
 
 
+def test_agent_sync_declares_every_file_it_owns(tmp_path):
+    """Ownership is declared, so an unchanged file is still the generator's."""
+    root = _fake_agent_tree(tmp_path)
+    owned: set[Path] = set()
+
+    generate_harness.sync_agent_mirrors(root / ".kilo", root, owned)
+
+    assert owned == {root / rel / "worker.md" for _, rel in AGENT_MIRRORS}
+
+
 def test_agent_sync_skips_an_absent_source_dir(tmp_path):
     assert generate_harness.sync_agent_mirrors(tmp_path / ".kilo", tmp_path) == 0
 
 
-def test_agent_sync_skips_absent_mirror_dirs(tmp_path):
+def test_agent_sync_creates_an_absent_mirror_dir(tmp_path):
+    """Same rule as the other two mirrors: an absent target is rebuilt."""
     _write(tmp_path / ".kilo" / "agents" / "worker.md", "SOURCE\n")
 
-    assert generate_harness.sync_agent_mirrors(tmp_path / ".kilo", tmp_path) == 0
+    assert generate_harness.sync_agent_mirrors(tmp_path / ".kilo", tmp_path) == 1
+    assert (tmp_path / ".gemini" / "antigravity" / "agents" / "worker.md").read_text(
+        encoding="utf-8"
+    ) == "SOURCE\n"
 
 
 def test_module_entry_point_exits_with_the_main_status(monkeypatch, capsys):
@@ -466,3 +543,229 @@ def test_agents_skills_are_generated_for_any_harness(tmp_path, monkeypatch):
     # that the vendor-neutral copy is produced regardless of --harness.
     generate_harness.main()
     assert (tmp_path / ".agents" / "skills" / "demo" / "SKILL.md").is_file()
+
+
+# ─── main(): --if-stale, --no-manifest and the manifest owner ────────────────
+
+
+class _ManifestStub:
+    """Stand-in for mirror_manifest so the flag logic is tested, not the tree."""
+
+    def __init__(self, calls):
+        self.calls = calls
+
+    def ensure(self, root, regenerate, owned):
+        # The real ensure() clears the set before asking the generator, so the
+        # stub has to as well: otherwise a second call would inherit the first
+        # run's declaration and the test would pass for the wrong reason.
+        self.calls.append(("ensure", root))
+        owned.clear()
+        return regenerate()
+
+
+DECLARED = Path(".opencode") / "skills" / "declared" / "SKILL.md"
+
+
+def _stub_args(monkeypatch, tmp_path, argv, calls):
+    monkeypatch.setattr(generate_harness, "ROOT_DIR", tmp_path)
+    monkeypatch.setattr(generate_harness, "SKIP_FILE", tmp_path / "absent-skip.txt")
+
+    def fake_generate(harness, kilo, skip, root, owned=None):
+        calls.append(("generate", harness, kilo, root))
+        if owned is not None:
+            owned.add(root / DECLARED)
+        return 0
+
+    monkeypatch.setattr(generate_harness, "_generate", fake_generate)
+    monkeypatch.setattr(
+        generate_harness, "_load_mirror_manifest", lambda: _ManifestStub(calls)
+    )
+    monkeypatch.setattr(sys, "argv", ["generate_harness.py"] + argv)
+
+
+def test_if_stale_goes_through_the_manifest_repair(monkeypatch, tmp_path):
+    """--if-stale must repair through ensure(), not just regenerate blindly."""
+    calls = []
+    _stub_args(monkeypatch, tmp_path, ["--if-stale"], calls)
+
+    assert generate_harness.main() == 0
+    assert calls[0] == ("ensure", tmp_path)
+    assert calls[1] == ("generate", "all", tmp_path / ".kilo", tmp_path)
+
+
+def test_if_stale_with_no_manifest_regenerates_unconditionally(
+    monkeypatch, tmp_path, capsys
+):
+    """--no-manifest means no comparison: regenerate and record nothing."""
+    calls = []
+    _stub_args(monkeypatch, tmp_path, ["--if-stale", "--no-manifest"], calls)
+
+    assert generate_harness.main() == 0
+    assert [call[0] for call in calls] == ["generate"]
+    assert capsys.readouterr().err == ""
+
+
+def test_if_stale_says_nothing_on_stdout_when_the_tree_is_clean(
+    monkeypatch, tmp_path, capsys
+):
+    """--if-stale runs on every wrapper start, so a clean run must be silent.
+
+    The generator narrates every file it touches and load_skip_list() narrates
+    the list it loaded; only the second was left outside the buffer, so a clean
+    run still printed "Loaded N skip entries" on stdout.
+    """
+    skip_file = tmp_path / "skip.txt"
+    skip_file.write_text("alpha\n", encoding="utf-8")
+    calls = []
+    _stub_args(monkeypatch, tmp_path, ["--if-stale"], calls)
+    monkeypatch.setattr(generate_harness, "SKIP_FILE", skip_file)
+
+    assert generate_harness.main() == 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+
+
+def test_if_stale_prints_the_generator_narration_when_it_fails(
+    monkeypatch, tmp_path, capsys
+):
+    """The buffer is only thrown away on success; a failure must explain itself."""
+    calls = []
+    _stub_args(monkeypatch, tmp_path, ["--if-stale"], calls)
+    monkeypatch.setattr(
+        generate_harness,
+        "_generate",
+        lambda harness, kilo, skip, root, owned=None: (
+            print("  [SYNC] .opencode/skills/x/SKILL.md") or 2
+        ),
+    )
+
+    assert generate_harness.main() == 2
+    assert "[SYNC] .opencode/skills/x/SKILL.md" in capsys.readouterr().err
+
+
+def test_if_stale_with_a_foreign_kilo_root_says_why_it_ignores_the_manifest(
+    monkeypatch, tmp_path, capsys
+):
+    """A --kilo-root outside this checkout has no manifest pairing to consult."""
+    calls = []
+    other = tmp_path / "elsewhere" / ".kilo"
+    other.mkdir(parents=True)
+    _stub_args(monkeypatch, tmp_path, ["--if-stale", "--kilo-root", str(other)], calls)
+
+    assert generate_harness.main() == 0
+    assert [call[0] for call in calls] == ["generate"]
+    assert calls[0][2] == other
+    err = capsys.readouterr().err
+    assert "points outside this checkout" in err
+
+
+def test_a_normal_run_records_the_declared_owned_set(monkeypatch, tmp_path):
+    """The recorder takes the generator's declaration, not a disk comparison."""
+    calls = []
+    _stub_args(monkeypatch, tmp_path, ["--harness", "opencode"], calls)
+    recorded = []
+    monkeypatch.setattr(
+        generate_harness,
+        "record_after_generation",
+        lambda root, owned: recorded.append((root, set(owned))) or 0,
+    )
+
+    assert generate_harness.main() == 0
+    assert recorded == [(tmp_path, {tmp_path / DECLARED})]
+    assert [call[0] for call in calls] == ["generate"]
+
+
+def test_a_failed_run_records_nothing(monkeypatch, tmp_path):
+    """Hashing a half-built tree would hide its damage from the next run."""
+    calls = []
+    _stub_args(monkeypatch, tmp_path, ["--harness", "opencode"], calls)
+    monkeypatch.setattr(
+        generate_harness,
+        "_generate",
+        lambda harness, kilo, skip, root, owned=None: 4,
+    )
+    recorded = []
+    monkeypatch.setattr(
+        generate_harness,
+        "record_after_generation",
+        lambda root, owned: recorded.append(root) or 0,
+    )
+
+    assert generate_harness.main() == 4
+    assert recorded == []
+
+
+def test_a_normal_run_with_no_manifest_never_reads_or_records_one(
+    monkeypatch, tmp_path
+):
+    """--no-manifest must not even load the module it refuses to write."""
+    calls = []
+    _stub_args(monkeypatch, tmp_path, ["--harness", "opencode", "--no-manifest"], calls)
+    monkeypatch.setattr(
+        generate_harness,
+        "_load_mirror_manifest",
+        lambda: calls.append(("load", None)),
+    )
+    monkeypatch.setattr(
+        generate_harness,
+        "record_after_generation",
+        lambda root, owned: calls.append(("record", root)) or 0,
+    )
+
+    assert generate_harness.main() == 0
+    assert [call[0] for call in calls] == ["generate"]
+
+
+def test_rmtree_refuses_anything_that_is_not_a_plain_directory(tmp_path, monkeypatch):
+    """A junction or a file must never reach shutil.rmtree: it raises OSError.
+
+    `_rmtree` is the guard the round-5 review asked for after a junction in a
+    mirror took the whole run down with a traceback.
+    """
+    target = tmp_path / "junction-ish"
+    target.mkdir()
+    called = []
+    monkeypatch.setattr(generate_harness, "_reparse", lambda path: True, raising=True)
+    generate_harness._rmtree(target)
+    assert target.is_dir(), "a reparse point must not be removed"
+
+    monkeypatch.setattr(generate_harness, "_reparse", lambda path: False)
+    plain_file = tmp_path / "plain.txt"
+    plain_file.write_text("x", encoding="utf-8")
+    generate_harness._rmtree(plain_file)
+    assert plain_file.is_file(), "a plain file is not a generated tree"
+    assert called == []
+
+
+def test_skill_mirror_prune_skips_a_reparse_point(tmp_path, monkeypatch, capsys):
+    """A junction left in the mirror is reported, never rmtree'd."""
+    root = _fake_skill_tree(tmp_path)
+    _write(root / ".kilo" / "skill" / "gone" / "SKILL.md", "---\n---\nBody\n")
+    generate_harness.sync_skill_mirrors(root / ".kilo", root)
+    (root / ".kilo" / "skill" / "gone").rename(tmp_path / "moved")
+
+    monkeypatch.setattr(generate_harness, "_reparse", lambda path: path.name == "gone")
+    generate_harness.sync_skill_mirrors(root / ".kilo", root)
+
+    assert "[SKIP] gone/ (reparse point, not removing)" in capsys.readouterr().out
+
+
+def test_the_engine_loaders_work_when_tools_is_not_on_the_path(monkeypatch):
+    """The `sys.path` insert in each loader is the whole point of the loader.
+
+    Imported as a module, `tools/` is normally already importable, so the insert
+    is skipped -- the branch a project actually hits on a clean interpreter was
+    never executed. Drop the entry and import through the loader instead.
+    """
+    tools_dir = str(Path(generate_harness.__file__).resolve().parent)
+    for loader, module_name in (
+        (generate_harness._load_skills_engine, "skills_engine"),
+        (generate_harness._load_opencode_engine, "opencode_engine"),
+        (generate_harness._load_mirror_manifest, "mirror_manifest"),
+    ):
+        monkeypatch.setattr(
+            sys, "path", [entry for entry in sys.path if entry != tools_dir]
+        )
+        assert loader().__name__ == module_name
+        assert tools_dir in sys.path

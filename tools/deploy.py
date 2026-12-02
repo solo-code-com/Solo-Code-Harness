@@ -315,6 +315,7 @@ EXCLUDE_FILES = {
     "deploy.py",
     "garden.py",
     "generate_harness.py",
+    "mirror_manifest.py",
     "opencode_engine.py",
     "validate_schemas.py",
     "migrate_to_shared_state.py",
@@ -333,6 +334,10 @@ EXCLUDE_FILES = {
     # Shared skill skip-list (consumed by the engine generators via
     # generate_harness.py) -- dev-only.
     "opencode-skip-skills.txt",
+    # Mirror manifest consumed by generate_harness.py --if-stale. Both the tool
+    # and the manifest are dev-only for the same reason: a target receives the
+    # generated mirrors directly and never regenerates them.
+    "mirror-manifest.json",
 }
 
 # Default README template for scaffolded projects

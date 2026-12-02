@@ -15,12 +15,11 @@ reintroduced (2026-08) as a first-class primary engine alongside Claude Code:
 OpenCode v1.18+ has a stable native format that Kilo's frontmatter already
 follows, so the transform (tools/opencode_engine.py) is near-identity.
 
-.copilot/ and .gemini/ instruction/ files and skill bodies used to be
-"manually kept in parity with .kilo/ and verified by tools/garden.py".
-That left garden printing "Run 'python tools/generate_harness.py --harness all' to fix"
-for drifts this script could not actually fix. Instructions are byte-for-byte
-copies, and skill bodies are frontmatter-preserving copies from .kilo/skill/,
-so both are now synced here and garden's advice holds true.
+.gemini/ instruction files, agents and skill trees used to be "manually kept in
+parity with .kilo/ and verified by tools/garden.py". That left garden printing
+"Run 'python tools/generate_harness.py --harness all' to fix" for drifts this
+script could not actually fix. All three are byte-for-byte copies now, so they
+are synced here and garden's advice holds true.
 
 Usage:
     python tools/generate_harness.py --harness claude
@@ -32,6 +31,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import sys
 from pathlib import Path
 
@@ -61,6 +62,15 @@ def _load_opencode_engine():
     import opencode_engine
 
     return opencode_engine
+
+
+def _load_mirror_manifest():
+    """Import the sibling mirror_manifest module (tools/ may not be on sys.path)."""
+    if str(TOOLS_DIR) not in sys.path:
+        sys.path.insert(0, str(TOOLS_DIR))
+    import mirror_manifest
+
+    return mirror_manifest
 
 
 def load_skip_list(skip_file: Path) -> set[str]:
@@ -104,29 +114,75 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override .kilo/ root directory (default: project .kilo/).",
     )
+    parser.add_argument(
+        "--if-stale",
+        action="store_true",
+        default=False,
+        help="Run the generator, then repair and re-record only when the mirror "
+        "manifest does not match what the generator owns. Prints nothing and "
+        "exits 0 when the tree is clean; exits 1 when it found (and repaired) "
+        "damage, or when a declared file is still missing.",
+    )
+    parser.add_argument(
+        "--no-manifest",
+        action="store_true",
+        default=False,
+        help="Skip rewriting .kilo/mirror-manifest.json after a normal run.",
+    )
     return parser
 
 
-def _sync_mirror_dir(src_dir: Path, mirrors: list[Path], root: Path) -> int:
-    """Copy src_dir/*.md into each mirror, updating only files it already has.
+def _reparse(path: Path) -> bool:
+    """True when `path` is a reparse point (junction/symlink), never followed.
 
-    Engines legitimately carry different subsets, and garden only diffs names
-    present in both trees, so creating new files here would invent parity
-    nobody asked for.
+    `shutil.rmtree` on one raises `OSError: Cannot call rmtree on a symbolic
+    link`, which took the whole run down with a traceback instead of reporting
+    the junction the manifest already flags as blocked.
+    """
+    return _load_skills_engine().workspace_snapshot.is_reparse_point(path)
+
+
+def _rmtree(path: Path) -> None:
+    """Remove a generated tree, refusing anything that is not a plain directory."""
+    if _reparse(path) or not path.is_dir():
+        return
+    import shutil
+
+    shutil.rmtree(path)
+
+
+def _sync_mirror_dir(
+    src_dir: Path, mirrors: list[Path], root: Path, owned: set[Path] | None = None
+) -> int:
+    """Copy src_dir/*.md into each mirror, creating a missing mirror file.
+
+    A mirror file is a full copy of its source. An earlier cut only updated files
+    the mirror already carried, because engines were assumed to carry different
+    subsets; measured, .gemini/antigravity/instruction carries exactly the 10
+    files .kilo/instruction does, so requiring a human to seed a new one turns a
+    copy into a chore. `owned` receives every mirror path, so the manifest
+    records what this run is responsible for.
     """
     if not src_dir.is_dir():
         return 0
     synced = 0
+    sources = sorted(src_dir.glob("*.md"))
     for dst_dir in mirrors:
+        # A missing mirror directory is rebuilt, not skipped. Skipping it added
+        # nothing to `owned`, so ensure() read every recorded entry as pruned,
+        # rewrote the manifest without them and exited 0: deleting
+        # .gemini/antigravity/instruction/ erased 10 tracked entries and was
+        # completely silent. `mirrors` is a closed list owned by this repo, so
+        # `mkdir` cannot create a directory nobody asked for.
         if not dst_dir.is_dir():
-            continue
+            dst_dir.mkdir(parents=True, exist_ok=True)
         label = dst_dir.relative_to(root).as_posix()
-        for src in sorted(src_dir.glob("*.md")):
+        for src in sources:
             dst = dst_dir / src.name
-            if not dst.is_file():
-                continue  # mirror does not carry this file — leave it
+            if owned is not None:
+                owned.add(dst)
             src_text = src.read_text(encoding="utf-8")
-            if dst.read_text(encoding="utf-8") == src_text:
+            if dst.is_file() and dst.read_text(encoding="utf-8") == src_text:
                 continue
             # newline="\n": .gitattributes requires eol=lf, but Python's default
             # newline translation writes CRLF on Windows and leaves the generated
@@ -134,79 +190,80 @@ def _sync_mirror_dir(src_dir: Path, mirrors: list[Path], root: Path) -> int:
             dst.write_text(src_text, encoding="utf-8", newline="\n")
             print(f"  [SYNC] {label}/{src.name}")
             synced += 1
+        # Mirrors whose source was deleted are pruned; leaving them behind made
+        # an ordinary source deletion a permanent "unexpected:" exit 1.
+        expected = {src.name for src in sources}
+        for stale in sorted(dst_dir.glob("*.md")):
+            if stale.name in expected or not stale.is_file():
+                continue
+            stale.unlink()
+            print(f"  [PRUNE] {label}/{stale.name} (no source)")
     return synced
 
 
-def sync_instruction_mirrors(kilo_root: Path, root: Path) -> int:
-    """Copy .kilo/instruction/*.md to the .copilot/ and .gemini/ mirrors."""
+def sync_instruction_mirrors(
+    kilo_root: Path, root: Path, owned: set[Path] | None = None
+) -> int:
+    """Copy .kilo/instruction/*.md to the .gemini/ mirror."""
     synced = _sync_mirror_dir(
         kilo_root / "instruction",
         [
             root / ".gemini" / "antigravity" / "instruction",
         ],
         root,
+        owned,
     )
     print(f"Instruction mirrors synced: {synced}")
     return synced
 
 
-def _split_frontmatter(text: str) -> tuple[str, str]:
-    """Split a markdown file into (frontmatter incl. delimiters, body). Returns
-    ("", text) if there's no `---`-delimited frontmatter block."""
-    if text.startswith("---\n"):
-        end = text.find("\n---\n", 4)
-        if end != -1:
-            return text[: end + 5], text[end + 5 :]
-    return "", text
+def sync_skill_mirrors(
+    kilo_root: Path, root: Path, owned: set[Path] | None = None
+) -> int:
+    """Mirror every .kilo/skill/<name>/ tree into .gemini/antigravity/skills/.
 
-
-def sync_skill_body_mirrors(kilo_root: Path, root: Path) -> int:
-    """Sync skill body content from .kilo/skill/ to .copilot/ and .gemini/ mirrors.
-
-    Frontmatter is preserved per engine (Copilot and Gemini require different
-    frontmatter fields than Kilo); only the instruction body after the '---'
-    frontmatter block is synced.
-    Only updates skills that already exist in the destination mirror directory.
+    A full copy, not a body splice. Gemini reads the same `name` and
+    `description` frontmatter Kilo does, and measured on 2026-12-01, 52 of the 54
+    .gemini skill files were already byte-identical to .kilo/. The two that were
+    not carried stale metadata -- one still named a retired model -- so
+    preserving the destination frontmatter preserved drift, and left the manifest
+    unable to check the frontmatter at all.
     """
     src_dir = kilo_root / "skill"
+    dst_dir = root / ".gemini" / "antigravity" / "skills"
     if not src_dir.is_dir():
         return 0
-
-    mirrors = [
-        root / ".gemini" / "antigravity" / "skills",
-    ]
-
-    synced = 0
-    for dst_skill_dir in mirrors:
-        if not dst_skill_dir.is_dir():
+    if not dst_dir.is_dir():
+        dst_dir.mkdir(parents=True, exist_ok=True)
+    mirrored = 0
+    expected: set[str] = set()
+    for skill_dir in sorted(p for p in src_dir.iterdir() if p.is_dir()):
+        expected.add(skill_dir.name)
+        paths = _load_skills_engine().copy_tree_if_changed(
+            skill_dir, dst_dir / skill_dir.name
+        )
+        if owned is not None:
+            owned.update(paths)
+        mirrored += 1
+    # A mirrored skill whose source was deleted is pruned, exactly as in
+    # skills_engine.generate: the manifest drops an entry no generator declares,
+    # and `strays()` then reported the leftover file on every run.
+    for existing in sorted(p for p in dst_dir.iterdir() if p.is_dir()):
+        if existing.name in expected:
             continue
-        label = dst_skill_dir.relative_to(root).as_posix()
-        for skill_dir in sorted(p for p in src_dir.iterdir() if p.is_dir()):
-            src_skill_md = skill_dir / "SKILL.md"
-            dst_skill_md = dst_skill_dir / skill_dir.name / "SKILL.md"
-            if not (src_skill_md.is_file() and dst_skill_md.is_file()):
-                continue
-
-            src_text = src_skill_md.read_text(encoding="utf-8")
-            dst_text = dst_skill_md.read_text(encoding="utf-8")
-
-            _, src_body = _split_frontmatter(src_text)
-            dst_fm, dst_body = _split_frontmatter(dst_text)
-
-            if src_body == dst_body:
-                continue
-
-            new_text = dst_fm + src_body
-            dst_skill_md.write_text(new_text, encoding="utf-8", newline="\n")
-            print(f"  [SYNC] {label}/{skill_dir.name}/SKILL.md (body)")
-            synced += 1
-
-    print(f"Skill body mirrors synced: {synced}")
-    return synced
+        if _reparse(existing):
+            print(f"  [SKIP] {existing.name}/ (reparse point, not removing)")
+            continue
+        _rmtree(existing)
+        print(f"  [PRUNE] skills/{existing.name}/ (no source skill)")
+    print(f"Skill mirrors synced: {mirrored}")
+    return mirrored
 
 
-def sync_agent_mirrors(kilo_root: Path, root: Path) -> int:
-    """Copy .kilo/agents/*.md into .copilot/ and .gemini/ mirrors."""
+def sync_agent_mirrors(
+    kilo_root: Path, root: Path, owned: set[Path] | None = None
+) -> int:
+    """Copy .kilo/agents/*.md into the .gemini/ mirror."""
     src_dir = kilo_root / "agents"
     if not src_dir.is_dir():
         return 0
@@ -214,20 +271,124 @@ def sync_agent_mirrors(kilo_root: Path, root: Path) -> int:
         root / ".gemini" / "antigravity" / "agents",
     ]
     synced = 0
+    sources = sorted(src_dir.glob("*.md"))
     for dst_dir in mirrors:
         if not dst_dir.is_dir():
-            continue
+            dst_dir.mkdir(parents=True, exist_ok=True)
         label = dst_dir.relative_to(root).as_posix()
-        for src in sorted(src_dir.glob("*.md")):
+        for src in sources:
             dst = dst_dir / src.name
+            if owned is not None:
+                owned.add(dst)
             src_text = src.read_text(encoding="utf-8")
             if dst.is_file() and dst.read_text(encoding="utf-8") == src_text:
                 continue
             dst.write_text(src_text, encoding="utf-8", newline="\n")
             print(f"  [SYNC] {label}/{src.name}")
             synced += 1
+        expected = {src.name for src in sources}
+        for stale in sorted(dst_dir.glob("*.md")):
+            if stale.name in expected or not stale.is_file():
+                continue
+            stale.unlink()
+            print(f"  [PRUNE] {label}/{stale.name} (no source)")
     print(f"Agent mirrors synced: {synced}")
     return synced
+
+
+def _generate(
+    harness: str,
+    kilo_root: Path,
+    skip_names: set[str],
+    root: Path = ROOT_DIR,
+    owned: set[Path] | None = None,
+) -> int:
+    """Run every generator once against `root` and return the combined status.
+
+    `owned` collects the absolute path of every file this run is responsible
+    for. The manifest is built from that set, so ownership is declared by the
+    code that writes instead of inferred from a disk snapshot.
+    """
+    rc = 0
+
+    if harness in ("all", "opencode"):
+        print("\n--- OpenCode engine ---")
+        oc_rc = _load_opencode_engine().generate_all(
+            kilo_root, root / ".opencode", root, skip_names=skip_names, owned=owned
+        )
+        rc = rc or oc_rc
+
+    # `.agents/skills/` is the vendor-neutral copy OpenCode reads; no single CLI
+    # owns this path.
+    print("\n--- Agent skills (.agents/skills) ---")
+    ag_rc = _load_skills_engine().generate(
+        kilo_root, root / ".agents", skip_names=skip_names, owned=owned
+    )
+    rc = rc or ag_rc
+
+    print("\n--- Agent mirrors (.gemini) ---")
+    sync_agent_mirrors(kilo_root, root, owned)
+    print("\n--- Instruction mirrors (.gemini) ---")
+    sync_instruction_mirrors(kilo_root, root, owned)
+    print("\n--- Skill mirrors (.gemini) ---")
+    sync_skill_mirrors(kilo_root, root, owned)
+    return rc
+
+
+def record_after_generation(root: Path, owned: set[Path]) -> int:
+    """Record what the generator declared it owns, then verify the record.
+
+    A normal run always regenerates, so this records rather than repairs. The set
+    is the generator's own declaration, which is the point: an earlier cut
+    compared a before/after snapshot of the disk and kept guessing, so a partly
+    written file, a pruned source and an already-existing file were each
+    misjudged in turn.
+
+    The write is verified instead of trusted: reading the tree back through the
+    same comparison a later --if-stale run uses is the only check that proves the
+    record matches what is on disk.
+    """
+    manifest = _load_mirror_manifest()
+    state = manifest.manifest_state(root)
+    if state == manifest.STATE_CORRUPT:
+        print(
+            f"[WARN] {manifest.MANIFEST_PATH.as_posix()} exists but cannot be read; "
+            "restore it with `git checkout -- "
+            f"{manifest.MANIFEST_PATH.as_posix()}` and run again. Not recording.",
+            file=sys.stderr,
+        )
+        return 1
+    if state == manifest.STATE_MISSING and manifest._manifest_is_tracked(root):
+        print(
+            f"[WARN] {manifest.MANIFEST_PATH.as_posix()} is tracked by git but "
+            "missing from this tree; restore it with `git checkout -- "
+            f"{manifest.MANIFEST_PATH.as_posix()}` and run again. Not recording.",
+            file=sys.stderr,
+        )
+        return 1
+
+    files, _ = manifest.owned_hashes(root, owned)
+    sources = manifest.collect_sources(root)
+    code = manifest.write(root, files, sources)
+    if state == manifest.STATE_STALE:
+        print(
+            f"[WARN] {manifest.MANIFEST_PATH.as_posix()} uses another schema: "
+            "rebuilt it from this run.",
+            file=sys.stderr,
+        )
+    elif state == manifest.STATE_MISSING:
+        print(
+            "[WARN] No mirror manifest existed: created one from the regenerated tree.",
+            file=sys.stderr,
+        )
+    remaining = manifest._damage(manifest.staleness(root, owned))
+    for problem in remaining:
+        print(f"[WARN] still {problem}", file=sys.stderr)
+    if code:
+        return code
+    if remaining:
+        return 1
+    return 1 if state in (manifest.STATE_MISSING, manifest.STATE_STALE) else 0
 
 
 def main() -> int:
@@ -235,31 +396,49 @@ def main() -> int:
     args = parser.parse_args()
 
     kilo_root = Path(args.kilo_root) if args.kilo_root else ROOT_DIR / ".kilo"
-    skip_names = set() if args.include_all else load_skip_list(SKIP_FILE)
-
-    rc = 0
-
-    if args.harness in ("all", "opencode"):
-        print("\n--- OpenCode engine ---")
-        oc_rc = _load_opencode_engine().generate_all(
-            kilo_root, ROOT_DIR / ".opencode", ROOT_DIR, skip_names=skip_names
-        )
-        rc = rc or oc_rc
-
-    # `.agents/skills/` is the vendor-neutral copy OpenCode reads; it outlives the
-    # The vendor-neutral copy OpenCode reads; no single CLI owns this path.
-    print("\n--- Agent skills (.agents/skills) ---")
-    ag_rc = _load_skills_engine().generate(
-        kilo_root, ROOT_DIR / ".agents", skip_names=skip_names
+    # The manifest pairs .kilo/ sources with the mirrors they produced, so it
+    # describes THIS checkout. A foreign --kilo-root breaks that pairing, and the
+    # manifest is then neither consulted nor written.
+    owns_manifest = (
+        args.kilo_root is None or kilo_root.resolve() == (ROOT_DIR / ".kilo").resolve()
     )
-    rc = rc or ag_rc
+    owned: set[Path] = set()
 
-    print("\n--- Agent mirrors (.copilot, .gemini) ---")
-    sync_agent_mirrors(kilo_root, ROOT_DIR)
-    print("\n--- Instruction mirrors (.copilot, .gemini) ---")
-    sync_instruction_mirrors(kilo_root, ROOT_DIR)
-    print("\n--- Skill body mirrors (.copilot, .gemini) ---")
-    sync_skill_body_mirrors(kilo_root, ROOT_DIR)
+    def regenerate(sink: io.StringIO | None = None) -> int:
+        owned.clear()
+        # The generator narrates every file it touches, and load_skip_list()
+        # narrates the list it loaded. On the hot path (every wrapper start) that
+        # is noise unless something is wrong, so the sink has to wrap both --
+        # buffering only _generate() still printed on a clean --if-stale run.
+        with contextlib.ExitStack() as stack:
+            if sink is not None:
+                stack.enter_context(contextlib.redirect_stdout(sink))
+            skip_names = set() if args.include_all else load_skip_list(SKIP_FILE)
+            return _generate(args.harness, kilo_root, skip_names, ROOT_DIR, owned)
+
+    if args.if_stale:
+        if args.no_manifest or not owns_manifest:
+            if not owns_manifest:
+                print(
+                    "[WARN] --kilo-root points outside this checkout: the "
+                    "manifest describes this tree only, so it is not used.",
+                    file=sys.stderr,
+                )
+            return regenerate()
+        # Same functions a normal run uses, not a subprocess: re-invoking this
+        # script would re-enter the flag logic.
+        sink = io.StringIO()
+        rc = _load_mirror_manifest().ensure(ROOT_DIR, lambda: regenerate(sink), owned)
+        if rc:
+            sys.stderr.write(sink.getvalue())
+        return rc
+
+    tracking = not args.no_manifest and owns_manifest
+    rc = regenerate()
+    # Only record a tree that generated cleanly: hashing a half-built tree would
+    # hide the damage from the next --if-stale run.
+    if rc == 0 and tracking:
+        rc = record_after_generation(ROOT_DIR, owned)
     return rc
 
 

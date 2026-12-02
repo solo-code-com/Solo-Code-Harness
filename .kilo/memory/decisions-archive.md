@@ -1511,3 +1511,43 @@ Moved verbatim out of `MEMORY.md`; the tooling these bullets name no longer exis
   DEFAULT_RECEIPT_DIR` binds at import, so patching the constant changed nothing - both functions now take
   `None` and resolve it at call time. `docs/README.md` carried 55 `](docs/x)` links that resolved to
   `docs/docs/x`; rewritten to `](x)`.
+- 2026-11-26: Open before wiring `--decide` into the wrappers: the safety question is miscalibrated
+  (0.57 for a read-only survey, 0.91 for `find the file that defines pid_alive`), so the gate blocks benign
+  work. Measure it on the labelled set; if it does not separate benign from destructive, drop the gate and
+  keep the hard deny list plus confidence.
+- 2026-11-26: Work item 3 (add `$ARGUMENTS`/`argument-hint` to the 15 `.kilo/command/`
+  files) is DROPPED, decision C. Kilo is barely used here, and churn in a file no engine reads
+  buys nothing: OpenCode V2 already appends non-empty arguments after a blank line when a
+  template has no placeholder, so `/test auth.py` works today. `subtask:` stays untouched for
+  the same reason -- it is a dead field in a copied file, not a deprecated one needing a rename.
+- 2026-11-27: FreeModel re-allowed (operator-managed, less-sensitive projects); banned-host lists in `provider_audit.py` and `tier_gate.py` emptied, tier mechanism kept for a future retired gateway.
+
+- 2026-11-29: Four model lanes, one vendor each. DeepSeek -> opencode_delegate
+  (opencode-go, feeds model-roles.json), Gemini -> antigravity_delegate
+  (Antigravity is an IDE, Gemini only), ChatGPT/Claude -> free_delegate
+  (FreeModel, $132/week shared). model-roles.json holds DeepSeek ids only.
+  The catalog may list more; a DEFAULT may not. `dispatch.py` refuses a
+  cross-lane override and `router.py` never pairs Antigravity with a DeepSeek
+  id. Requirement: docs/requirements/model-role-assignment.md.
+- 2026-11-28: `secret-scan.js` blocked only in config extensions, so a hardcoded
+  key in `.py`/`.js`/`.sh` was a warning. Two tiers now decide: a format pattern
+  (`sk-ant-`, `AKIA`, PEM, JWT, `user:pass@` URI, Bearer) blocks in any non-prose
+  file; a keyword pattern (`api_key = ...`) blocks only in a config file and warns
+  in code, because strict parity with guard_rules.py blocks ordinary lines like
+  `token = compute_token(payload)`. The placeholder allowlist is anchored to the
+  whole trailing value. Known gaps: a JSON `"api_key": "<unprefixed>"` is missed by
+  all three scanners; guard_rules.py keeps the loose URL userinfo.
+- 2026-11-28: `dispatch.py` re-selected an arm its own filters had rejected (off,
+  missing tool, failed probe) and raised StopIteration on an unknown `--arms` name.
+  No usable arm now yields `family: null` + exit 2. `memory-manager.js` blocks with
+  exit 2, matching SPEC 8; both have tests.
+- 2026-11-28: A dispatch command is a contract with a wrapper parser. Three read-only
+  audits found ChatGPT plans emitting codex-only `-c`, and DeepSeek/Gemini write plans
+  claiming a fence they did not carry. `tools/test_dispatch_commands.py` now reads each
+  wrapper's `--help` and fails on an undefined flag; mutation-tested by reverting the flag.
+  Lesson: a router that prints a command needs a test that parses it, not one that greps it.
+- 2026-11-28: Docs cleanup after the engine removals: AGENTS.md, SPEC.md, agent.yaml,
+  kilo.jsonc, SECURITY.md, harness-checklist and two skills still named Claude
+  Code/Copilot guards and `kilo.json`, and kilo.jsonc had an "orchestrator" agent key
+  matching no file. Fix at the `.kilo/` source, regenerate, then hand-fix the `.gemini`
+  skill frontmatter - the generator syncs bodies only.

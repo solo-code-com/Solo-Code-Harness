@@ -95,3 +95,45 @@ def test_upper_case_tools_is_not_a_control_path():
     the real on-disk name. The loss is accepted, not overlooked.
     """
     assert control_paths.violations(" M Tools/x.py\n") == []
+
+
+# --- the escape and quote branches the ratchet found unexercised ------------
+
+
+def test_a_porcelain_line_shorter_than_the_status_columns_is_skipped():
+    """A blank or truncated line names no path; indexing [3:] would invent one."""
+    assert control_paths.changed_paths(" M\n\n M tools/x.py\n") == ["tools/x.py"]
+
+
+def test_a_quoted_name_with_an_escaped_quote_is_one_token():
+    """git escapes a quote inside the name, so the closing quote is the last one."""
+    porcelain = r'?? "tools/a\"b.py"' + "\n"
+
+    assert control_paths.changed_paths(porcelain) == ['tools/a"b.py']
+    assert control_paths.violations(porcelain) == ['tools/a"b.py']
+
+
+def test_an_unterminated_quote_keeps_the_rest_as_one_token():
+    """git never emits this; the parser must still terminate and not loop."""
+    assert control_paths.changed_paths('?? "tools/x.py') == ['"tools/x.py']
+
+
+def test_closing_quote_walks_past_an_escape_and_reports_an_unclosed_span():
+    assert control_paths._closing_quote(r'"a\"b"', 0) == 5
+    assert control_paths._closing_quote('"abc', 0) is None
+
+
+def test_an_octal_escape_decodes_to_the_byte_git_wrote():
+    porcelain = r'?? "tools/\303\251.py"' + "\n"
+    expected = "tools/" + chr(0o303) + chr(0o251) + ".py"
+
+    assert control_paths.changed_paths(porcelain) == [expected]
+    assert control_paths.violations(porcelain) == [expected]
+
+
+def test_c_escapes_decode_and_an_unknown_sequence_is_kept_verbatim():
+    assert control_paths._unescape(r"a\tb") == "a\tb"
+    assert control_paths._unescape(r"a\\b") == "a\\b"
+    assert control_paths._unescape(r"a\"b") == 'a"b'
+    # Not a sequence git emits: keep it rather than invent a character.
+    assert control_paths._unescape(r"a\zb") == r"a\zb"
