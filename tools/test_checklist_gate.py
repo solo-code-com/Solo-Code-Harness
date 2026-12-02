@@ -487,3 +487,34 @@ def test_harness_fingerprint_check_detects_drift(tmp_path) -> None:
 
     assert result is not None
     assert result["passed"] is False
+
+
+def test_the_ratchet_suppresses_the_duplicate_pytest_run(tmp_path):
+    """With a budget present, the suite runs once - inside the ratchet."""
+    module = _load_checklist()
+    (tmp_path / "tools" / "config").mkdir(parents=True)
+    (tmp_path / "tools" / "coverage_gate.py").write_text("", encoding="utf-8")
+    (tmp_path / "tools" / "config" / "coverage-budget.json").write_text(
+        "{}", encoding="utf-8"
+    )
+
+    assert module.pytest_covered_by_ratchet(tmp_path, fast=False) is True
+
+
+def test_a_project_without_a_budget_still_runs_pytest(tmp_path):
+    """No budget means the ratchet is skipped, so Pytest must not be suppressed."""
+    module = _load_checklist()
+
+    assert module.pytest_covered_by_ratchet(tmp_path, fast=False) is False
+
+
+def test_fast_mode_keeps_its_own_pytest_run(tmp_path):
+    """--fast skips the ratchet, so the suite still has to run somewhere."""
+    module = _load_checklist()
+    (tmp_path / "tools" / "config").mkdir(parents=True)
+    (tmp_path / "tools" / "coverage_gate.py").write_text("", encoding="utf-8")
+    (tmp_path / "tools" / "config" / "coverage-budget.json").write_text(
+        "{}", encoding="utf-8"
+    )
+
+    assert module.pytest_covered_by_ratchet(tmp_path, fast=True) is False

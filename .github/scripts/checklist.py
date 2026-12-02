@@ -93,6 +93,19 @@ def coverage_ratchet_check(project_path: Path) -> dict | None:
     )
 
 
+def pytest_covered_by_ratchet(project_path: Path, fast: bool) -> bool:
+    """True when coverage_gate.py runs the suite, so a second run is wasted.
+
+    The ratchet invokes `pytest tools/` itself (tools/coverage_gate.py). Running
+    it again here doubled every checklist from ~150 s to ~300 s, and the second run
+    added no signal: on a red suite the ratchet now fails with TestRunFailed instead.
+    A project with no budget file, or a --fast run, keeps its own Pytest check.
+    """
+    gate = project_path / "tools" / "coverage_gate.py"
+    budget = project_path / "tools" / "config" / "coverage-budget.json"
+    return not fast and gate.exists() and budget.exists()
+
+
 def boundary_audit_check(project_path: Path) -> dict | None:
     """Run the boundary audit in strict mode.
 
@@ -440,9 +453,16 @@ def main():
     if skips_result is not None:
         results.append(skips_result)
 
-    # Python pytest suite under tools/
+    # Python pytest suite under tools/. It normally runs once, inside the Coverage
+    # Ratchet below; only a project the ratchet will not cover keeps this check.
     tools_dir = project_path / "tools"
-    if tools_dir.is_dir() and any(tools_dir.rglob("test_*.py")):
+    has_tests = tools_dir.is_dir() and any(tools_dir.rglob("test_*.py"))
+    if has_tests and pytest_covered_by_ratchet(project_path, args.fast):
+        print_warning(
+            "Pytest: run by the Coverage Ratchet below (same command, same files) - "
+            "not repeated here"
+        )
+    elif has_tests:
         # 1200 seconds, measured: five full runs of 2015 tests took 568 to 618 seconds,
         # so the previous 600 sat below the observed time and reported a false TIMEOUT.
         results.append(

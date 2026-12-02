@@ -55,6 +55,7 @@ Usage:
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -84,6 +85,21 @@ COVERAGE_TOLERANCE = 1.0
 # body, which still collects the same number of tests and still appears in the
 # run. 20 points absorbs a real platform gap while still catching total loss.
 TEST_FILE_COVERAGE_FLOOR = 20.0
+
+
+class TestRunFailed(RuntimeError):  # noqa: N818 — the name pins the reported failure type
+    """The suite ran but tests failed. Reported separately from a coverage problem.
+
+    A red suite still writes coverage.json, so the old code measured coverage over a
+    run that had already failed and reported `[OK] Coverage maintained`. Keeping this
+    a distinct type is what lets the CLI say "tests failed" instead of the generic
+    `[FAIL] coverage run: ...`, which sent the reader looking at the budget.
+    """
+
+    def __init__(self, summary: str, count: int):
+        self.summary = summary
+        self.count = count
+        super().__init__(f"{count} test(s) failed: {summary}")
 
 
 def is_test_file(path: str) -> bool:
@@ -232,6 +248,33 @@ def save_budget(
     )
 
 
+def _test_failure_detail(output: str) -> tuple[int, int, str]:
+    """Read pytest's summary out of its output: (failed, collected, first failure).
+
+    pytest prints `FAILED path::test - reason` lines and one summary line such as
+    `2 failed, 5 passed in 3.20s`. Both are taken from the last short-summary block,
+    because an earlier traceback can also contain the word FAILED. A run killed by a
+    timeout or a segfault prints neither, so the caller falls back to exit code 1 and
+    a generic reason - never to a silent pass.
+    """
+    failed = 0
+    collected = 0
+    reason = ""
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("FAILED ") and not reason:
+            reason = stripped[:200]
+        match = re.search(r"(\d+)\s+failed.*?(\d+)\s+passed", stripped) or re.search(
+            r"(\d+)\s+failed", stripped
+        )
+        if match and " in " in stripped:
+            failed = int(match.group(1))
+        passed_match = re.search(r"(\d+)\s+passed", stripped)
+        if passed_match and " in " in stripped:
+            collected += int(passed_match.group(1))
+    return failed, collected + failed, reason or "the suite exited with an error"
+
+
 def run_coverage() -> dict[str, float]:
     """Run pytest with coverage and return per-file coverage percentages.
 
@@ -276,6 +319,16 @@ def run_coverage() -> dict[str, float]:
         check=False,
         cwd=ROOT,
     )
+
+    # A red suite still writes coverage.json, so measuring after this point would
+    # report a green ratchet over a failing run. Exit codes 1 means "tests failed";
+    # 5 means "no tests collected", which is its own failure here, because a budget
+    # whose tests vanished must not read as maintained.
+    if proc.returncode != 0:
+        failed, collected, summary = _test_failure_detail(proc.stdout or "")
+        if proc.returncode == 5 or collected == 0:
+            raise TestRunFailed("no tests collected", 0)
+        raise TestRunFailed(summary, failed or 1)
 
     # Coverage writes to coverage.json by default
     coverage_json = ROOT / "coverage.json"
@@ -604,6 +657,13 @@ def main() -> int:
         print("Running coverage...")
         try:
             current = run_coverage()
+        except TestRunFailed as exc:
+            print(f"[FAIL] tests failed, so coverage cannot be enforced: {exc.summary}")
+            print(
+                f"       {exc.count} failing test(s). Fix the tests; "
+                "the coverage budget is not the problem."
+            )
+            return 1
         except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
             print(f"[FAIL] coverage run: {exc}")
             return 1
@@ -647,6 +707,13 @@ def main() -> int:
             # Another platform's baselines would read as mass regressions here.
             budget = load_budget().get(sys.platform, {})
             current = run_coverage()
+        except TestRunFailed as exc:
+            print(f"[FAIL] tests failed, so coverage cannot be enforced: {exc.summary}")
+            print(
+                f"       {exc.count} failing test(s). Fix the tests; "
+                "the coverage budget is not the problem."
+            )
+            return 1
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             print(f"[FAIL] coverage report: {exc}")
             return 1
@@ -710,6 +777,15 @@ def main() -> int:
         if force_capture or not has_baseline:
             try:
                 current = run_coverage()
+            except TestRunFailed as exc:
+                print(
+                    f"[FAIL] tests failed, so coverage cannot be enforced: {exc.summary}"
+                )
+                print(
+                    f"       {exc.count} failing test(s). Fix the tests; "
+                    "the coverage budget is not the problem."
+                )
+                return 1
             except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
                 print(f"[FAIL] coverage run: {exc}")
                 return 1
@@ -790,6 +866,13 @@ def main() -> int:
     print("Running coverage...")
     try:
         current = run_coverage()
+    except TestRunFailed as exc:
+        print(f"[FAIL] tests failed, so coverage cannot be enforced: {exc.summary}")
+        print(
+            f"       {exc.count} failing test(s). Fix the tests; "
+            "the coverage budget is not the problem."
+        )
+        return 1
     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
         print(f"[FAIL] coverage run: {exc}")
         return 1

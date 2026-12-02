@@ -1072,3 +1072,82 @@ def test_capture_and_force_capture_ignore_stale_keys_in_other_sections(
         monkeypatch.setattr(sys, "argv", ["coverage_gate.py", flag])
         assert coverage_gate.main() == 0
         assert f"COVERAGE_BASELINE {sys.platform}" in capsys.readouterr().out
+
+
+def test_a_failing_suite_is_not_reported_as_maintained(tmp_path, monkeypatch):
+    """A red suite writes coverage.json; measuring it would report a green ratchet."""
+    coverage_json = tmp_path / "coverage.json"
+
+    class _Proc:
+        returncode = 1
+        stdout = (
+            "FAILED tools/test_x.py::test_broken - assert 1 == 2\n"
+            "1 failed, 4 passed in 2.10s\n"
+        )
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        if "--version" in cmd:
+            version = _Proc()
+            version.returncode = 0
+            return version
+        coverage_json.write_text(json.dumps({"files": {}}), encoding="utf-8")
+        return _Proc()
+
+    monkeypatch.setattr(coverage_gate.subprocess, "run", fake_run)
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(coverage_gate, "COVERAGE_FILE", tmp_path / ".coverage")
+
+    with pytest.raises(coverage_gate.TestRunFailed) as excinfo:
+        coverage_gate.run_coverage()
+
+    assert "1" in str(excinfo.value.count)
+
+
+def test_no_tests_collected_is_its_own_failure(tmp_path, monkeypatch):
+    """Exit 5 means collection found nothing; a vanished suite is not 'maintained'."""
+
+    class _Proc:
+        returncode = 5
+        stdout = "no tests ran in 0.01s\n"
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        if "--version" in cmd:
+            proc = _Proc()
+            proc.returncode = 0
+            return proc
+        return _Proc()
+
+    monkeypatch.setattr(coverage_gate.subprocess, "run", fake_run)
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(coverage_gate, "COVERAGE_FILE", tmp_path / ".coverage")
+
+    with pytest.raises(coverage_gate.TestRunFailed) as excinfo:
+        coverage_gate.run_coverage()
+
+    assert "no tests collected" in excinfo.value.summary
+
+
+def test_the_cli_says_tests_failed_not_coverage_failed(tmp_path, monkeypatch, capsys):
+    """The failure must name the real cause: the reader otherwise edits the budget."""
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        coverage_gate, "load_budget", lambda: {sys.platform: {"tools/a.py": 90.0}}
+    )
+    monkeypatch.setattr(coverage_gate, "load_test_counts", lambda: {})
+    monkeypatch.setattr(coverage_gate, "check_budget_paths", lambda *a, **k: (True, []))
+
+    def boom():
+        raise coverage_gate.TestRunFailed("1 failed, 0 passed", 1)
+
+    monkeypatch.setattr(coverage_gate, "run_coverage", boom)
+    monkeypatch.setattr(coverage_gate, "harness_tests_present", lambda root: True)
+    monkeypatch.setattr(sys, "argv", ["coverage_gate.py"])
+
+    code = coverage_gate.main()
+
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "tests failed" in out
+    assert "not the problem" in out
