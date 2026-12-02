@@ -40,12 +40,18 @@ High-signal context for session start. History belongs in `decisions-archive.md`
   Python. Piping through a PowerShell stream mangles non-ASCII first; do not use stdin.
 
 ## Decisions
-- 2026-12-01: Engine mirrors stay tracked; zero-copy (generate + gitignore) measured and abandoned:
-  regenerating into an empty tree rebuilds 152 of 357 files, because `_sync_mirror_dir` skips a missing
-  destination dir and never creates a missing file. `mirror_manifest.py` + `generate_harness.py --if-stale`
-  report damage instead. Rule: the manifest lists only what the generator owns, so a repair names an
-  unknown file and never records it, and exits 1 when it could not restore something -- writing
-  `collect()` after a run adopts the damage the tool exists to find.
+- 2026-12-02: Engine mirrors are NOT tracked; supersedes the 2026-12-01 entry below. Measured on a
+  real `git clone`: the 8 generated subtrees are empty, one `python tools/generate_harness.py --harness all`
+  rebuilds all 288 owned files in 6.1 s, garden reports 0 drift and the full suite is green
+  (2545 passed / 17 skipped). The earlier "152 of 357" measurement was wrong: 357 counted 69 hand-written
+  files the generator does not own, so nothing was ever missing. `.kilo/` is now the only tracked source,
+  and `GENERATED_MIRROR_IGNORES` in `mirror_manifest.py` is the one list read by `.gitignore`, `deploy.py`
+  and `bench_garden.py`. A target project has no generator, so `deploy.py` strips that block from the
+  `.gitignore` it writes and regenerates before copying. A clone is non-functional until `make setup`,
+  and CI generates before Garden and before Prose Budget.
+- 2026-12-01: The manifest lists only what the generator owns, so a repair names an unknown file and never
+  records it, and exits 1 when it could not restore something -- writing `collect()` after a run adopts the
+  damage the tool exists to find.
 - 2026-11-28: Claude and ChatGPT are first-class arms through `tools/free_delegate.py`.
   Measured: Claude Code resolves paths from the git root and ignores cwd, so the fence is
   stated repo-relative in the brief; `codex exec` has no `-a` (approval is `approval_policy`);
