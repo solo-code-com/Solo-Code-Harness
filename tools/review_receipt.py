@@ -30,10 +30,19 @@ Change set
 Three reads against the index, so only staged changes count - in a pre-commit
 hook, pre-commit stashes unstaged changes, so the hook sees only the staged tree:
 `git diff --cached --name-only` (file list), `git diff --cached --numstat` (added plus
-removed lines) and `git diff --cached --binary` (content). Paths are sorted, then
-sha256 covers the newline-joined path list followed by the raw patch. The same
-tree hashes identically; any content change moves the hash, which is why a
-receipt for a stale tree cannot satisfy a later check.
+removed lines) and `git diff --cached --binary` (content). Both path lists are read
+with `-z`, and rename detection is disabled, so a path is never quoted and a rename
+is measured as the delete plus the add it really is. Only paths classified
+`code` enter the hash, so editing a test file, `.harness.lock` or a document
+after the review cannot invalidate the receipt. Paths are sorted, then sha256
+covers the newline-joined code path list followed by that patch.
+
+A receipt also pins the guard set (`guard_hash`, plus `guard_files` so a failed
+check can name the file) and the ast-measured size of every tracked test file
+(`tests_meta`): a deleted or weakened test is a bigger risk than a stale patch,
+so it fails even though it cannot move the code hash. A schema-1 receipt was
+hashed over the whole tree and carries neither, so it is treated as absent and
+has to be recorded again.
 
 `--binary` is load-bearing: without it git renders every binary change as the
 same "Binary files ... differ" line, so two different binary contents hash
@@ -68,8 +77,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
+import os
 import subprocess  # noqa: S404 - fixed argv, no shell, runs the repo's own git
 import sys
 from datetime import datetime, timezone
@@ -82,49 +93,74 @@ import review_check  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 POLICY_PATH = Path("tools") / "config" / "review-policy.json"
-SCHEMA_VERSION = 1
-TOOL_VERSION = "1.0.0"
+SCHEMA_VERSION = 2
+TOOL_VERSION = "2.0.0"
 GIT = "git"
 
 # Flags that keep every diff read pure: no configured driver, no filters, no
-# colour codes standing in for content.
-_READ_ONLY_DIFF_FLAGS = ["--no-ext-diff", "--no-textconv"]
+# colour codes standing in for content. `--no-renames` keeps the measurement
+# honest: with rename detection on, `git mv tools/deploy.py docs/deploy.md`
+# reports only the destination, so 60 deleted code lines became a new document
+# and the gate saw a zero-file change set. As a delete plus an add, both paths
+# are measured and the removal cannot hide.
+_READ_ONLY_DIFF_FLAGS = ["--no-ext-diff", "--no-textconv", "--no-renames"]
 
 # One JSON row per advisory run; lives beside the shared state, never committed.
 ADVISORY_LOG = Path(".solocode") / "review-advisory.jsonl"
 
+# A guard file changes what the gates enforce, so editing or deleting one always
+# invalidates a receipt, even though it is not product code.
+GUARD_FILES = (
+    ".kilo/hooks/pre-tool-use/executor-mode.js",
+    ".kilo/hooks/pre-tool-use/gate-guard.js",
+    "tools/test_adversarial_harness.py",
+    "tools/test_control_paths.py",
+    "tools/test_protected_state.py",
+    "tools/test_review_receipt.py",
+)
+GUARD_PREFIXES = ("tools/test_guard_", "tools/test_secret_")
+
+# The only paths kept out of the tree hash. Everything else is `code`, because
+# this module ships into target projects where the application does not live
+# under a harness prefix.
+OTHER_FILES = (".harness.lock",)
+OTHER_PREFIXES = (".kilo/memory/", ".solocode/", "docs/")
+
+
+def classify(path: str) -> str:
+    """Route one path to guard, code, test or other.
+
+    The order matters: a guard test under `tools/` must not be folded into
+    `code`, and a test file must not be folded into `code` either, because
+    `tests_meta` is what catches a weakened test.
+
+    The default is `code` - fail closed - because this module is deployed into
+    target projects, where application code sits at `src/app.py`,
+    `app/models.py` or `package.json` and not under a harness prefix. Routing
+    only harness paths to `code` would measure zero files there, so the gate
+    would quietly stop firing on every deployed project. `other` is therefore a
+    short, explicit list, each entry safe to leave out of the hash:
+
+    - `.harness.lock`: garden-drift already fails a tampered lock, so the
+      receipt does not have to repeat it;
+    - `.kilo/memory/`: local notes that never ship and cannot weaken code;
+    - `.solocode/`: local state this tool writes itself, including receipts and
+      the advisory log - hashing it would invalidate a receipt on write;
+    - `docs/`: prose that cannot change behaviour.
+    """
+    normalized = path.replace("\\", "/")
+    if normalized in GUARD_FILES or normalized.startswith(GUARD_PREFIXES):
+        return "guard"
+    name = normalized.rsplit("/", 1)[-1]
+    if name.startswith("test_") and name.endswith(".py"):
+        return "test"
+    if normalized in OTHER_FILES or normalized.startswith(OTHER_PREFIXES):
+        return "other"
+    return "code"
+
 
 class ReceiptError(RuntimeError):
     """An operational failure, reported as exit code 2 - never as a pass."""
-
-
-def _git_output(args: list[str], root: Path, git: str = GIT) -> str:
-    """Run one git command in `root` and return stdout.
-
-    Every failure raises ReceiptError naming the cause: a missing binary, a
-    directory that is not a repository, an unreadable revision.
-    """
-    try:
-        proc = subprocess.run(  # noqa: S603,S607 - fixed argv, no shell, no user input
-            [git, *args],
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=120,
-        )
-    except FileNotFoundError as exc:
-        raise ReceiptError(f"git is not available: {git!r} was not found") from exc
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise ReceiptError(f"could not run git in {root}: {exc}") from exc
-
-    if proc.returncode != 0:
-        lines = (proc.stderr or proc.stdout).strip().splitlines()
-        cause = lines[0] if lines else f"exit code {proc.returncode}"
-        raise ReceiptError(f"git {args[0]} failed in {root}: {cause}")
-    return proc.stdout
 
 
 def _git_bytes(args: list[str], root: Path, git: str = GIT) -> bytes:
@@ -133,7 +169,7 @@ def _git_bytes(args: list[str], root: Path, git: str = GIT) -> bytes:
     The patch is hashed byte-for-byte: decoding with errors="replace" maps two
     different invalid byte sequences onto the same U+FFFD, so two distinct
     patches would hash identically. Failures raise ReceiptError with the same
-    messages as `_git_output`.
+    messages the text variant used to raise.
     """
     try:
         proc = subprocess.run(  # noqa: S603,S607 - fixed argv, no shell, no user input
@@ -157,40 +193,182 @@ def _git_bytes(args: list[str], root: Path, git: str = GIT) -> bytes:
     return proc.stdout
 
 
+def _nul_paths(raw: bytes) -> list[str]:
+    """Split a `-z` path list into filesystem-decoded paths.
+
+    Without `-z` git C-quotes a non-ASCII name, so an accented
+    `tools/cafe.py` arrives as `"tools/caf\\303\\251.py"`. That string matches
+    no file: a diff restricted to it comes back empty and the tree hash then
+    ignores the file's content, so two different versions hash identically.
+    `os.fsdecode` reverses the filesystem encoding without inventing characters.
+    """
+    return [os.fsdecode(field) for field in raw.split(b"\0") if field]
+
+
+def _numstat_rows(raw: bytes) -> list[tuple[int, int, str]]:
+    """Parse `git diff --numstat -z` into (added, removed, path) triples.
+
+    `-z` leaves a path verbatim instead of quoting it, and the caller disables
+    rename detection, so every record is one `added<TAB>removed<TAB>path` field
+    and no path can arrive empty. A binary file reports "-" instead of a count,
+    which becomes 0.
+    """
+    rows: list[tuple[int, int, str]] = []
+    for record in raw.split(b"\0"):
+        if not record:
+            continue
+        added, _, rest = record.partition(b"\t")
+        removed, _, path = rest.partition(b"\t")
+        rows.append(
+            (
+                int(added) if added.isdigit() else 0,
+                int(removed) if removed.isdigit() else 0,
+                os.fsdecode(path),
+            )
+        )
+    return rows
+
+
 def compute_change_set(root: Path = ROOT, git: str = GIT) -> dict[str, object]:
-    """Measure the current change set: files, line count and tree hash."""
-    names = _git_output(
-        ["diff", "--cached", "--name-only", *_READ_ONLY_DIFF_FLAGS], root, git
+    """Measure the current change set that a receipt covers: code files only.
+
+    The tree hash covers `code` paths alone, so a later edit to a test file,
+    `.harness.lock` or a document cannot invalidate a receipt. Both policy
+    counts use the same set, so test-only churn cannot cross the file or line
+    threshold either.
+    """
+    names = _git_bytes(
+        ["diff", "--cached", "--name-only", "-z", *_READ_ONLY_DIFF_FLAGS], root, git
     )
-    files = sorted({line.strip() for line in names.splitlines() if line.strip()})
+    files = sorted(set(_nul_paths(names)))
+    code_files = [path for path in files if classify(path) == "code"]
 
     changed_lines = 0
-    numstat = _git_output(
-        ["diff", "--cached", "--numstat", *_READ_ONLY_DIFF_FLAGS], root, git
+    numstat = _git_bytes(
+        ["diff", "--cached", "--numstat", "-z", *_READ_ONLY_DIFF_FLAGS], root, git
     )
-    for row in numstat.splitlines():
-        added, _, rest = row.partition("\t")
-        removed = rest.partition("\t")[0]
-        # Binary files report "-" instead of a count.
-        changed_lines += int(added) if added.isdigit() else 0
-        changed_lines += int(removed) if removed.isdigit() else 0
+    for added, removed, path in _numstat_rows(numstat):
+        if classify(path) != "code":
+            continue
+        changed_lines += added + removed
 
-    diff = _git_bytes(
-        ["diff", "--cached", "--binary", "--no-color", *_READ_ONLY_DIFF_FLAGS],
-        root,
-        git,
-    )
+    # An empty `--` followed by no paths means "the whole tree", so the diff
+    # read is skipped entirely when nothing is classified as code.
+    diff = b""
+    if code_files:
+        diff = _git_bytes(
+            [
+                "diff",
+                "--cached",
+                "--binary",
+                "--no-color",
+                *_READ_ONLY_DIFF_FLAGS,
+                "--",
+                *code_files,
+            ],
+            root,
+            git,
+        )
     digest = hashlib.sha256()
-    digest.update("\n".join(files).encode("utf-8"))
+    digest.update("\n".join(code_files).encode("utf-8"))
     digest.update(b"\n")
     digest.update(diff)
 
     return {
-        "files": files,
-        "changed_files": len(files),
+        "all_files": files,
+        "code_files": code_files,
+        "changed_files": len(code_files),
         "changed_lines": changed_lines,
         "tree_hash": digest.hexdigest(),
     }
+
+
+def _guard_paths(root: Path) -> list[str]:
+    """The guard set: the fixed files plus every tracked path `classify` calls a guard.
+
+    Deriving the set from `classify` is what keeps the two halves in agreement.
+    Globbing `tools/<prefix>*.py` classified `tools/test_guard_notes.txt` as a
+    guard while no hash covered it: editing it moved neither the tree hash nor
+    the guard hash.
+    """
+    discovered = set(GUARD_FILES)
+    for relative in _nul_paths(_git_bytes(["ls-files", "-z"], root, GIT)):
+        if classify(relative) == "guard":
+            discovered.add(relative)
+    return sorted(discovered)
+
+
+def _guard_snapshot(root: Path) -> dict[str, bytes | None]:
+    """Read every guard file; None marks one that is absent."""
+    snapshot: dict[str, bytes | None] = {}
+    for relative in _guard_paths(root):
+        path = root / relative
+        try:
+            snapshot[relative] = path.read_bytes()
+        except FileNotFoundError:
+            snapshot[relative] = None
+        except OSError as exc:
+            raise ReceiptError(f"could not read guard file ({path}): {exc}") from exc
+    return snapshot
+
+
+def _guard_file_hashes(root: Path) -> dict[str, str]:
+    """One sha256 per guard path, or the marker \"missing\", from disk."""
+    return {
+        relative: "missing" if data is None else hashlib.sha256(data).hexdigest()
+        for relative, data in _guard_snapshot(root).items()
+    }
+
+
+def guard_hash(root: Path = ROOT) -> str:
+    """Hash the guard set so deleting or editing one invalidates a receipt."""
+    digest = hashlib.sha256()
+    for relative, data in _guard_snapshot(root).items():
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        # A deleted guard must move the hash: absence is a difference, not a skip.
+        marker = f"missing:{relative}".encode() if data is None else data
+        digest.update(marker)
+    return digest.hexdigest()
+
+
+def tests_meta(root: Path = ROOT, git: str = GIT) -> dict[str, dict[str, object]]:
+    """Ast-measure every tracked test file: sha256, assert count, test count.
+
+    A `test_*` function counts wherever it sits - at module level or inside a
+    class - so a class-based suite cannot lose a method without moving the count.
+
+    A syntax error records (-1, -1) so a broken test file always reads as
+    weakened. A file that vanishes between listing and reading is skipped;
+    a missing entry is caught by `verify` when it compares against a receipt.
+    """
+    listed = _nul_paths(_git_bytes(["ls-files", "-z"], root, git))
+    meta: dict[str, dict[str, object]] = {}
+    for relative in sorted(set(listed)):
+        if classify(relative) != "test":
+            continue
+        path = root / relative
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ReceiptError(f"could not read test file ({path}): {exc}") from exc
+        digest = hashlib.sha256(data).hexdigest()
+        try:
+            module = ast.parse(data.decode("utf-8"))
+        except (SyntaxError, UnicodeDecodeError, ValueError):
+            meta[relative] = {"sha256": digest, "asserts": -1, "tests": -1}
+            continue
+        tests = sum(
+            1
+            for node in ast.walk(module)
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+            and node.name.startswith("test_")
+        )
+        asserts = sum(1 for node in ast.walk(module) if isinstance(node, ast.Assert))
+        meta[relative] = {"sha256": digest, "asserts": asserts, "tests": tests}
+    return meta
 
 
 def load_policy(root: Path = ROOT) -> dict[str, object]:
@@ -255,6 +433,13 @@ def _valid_receipt(stored: object, tree_hash: str) -> bool:
         return False
     if stored.get("tree_hash") != tree_hash:
         return False
+    if stored.get("code_hash") != tree_hash:
+        return False
+    guard = stored.get("guard_hash")
+    if not isinstance(guard, str) or not guard:
+        return False
+    if not isinstance(stored.get("tests_meta"), dict):
+        return False
     for key in ("reviewer", "model", "tool_version"):
         value = stored.get(key)
         if not isinstance(value, str) or not value.strip():
@@ -283,6 +468,8 @@ def _read_receipt(path: Path, tree_hash: str) -> dict[str, object] | None:
 
     The filename is the tree hash, so a file whose contents name a different
     tree is corrupt rather than stale: something wrote the wrong bytes there.
+    A schema-1 receipt is absent, not corrupt: it was hashed over the whole
+    tree and recorded neither guard nor test state, so it cannot be checked.
     """
     try:
         stored = json.loads(path.read_text(encoding="utf-8"))
@@ -291,9 +478,28 @@ def _read_receipt(path: Path, tree_hash: str) -> dict[str, object] | None:
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ReceiptError(f"receipt unreadable ({path}): {exc}") from exc
 
+    if _schema_is_pre_format(stored):
+        return None
     if not _valid_receipt(stored, tree_hash):
         raise ReceiptError(f"receipt is corrupt or names another tree ({path})")
     return stored
+
+
+def _schema_is_pre_format(stored: object) -> bool:
+    """True only for the integer schema-1 receipts written before this format."""
+    if not isinstance(stored, dict):
+        return False
+    schema = stored.get("schema")
+    return isinstance(schema, int) and not isinstance(schema, bool) and schema == 1
+
+
+def _receipt_predates_format(path: Path) -> bool:
+    """True when a readable receipt exists in the older schema."""
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return _schema_is_pre_format(stored)
 
 
 def requires_receipt(policy: dict[str, object], change: dict[str, object]) -> bool:
@@ -314,6 +520,39 @@ def _has_findings_counts(stored: dict[str, object]) -> bool:
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             return False
     return True
+
+
+def _differing_guards(stored: object, current: dict[str, str]) -> list[str]:
+    """Name the guard files whose recorded hash no longer matches the disk."""
+    if not isinstance(stored, dict):
+        return sorted(current)
+    return sorted(
+        path
+        for path in set(stored) | set(current)
+        if stored.get(path) != current.get(path)
+    )
+
+
+def _weakened_tests(stored: object, current: dict[str, dict[str, object]]) -> list[str]:
+    """Name every recorded test that is gone or now has fewer tests or asserts."""
+    if not isinstance(stored, dict):
+        return []
+    weakened: list[str] = []
+    for path, recorded in sorted(stored.items()):
+        now = current.get(path)
+        if now is None or not isinstance(recorded, dict):
+            weakened.append(str(path))
+            continue
+        for key in ("asserts", "tests"):
+            before = recorded.get(key)
+            after = now.get(key)
+            if not isinstance(before, int) or isinstance(before, bool):
+                weakened.append(str(path))
+                break
+            if not isinstance(after, int) or isinstance(after, bool) or after < before:
+                weakened.append(str(path))
+                break
+    return weakened
 
 
 def record_receipt(
@@ -364,6 +603,10 @@ def record_receipt(
     receipt: dict[str, object] = {
         "schema": SCHEMA_VERSION,
         "tree_hash": tree_hash,
+        "code_hash": tree_hash,
+        "guard_hash": guard_hash(root),
+        "guard_files": _guard_file_hashes(root),
+        "tests_meta": tests_meta(root, git),
         "reviewer": reviewer,
         "model": model,
         "rationale": rationale,
@@ -427,6 +670,12 @@ def verify(root: Path = ROOT, git: str = GIT) -> dict[str, object]:
     stored = _read_receipt(path, tree_hash)
     if stored is None:
         result["exit_code"] = 1
+        if _receipt_predates_format(path):
+            result["reason"] = (
+                f"review required: {measured} - receipt for tree {tree_hash} "
+                "predates the format and has to be recorded again"
+            )
+            return result
         result["reason"] = (
             f"review required: {measured} - no receipt for tree {tree_hash}; "
             "run `python tools/review_receipt.py record` after /review"
@@ -456,6 +705,28 @@ def verify(root: Path = ROOT, git: str = GIT) -> dict[str, object]:
             f"review required: {measured} - receipt for tree {tree_hash} "
             "has no rationale; re-run `python tools/review_receipt.py "
             "record --rationale TEXT` to record why the tree was approved"
+        )
+        return result
+
+    current_guard_files = _guard_file_hashes(root)
+    if stored.get("guard_hash") != guard_hash(root):
+        differing = _differing_guards(stored.get("guard_files"), current_guard_files)
+        if not differing:
+            differing = sorted(current_guard_files)
+        result["exit_code"] = 1
+        result["reason"] = (
+            f"review required: {measured} - receipt for tree {tree_hash} "
+            "was recorded against a different guard set; changed guard file(s): "
+            + ", ".join(differing)
+        )
+        return result
+
+    weakened = _weakened_tests(stored.get("tests_meta"), tests_meta(root, git))
+    if weakened:
+        result["exit_code"] = 1
+        result["reason"] = (
+            f"review required: {measured} - receipt for tree {tree_hash} "
+            "was recorded before test file(s) were weakened: " + ", ".join(weakened)
         )
         return result
 

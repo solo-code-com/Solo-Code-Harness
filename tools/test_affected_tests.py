@@ -4,7 +4,9 @@
 The module decides which tests a change can break, so a wrong answer here is a
 silent false green. These tests pin the three import shapes the repo actually
 uses, and pin the safety rules -- full suite for a cross-cutting input, for a
-module nothing tests, and always the adversarial suite.
+module nothing tests, always the adversarial suite, and the guard tests for a
+change to a guard path. A drift guard compares the declared gate paths with
+SECURITY_TRIGGERS, so adding a gate without updating this module fails here.
 
 Usage:
     python -m pytest tools/test_affected_tests.py -q
@@ -12,6 +14,7 @@ Usage:
 
 from __future__ import annotations
 
+import ast
 import runpy
 import sys
 from pathlib import Path
@@ -150,6 +153,60 @@ def test_a_same_named_test_is_selected_even_without_an_import_edge(tree):
     assert "tools/test_garden.py" in paths
 
 
+def test_a_guard_file_selects_the_security_tests(tree):
+    """A relaxed guard passes its own test; the guard tests must run too."""
+    _write(tree / "protected_state.py", "x = 1\n")
+    _write(tree / "test_protected_state.py", "import protected_state\n")
+
+    paths, reason = affected_tests.select(["tools/protected_state.py"])
+
+    assert set(affected_tests.SECURITY_TEST_FILES) <= set(paths)
+    assert "tools/test_adversarial_harness.py" in paths
+    assert "security test(s)" in reason
+
+
+def test_a_guard_rules_change_selects_the_security_tests(tree):
+    _write(tree / "guard_rules.py", "x = 1\n")
+    _write(tree / "test_guard_rules.py", "import guard_rules\n")
+
+    paths, _ = affected_tests.select(["tools/guard_rules.py"])
+
+    assert set(affected_tests.SECURITY_TEST_FILES) <= set(paths)
+
+
+def test_the_tier_marker_still_selects_the_full_suite(tree):
+    """No module imports .harness-tier, so the full-suite rule still wins."""
+    paths, reason = affected_tests.select([".harness-tier"])
+
+    assert paths == []
+    assert "full suite" in reason
+
+
+def test_a_kilo_hook_change_still_selects_the_full_suite(tree):
+    """No test imports a .js hook, and its own tests are not in the guard set."""
+    paths, reason = affected_tests.select([".kilo/hooks/pre-tool-use/gate-guard.js"])
+
+    assert paths == []
+    assert "full suite" in reason
+
+
+def test_a_non_guard_module_does_not_select_the_review_receipt_test(tree):
+    """`CONTROL_PATHS` carries "tools/" as a directory, not as a trigger."""
+    _write(tree / "review_pack.py", "x = 1\n")
+    _write(tree / "test_review_pack.py", "import review_pack\n")
+
+    paths, _ = affected_tests.select(["tools/review_pack.py"])
+
+    assert "tools/test_review_receipt.py" not in paths
+
+
+def test_agents_md_still_selects_the_full_suite(tree):
+    paths, reason = affected_tests.select(["AGENTS.md"])
+
+    assert paths == []
+    assert "full suite" in reason
+
+
 def test_a_changed_test_file_selects_itself(tree):
     _write(tree / "test_thing.py", "x = 1\n")
 
@@ -222,6 +279,45 @@ def test_build_graph_records_reverse_edges(tree):
     reverse = affected_tests.build_graph()
 
     assert "test_garden" in reverse["garden"]
+
+
+# --- drift guard ------------------------------------------------------------
+
+
+def _literal_assignment(path: Path, name: str) -> tuple[str, ...]:
+    """Return the tuple literal assigned to `name` at module level, read by ast."""
+    tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == name
+            and node.value is not None
+        ):
+            target = node.target
+        else:
+            continue
+        if isinstance(target, ast.Name) and target.id == name:
+            return ast.literal_eval(node.value)  # security-scan: allow stdlib parser
+    raise AssertionError(f"{name} not found in {path}")
+
+
+def test_security_triggers_cover_every_declared_guard_path():
+    """Adding a gate or control path without updating this module fails here."""
+    gate_paths = _literal_assignment(
+        ROOT / "tools" / "protected_state.py", "GATE_PATHS"
+    )
+    control_paths = _literal_assignment(
+        ROOT / "tools" / "control_paths.py", "CONTROL_PATHS"
+    )
+    declared = set(gate_paths)
+    declared.update(p for p in control_paths if not p.endswith("/"))
+
+    missing = declared - set(affected_tests.SECURITY_TRIGGERS)
+
+    assert missing == set()
 
 
 # --- CLI --------------------------------------------------------------------
@@ -358,3 +454,16 @@ def test_the_cli_runs_pytest_on_the_selection(tree, monkeypatch):
 
     assert affected_tests.main() == 0
     assert "tools/test_garden.py" in calls[0]
+
+
+def test_the_cli_prints_the_security_tests_for_a_guard_path(capsys, monkeypatch):
+    """The real tree, as the review loop invokes it: the guard tests appear."""
+    monkeypatch.setattr(
+        sys, "argv", ["affected_tests.py", "--changed", "tools/protected_state.py"]
+    )
+
+    assert affected_tests.main() == 0
+
+    out = capsys.readouterr().out
+    for path in affected_tests.SECURITY_TEST_FILES:
+        assert path in out

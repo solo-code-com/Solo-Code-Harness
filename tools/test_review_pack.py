@@ -243,11 +243,12 @@ def test_previous_findings_are_bounded(tmp_path):
 
 
 def test_this_module_does_not_import_the_receipt_machinery():
-    """Narrowing the hash would let a gutted security test ride on a receipt.
+    """The brief and the gate stay separate: neither inherits the other's bug.
 
-    The docstring NAMES compute_change_set to explain why it is not used, so the
-    assertion is on the import, not on the word: a future "optimisation" that
-    reaches for the receipt module is the change that reopens the hole.
+    The docstring NAMES compute_change_set to say where the decision lives, so
+    the assertion is on the import, not on the word. A brief that imported the
+    gate would let one wrong classification change both what the reviewer sees
+    and what the receipt accepts.
     """
     source = (ROOT / "tools" / "review_pack.py").read_text(encoding="utf-8")
     code = "\n".join(
@@ -495,3 +496,369 @@ def test_the_module_entry_point_exits_with_the_main_status(tmp_path):
 
     # --out is required, so argparse exits 2; anything else means it fell off.
     assert excinfo.value.code == 2
+
+
+# --- single-shot prompts ----------------------------------------------------
+
+_EVIDENCE = [("Affected tests", "pytest tools/test_x.py -q", 0, "35 passed")]
+
+
+def _diff_by_file(texts: dict[str, str]):
+    def fake_diff(paths, since):
+        return texts[paths[0]]
+
+    return fake_diff
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        [],
+        [("Ruff", "ruff check .", 0, "   ")],
+    ],
+)
+def test_build_single_shot_refuses_blank_evidence(evidence, monkeypatch):
+    """Without evidence a tool-less reviewer can verify nothing at all."""
+    monkeypatch.setattr(review_pack, "diff_for", lambda paths, since: "+line\n")
+
+    with pytest.raises(ValueError):
+        review_pack.build_single_shot(["tools/garden.py"], evidence, None, 30_000)
+
+
+def test_a_small_diff_yields_one_prompt_with_every_production_file(monkeypatch):
+    texts = {
+        "tools/garden.py": "--- a/tools/garden.py\n+++ b/tools/garden.py\n+hoed\n",
+        "tools/rake.py": "--- a/tools/rake.py\n+++ b/tools/rake.py\n+raked\n",
+    }
+    monkeypatch.setattr(review_pack, "diff_for", _diff_by_file(texts))
+
+    prompts = review_pack.build_single_shot(list(texts), _EVIDENCE, None, 30_000)
+
+    assert len(prompts) == 1
+    for name, diff in texts.items():
+        assert diff in prompts[0], name
+    assert "35 passed" in prompts[0]
+    assert "NO tools" in prompts[0]
+    assert "| # | Claim | Verdict | Evidence |" in prompts[0]
+    assert "VERDICT: PASS or VERDICT: FAIL" in prompts[0]
+    assert "High: N / Medium: M" in prompts[0]
+
+
+def test_an_over_budget_diff_is_split_by_file_without_truncation(monkeypatch):
+    names = ["tools/a.py", "tools/b.py", "tools/c.py"]
+    texts = {name: f"--- a/{name}\n+++ b/{name}\n+" + "x" * 3_000 for name in names}
+    monkeypatch.setattr(review_pack, "diff_for", _diff_by_file(texts))
+
+    prompts = review_pack.build_single_shot(names, _EVIDENCE, None, 6_000)
+
+    assert len(prompts) > 1
+    assert all(len(prompt) <= 6_000 for prompt in prompts)
+    for name, diff in texts.items():
+        holders = [prompt for prompt in prompts if f"### {name}\n" in prompt]
+        assert len(holders) == 1, name
+        assert diff in holders[0], name
+        assert "35 passed" in holders[0]
+
+
+def test_single_shot_summarises_tests_instead_of_inlining(monkeypatch):
+    seen = []
+
+    def fake_diff(paths, since):
+        seen.append(list(paths))
+        return "+line\n"
+
+    monkeypatch.setattr(review_pack, "diff_for", fake_diff)
+
+    prompt = review_pack.build_single_shot(
+        ["tools/garden.py", "tools/test_garden.py"], _EVIDENCE, None, 30_000
+    )[0]
+
+    assert seen == [["tools/garden.py"]]
+    assert "test (summarised) tools/test_garden.py" in prompt
+
+
+def test_single_shot_passes_the_since_revision_to_the_diff(monkeypatch):
+    """Round 2 must re-send the delta, not the whole staged change."""
+    seen = []
+
+    def fake_diff(paths, since):
+        seen.append((paths[0], since))
+        return "+line\n"
+
+    monkeypatch.setattr(review_pack, "diff_for", fake_diff)
+
+    review_pack.build_single_shot(
+        ["tools/garden.py"], _EVIDENCE, None, 30_000, "abc123"
+    )
+
+    assert seen == [("tools/garden.py", "abc123")]
+
+
+def test_single_shot_defaults_to_the_staged_diff(monkeypatch):
+    seen = []
+
+    def fake_diff(paths, since):
+        seen.append(since)
+        return "+line\n"
+
+    monkeypatch.setattr(review_pack, "diff_for", fake_diff)
+
+    review_pack.build_single_shot(["tools/garden.py"], _EVIDENCE, None, 30_000)
+
+    assert seen == [None]
+
+
+def test_single_shot_since_limits_the_test_summary(monkeypatch):
+    seen = []
+
+    def fake_git(*args):
+        seen.append(args)
+        return ""
+
+    monkeypatch.setattr(review_pack, "_git", fake_git)
+
+    review_pack.build_single_shot(
+        ["tools/garden.py", "tools/test_garden.py"], _EVIDENCE, None, 30_000, "abc123"
+    )
+
+    stat_calls = [args for args in seen if "--stat" in args]
+    assert len(stat_calls) == 1
+    assert "abc123" in stat_calls[0]
+    assert "--cached" not in stat_calls[0]
+
+
+# --- verdicts ---------------------------------------------------------------
+
+_PASSING_ANSWER = """| # | Claim | Verdict | Evidence |
+| --- | --- | --- | --- |
+| 1 | the guard still runs before the write | PASS | ## Production diff, L12 |
+
+VERDICT: PASS
+High: 0 / Medium: 0
+"""
+
+_FAIL_ANSWER = """| # | Claim | Verdict | Evidence |
+| --- | --- | --- | --- |
+| 1 | the bound check is gone | HIGH | ## Production diff, L40 |
+| 2 | no test covers an empty input | MEDIUM | ## Test changes |
+| 3 | the helper name is clumsy | UNVERIFIED | not in this prompt |
+
+VERDICT: FAIL
+High: 1 / Medium: 1
+"""
+
+
+def test_parse_verdict_reads_a_pass_table():
+    parsed = review_pack.parse_verdict(_PASSING_ANSWER)
+
+    assert parsed["verdict"] == "PASS"
+    assert parsed["rows"] == 1
+    assert parsed["unverified"] == 0
+    assert (parsed["high"], parsed["medium"]) == (0, 0)
+    assert parsed["usable"] is True
+
+
+def test_parse_verdict_reads_a_fail_table_with_counts():
+    parsed = review_pack.parse_verdict(_FAIL_ANSWER)
+
+    assert parsed["verdict"] == "FAIL"
+    assert parsed["rows"] == 3
+    assert parsed["unverified"] == 1
+    assert (parsed["high"], parsed["medium"]) == (1, 1)
+    assert parsed["usable"] is True
+
+
+@pytest.mark.parametrize(
+    "answer, reason",
+    [
+        (
+            "| # | Claim | Verdict | Evidence |\n"
+            "| --- | --- | --- | --- |\n"
+            "| 1 | fine | PASS | L1 |\n\nHigh: 0 / Medium: 0\n",
+            "reviewer did not state a verdict",
+        ),
+        (
+            "VERDICT: PASS\nHigh: 0 / Medium: 0\n",
+            "reviewer produced no findings table",
+        ),
+        (
+            "| # | Claim | Verdict | Evidence |\n"
+            "| --- | --- | --- | --- |\n"
+            "| 1 | a | UNVERIFIED | none |\n"
+            "| 2 | b | UNVERIFIED | none |\n\nVERDICT: FAIL\nHigh: 0 / Medium: 0\n",
+            "every finding is UNVERIFIED",
+        ),
+    ],
+)
+def test_verdict_is_usable_rejects_an_answer_that_verified_nothing(answer, reason):
+    usable, why = review_pack.verdict_is_usable(answer)
+
+    assert usable is False
+    assert reason in why
+
+
+def test_verdict_is_usable_accepts_a_mixed_table():
+    usable, why = review_pack.verdict_is_usable(_FAIL_ANSWER)
+
+    assert usable is True
+    assert "usable" in why
+
+
+def test_the_cli_check_verdict_rejects_an_all_unverified_answer(
+    tmp_path, monkeypatch, capsys
+):
+    answer = tmp_path / "answer.md"
+    _write(
+        answer,
+        "| # | Claim | Verdict | Evidence |\n"
+        "| --- | --- | --- | --- |\n"
+        "| 1 | a | UNVERIFIED | none |\n\nVERDICT: FAIL\nHigh: 0 / Medium: 0\n",
+    )
+    monkeypatch.setattr(sys, "argv", ["review_pack.py", "--check-verdict", str(answer)])
+
+    assert review_pack.main() == 3
+    assert "every finding is UNVERIFIED" in capsys.readouterr().out
+
+
+def test_the_cli_check_verdict_accepts_a_usable_answer(tmp_path, monkeypatch, capsys):
+    answer = tmp_path / "answer.md"
+    _write(answer, _FAIL_ANSWER)
+    monkeypatch.setattr(sys, "argv", ["review_pack.py", "--check-verdict", str(answer)])
+
+    assert review_pack.main() == 0
+    assert "usable" in capsys.readouterr().out
+
+
+# --- coverage of the remaining single-shot and CLI paths --------------------
+
+
+def test_single_shot_lists_files_outside_production_and_tests(monkeypatch):
+    """A doc or config in the change set is named as `other`, not silently dropped."""
+    monkeypatch.setattr(review_pack, "diff_for", lambda paths, since: "+line\n")
+
+    prompts = review_pack.build_single_shot(
+        ["tools/garden.py", "docs/note.md"], _EVIDENCE, None, 30_000
+    )
+
+    assert "other docs/note.md" in prompts[0]
+
+
+def test_single_shot_carries_previous_findings(tmp_path, monkeypatch):
+    """Round two must show the reviewer what round one found."""
+    monkeypatch.setattr(review_pack, "diff_for", lambda paths, since: "+line\n")
+    findings = tmp_path / "findings.md"
+    _write(findings, "HIGH: the bound check is gone\n")
+
+    prompts = review_pack.build_single_shot(
+        ["tools/garden.py"], _EVIDENCE, findings, 30_000
+    )
+
+    assert "## Previous round findings" in prompts[0]
+    assert "the bound check is gone" in prompts[0]
+
+
+def test_check_verdict_reports_an_unreadable_file(tmp_path, capsys):
+    """A missing answer file is a rejection with a reason, not a traceback."""
+    assert review_pack.check_verdict(tmp_path / "nope.md") == 3
+    assert "cannot read" in capsys.readouterr().err
+
+
+def test_write_prompts_writes_one_file_for_a_single_part(tmp_path):
+    total = review_pack.write_prompts(tmp_path / "out", ["one"])
+
+    assert total == 3
+    assert (tmp_path / "out" / "prompt.md").read_text(encoding="utf-8") == "one"
+    assert not (tmp_path / "out" / "prompt-1.md").exists()
+
+
+def test_write_prompts_numbers_the_parts_when_split(tmp_path):
+    total = review_pack.write_prompts(tmp_path / "out", ["a", "bb"])
+
+    assert total == 3
+    assert (tmp_path / "out" / "prompt-1.md").read_text(encoding="utf-8") == "a"
+    assert (tmp_path / "out" / "prompt-2.md").read_text(encoding="utf-8") == "bb"
+
+
+def test_the_cli_requires_out_unless_checking_a_verdict(monkeypatch, capsys):
+    """--out is the only place a brief can go, so its absence is a usage error."""
+    monkeypatch.setattr(sys, "argv", ["review_pack.py"])
+
+    with pytest.raises(SystemExit) as excinfo:
+        review_pack.main()
+
+    assert excinfo.value.code == 2
+    assert "--out is required" in capsys.readouterr().err
+
+
+def test_the_cli_writes_single_shot_prompts(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(review_pack, "changed_files", lambda since: ["tools/garden.py"])
+    monkeypatch.setattr(review_pack, "diff_for", lambda paths, since: "+line\n")
+    monkeypatch.setattr(review_pack, "affected_test_paths", lambda: ["tools/test_x.py"])
+    monkeypatch.setattr(review_pack, "gather_evidence", lambda paths: _EVIDENCE)
+    out = tmp_path / "p" / "prompt.md"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["review_pack.py", "--out", str(out), "--single-shot"],
+    )
+
+    assert review_pack.main() == 0
+    assert (tmp_path / "p" / "prompt.md").is_file()
+    assert "wrote 1 prompt part" in capsys.readouterr().err
+
+
+def test_the_cli_reports_a_single_shot_value_error(tmp_path, monkeypatch, capsys):
+    """Blank evidence is refused with a message, not a traceback."""
+
+    def boom(*args, **kwargs):
+        raise ValueError("single-shot review needs evidence")
+
+    monkeypatch.setattr(review_pack, "changed_files", lambda since: ["tools/garden.py"])
+    monkeypatch.setattr(review_pack, "build_single_shot", boom)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["review_pack.py", "--out", str(tmp_path / "b.md"), "--single-shot"],
+    )
+
+    assert review_pack.main() == 1
+    assert "needs evidence" in capsys.readouterr().err
+
+
+def test_write_prompts_removes_parts_from_a_longer_earlier_run(tmp_path):
+    """A shorter run must not leave a part that describes a tree that is gone."""
+    out = tmp_path / "out"
+    review_pack.write_prompts(out, ["a", "bb", "ccc"])
+    assert (out / "prompt-3.md").exists()
+
+    review_pack.write_prompts(out, ["a", "bb"])
+
+    assert not (out / "prompt-3.md").exists()
+    assert (out / "prompt-2.md").is_file()
+
+
+def test_write_prompts_leaves_an_unrelated_file_alone(tmp_path):
+    """Only prompt.md and prompt-<n>.md belong to this tool."""
+    out = tmp_path / "out"
+    out.mkdir()
+    _write(out / "prompts-notes.md", "keep me")
+
+    review_pack.write_prompts(out, ["a"])
+
+    assert (out / "prompts-notes.md").read_text(encoding="utf-8") == "keep me"
+
+
+def test_the_cli_reports_where_the_prompts_went(tmp_path, monkeypatch, capsys):
+    """The prompt directory is the only way to find the parts after the run."""
+    monkeypatch.setattr(review_pack, "changed_files", lambda since: ["tools/garden.py"])
+    monkeypatch.setattr(review_pack, "diff_for", lambda paths, since: "+line\n")
+    monkeypatch.setattr(review_pack, "affected_test_paths", lambda: ["tools/test_x.py"])
+    monkeypatch.setattr(review_pack, "gather_evidence", lambda paths: _EVIDENCE)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["review_pack.py", "--out", str(tmp_path / "p" / "prompt.md"), "--single-shot"],
+    )
+
+    assert review_pack.main() == 0
+    assert str(tmp_path / "p") in capsys.readouterr().err

@@ -35,6 +35,12 @@ Safety rules, because a wrong answer here is a false green:
   * `test_adversarial_harness.py` is ALWAYS selected. It guards the security
     gates themselves, and those are the tests a "speed" change is most likely to
     weaken.
+  * A change to a guard file (`SECURITY_TRIGGERS`) ADDS every
+    `SECURITY_TEST_FILES` entry to a selection that already exists: the paths
+    those tests pin are the file that changed, so a same-named test alone is
+    not enough. The guard tests only ever add to a non-empty selection; a
+    change no test imports still selects the full suite, which already
+    contains them.
   * A change to anything under `.github/scripts/`, `tools/config/`, `.kilo/`,
     `.opencode/`, `.gemini/` or `AGENTS.md` selects the FULL suite: those are
     cross-cutting inputs with no useful reverse edge.
@@ -62,6 +68,43 @@ ROOT = Path(__file__).resolve().parent.parent
 TOOLS = ROOT / "tools"
 
 ALWAYS = ("tools/test_adversarial_harness.py",)
+
+# The tests that guard the guards. `test_adversarial_harness.py` covers the
+# contract, but the three below pin the paths themselves, and editing a guard
+# file with only the same-named test selected can pass while the guard is
+# relaxed: measured 2026-12-02, `tools/protected_state.py` selected only
+# `test_protected_state.py` plus the adversarial file.
+SECURITY_TEST_FILES = (
+    "tools/test_control_paths.py",
+    "tools/test_protected_state.py",
+    "tools/test_review_receipt.py",
+)
+
+# The exact files a change to which relaxes a guard: the six `GATE_PATHS`
+# entries from `protected_state.py`, plus the exact-file entries of
+# `CONTROL_PATHS`. The directory entries ("tools/", ".github/scripts/",
+# ".kilo/hooks/", ".claude/hooks/", ".opencode/", ".solocode/") are left out on
+# purpose: "tools/" matches every change under tools/ and would add
+# `tools/test_review_receipt.py` (29 s) to all of them. The directories do not
+# need an entry either — ".github/scripts/" is already a FULL_SUITE_TRIGGER, a
+# ".kilo/hooks/" change maps to no module and so falls back to the full suite,
+# and ".harness.lock" maps through PATH_ALIASES. "AGENTS.md" and
+# "opencode.json" are listed for completeness; the full-suite rule fires first
+# for both, so the entry costs nothing.
+SECURITY_TRIGGERS = (
+    ".kilo/hooks/pre-tool-use/gate-guard.js",
+    ".kilo/hooks/pre-tool-use/executor-mode.js",
+    "tools/control_paths.py",
+    "tools/guard_hook.py",
+    "tools/guard_rules.py",
+    "tools/protected_state.py",
+    "opencode.json",
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".mcp.json",
+    ".harness.lock",
+    ".harness-tier",
+)
 
 # A change here has no useful reverse edge: it is an input to everything.
 FULL_SUITE_TRIGGERS = (
@@ -280,10 +323,28 @@ def select(changed: list[str]) -> tuple[list[str], str]:
             f"({', '.join(sorted(seen)) or 'none'}) - running the full suite"
         )
 
+    security = _security_test_files(changed)
     paths = {f"tools/{name}.py" for name in selected}
     paths.update(ALWAYS)
     paths.update(changed_tests)
-    return sorted(paths), f"{len(paths)} test file(s) selected by reverse dependency"
+    paths.update(security)
+    reason = f"{len(paths)} test file(s) selected by reverse dependency"
+    if security:
+        reason += f" + {len(security)} security test(s) for a guard-path change"
+    return sorted(paths), reason
+
+
+def _security_test_files(changed: list[str]) -> set[str]:
+    """Return the guard tests a guard-path change must run.
+
+    Matched by exact path, never by prefix: `CONTROL_PATHS` carries "tools/" as
+    a directory, so a prefix match would drag `test_review_receipt.py` (29 s)
+    into every tools change.
+    """
+    normalised = {c.replace("\\", "/") for c in changed}
+    if normalised.intersection(SECURITY_TRIGGERS):
+        return set(SECURITY_TEST_FILES)
+    return set()
 
 
 def _aliased_modules(changed: list[str]) -> list[str]:

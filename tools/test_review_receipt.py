@@ -54,10 +54,22 @@ SHIPPED_POLICY = {
     "receipt_dir": ".solocode/reviews",
 }
 
+# A deployed target project: one changed file is enough to require a receipt,
+# so a fail-open classify() shows up as "review not required" instead of exit 1.
+TARGET_POLICY = {
+    "min_changed_files": 1,
+    "min_changed_lines": 1,
+    "receipt_dir": ".solocode/reviews",
+}
+
 
 RECEIPT_FIELDS = {
     "schema",
     "tree_hash",
+    "code_hash",
+    "guard_hash",
+    "guard_files",
+    "tests_meta",
     "reviewer",
     "model",
     "rationale",
@@ -84,20 +96,22 @@ def _git(root: Path, *args: str) -> None:
 
 
 def _repo(tmp_path: Path, policy: dict | None = None) -> Path:
-    """A git repository with two committed files and a policy file."""
+    """A git repository with two committed code files and a policy file."""
     root = tmp_path / "repo"
     root.mkdir()
     _git(root, "init", "-q")
     _git(root, "config", "user.email", "tests@example.com")
     _git(root, "config", "user.name", "Review Receipt Tests")
 
-    (root / "base.txt").write_text("one\n", encoding="utf-8")
-    (root / "extra.txt").write_text("alpha\n", encoding="utf-8")
-    _git(root, "add", "base.txt", "extra.txt")
+    tools_dir = root / "tools"
+    tools_dir.mkdir()
+    (tools_dir / "base.py").write_text("one\n", encoding="utf-8")
+    (tools_dir / "extra.py").write_text("alpha\n", encoding="utf-8")
+    _git(root, "add", "tools/base.py", "tools/extra.py")
     _git(root, "commit", "-q", "-m", "baseline")
 
-    config_dir = root / "tools" / "config"
-    config_dir.mkdir(parents=True)
+    config_dir = tools_dir / "config"
+    config_dir.mkdir()
     (config_dir / "review-policy.json").write_text(
         json.dumps(policy or POLICY), encoding="utf-8"
     )
@@ -106,14 +120,54 @@ def _repo(tmp_path: Path, policy: dict | None = None) -> Path:
 
 def _write(root: Path, name: str, text: str) -> None:
     """Write `name` and stage it: the gate hashes the index, so edits must be added."""
-    (root / name).write_text(text, encoding="utf-8")
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
     _git(root, "add", name)
+
+
+def _target_repo(tmp_path: Path) -> Path:
+    """A deployed project: git, a policy, and application code at `src/app.py`.
+
+    Deliberately has no `tools/` directory - the caller moves `POLICY_PATH` to
+    the repo root - so nothing this harness classifies by prefix exists. That is
+    how a target project looks: the changed files are `src/app.py` and
+    `tests/test_app.py`, never harness paths.
+    """
+    root = tmp_path / "target"
+    root.mkdir()
+    _git(root, "init", "-q")
+    _git(root, "config", "user.email", "tests@example.com")
+    _git(root, "config", "user.name", "Review Receipt Tests")
+
+    (root / "src").mkdir()
+    (root / "src" / "app.py").write_text("one\n", encoding="utf-8")
+    (root / "tests").mkdir()
+    (root / "tests" / "test_app.py").write_text(
+        "def test_one():\n    assert True\n", encoding="utf-8"
+    )
+    _git(root, "add", "src/app.py", "tests/test_app.py")
+    _git(root, "commit", "-q", "-m", "baseline")
+
+    (root / "review-policy.json").write_text(
+        json.dumps(TARGET_POLICY), encoding="utf-8"
+    )
+    return root
+
+
+def _commit(root: Path, name: str, text: str) -> None:
+    """Write, stage and commit `name`, so it is tracked before later staging."""
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    _git(root, "add", name)
+    _git(root, "commit", "-q", "-m", f"add {name}")
 
 
 def _over_threshold(root: Path) -> None:
     """Stage both files with 3 added lines each: 2 files, 6 changed lines."""
-    _write(root, "base.txt", "one\ntwo\nthree\nfour\n")
-    _write(root, "extra.txt", "alpha\nbeta\ngamma\ndelta\n")
+    _write(root, "tools/base.py", "one\ntwo\nthree\nfour\n")
+    _write(root, "tools/extra.py", "alpha\nbeta\ngamma\ndelta\n")
 
 
 def _accepted_report(tmp_path: Path) -> Path:
@@ -121,7 +175,7 @@ def _accepted_report(tmp_path: Path) -> Path:
     report = tmp_path / "accepted_report.txt"
     report.write_text(
         (
-            "1. high | code | base.txt:2 | missing check\n"
+            "1. high | code | tools/base.py:2 | missing check\n"
             "  proof: ran python -m pytest -q\n"
             "2. low | feature | typo in comment\n"
             "  proof: inferred\n"
@@ -135,7 +189,7 @@ def test_same_tree_hashes_identically(tmp_path: Path) -> None:
     """Measurement is deterministic: two reads of one tree agree."""
     tool = _load_tool()
     root = _repo(tmp_path)
-    _write(root, "base.txt", "one\ntwo\n")
+    _write(root, "tools/base.py", "one\ntwo\n")
 
     first = tool.compute_change_set(root)
     second = tool.compute_change_set(root)
@@ -149,10 +203,10 @@ def test_content_change_moves_the_hash(tmp_path: Path) -> None:
     """Any diff content change must make the old receipt unusable."""
     tool = _load_tool()
     root = _repo(tmp_path)
-    _write(root, "base.txt", "one\ntwo\n")
+    _write(root, "tools/base.py", "one\ntwo\n")
     before = tool.compute_change_set(root)["tree_hash"]
 
-    _write(root, "base.txt", "one\nthree\n")
+    _write(root, "tools/base.py", "one\nthree\n")
     after = tool.compute_change_set(root)["tree_hash"]
 
     assert before != after
@@ -162,7 +216,7 @@ def test_under_threshold_passes_without_receipt(tmp_path: Path, capsys) -> None:
     """BOTH thresholds must be met: one file changed is exempt."""
     tool = _load_tool()
     root = _repo(tmp_path)
-    _write(root, "base.txt", "one\ntwo\n")
+    _write(root, "tools/base.py", "one\ntwo\n")
 
     assert tool.main(["verify"], root=root) == 0
     assert "review not required" in capsys.readouterr().out
@@ -182,7 +236,7 @@ def test_file_threshold_alone_does_not_require_receipt(tmp_path: Path, capsys) -
     """AND semantics, file side: 40 changed lines in one file stays exempt."""
     tool = _load_tool()
     root = _repo(tmp_path, AND_POLICY)
-    _write(root, "base.txt", "one\n" + "added line\n" * 40)
+    _write(root, "tools/base.py", "one\n" + "added line\n" * 40)
 
     change = tool.verify(root)
     assert change["changed_files"] == 1
@@ -196,8 +250,8 @@ def test_line_threshold_alone_does_not_require_receipt(tmp_path: Path, capsys) -
     """AND semantics, line side: two files with 4 changed lines stays exempt."""
     tool = _load_tool()
     root = _repo(tmp_path, AND_POLICY)
-    _write(root, "base.txt", "one\ntwo\nthree\n")
-    _write(root, "extra.txt", "alpha\nbeta\ngamma\n")
+    _write(root, "tools/base.py", "one\ntwo\nthree\n")
+    _write(root, "tools/extra.py", "alpha\nbeta\ngamma\n")
 
     change = tool.verify(root)
     assert change["changed_files"] == 2
@@ -211,8 +265,8 @@ def test_both_thresholds_met_without_receipt_exits_1(tmp_path: Path, capsys) -> 
     """AND semantics, both sides: 2 files and 40 changed lines refuses."""
     tool = _load_tool()
     root = _repo(tmp_path, AND_POLICY)
-    _write(root, "base.txt", "one\n" + "added line\n" * 20)
-    _write(root, "extra.txt", "alpha\n" + "added line\n" * 20)
+    _write(root, "tools/base.py", "one\n" + "added line\n" * 20)
+    _write(root, "tools/extra.py", "alpha\n" + "added line\n" * 20)
 
     change = tool.verify(root)
     assert change["changed_files"] == 2
@@ -246,7 +300,7 @@ def test_stale_receipt_does_not_satisfy(tmp_path: Path, capsys) -> None:
         "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
     )
 
-    _write(root, "base.txt", "one\nedited after review\nthree\nfour\n")
+    _write(root, "tools/base.py", "one\nedited after review\nthree\nfour\n")
 
     assert stale.is_file()
     assert tool.main(["verify"], root=root) == 1
@@ -257,8 +311,8 @@ def test_corrupt_receipt_exits_2(tmp_path: Path, capsys) -> None:
     """Invalid JSON at this tree's receipt path is an operational failure."""
     tool = _load_tool()
     root = _repo(tmp_path, AND_POLICY)
-    _write(root, "base.txt", "one\n" + "added line\n" * 20)
-    _write(root, "extra.txt", "alpha\n" + "added line\n" * 20)
+    _write(root, "tools/base.py", "one\n" + "added line\n" * 20)
+    _write(root, "tools/extra.py", "alpha\n" + "added line\n" * 20)
     tree_hash = str(tool.compute_change_set(root)["tree_hash"])
 
     receipt_dir = root / str(AND_POLICY["receipt_dir"])
@@ -273,8 +327,8 @@ def test_receipt_schema_boolean_exits_2(tmp_path: Path, capsys) -> None:
     """`True == 1` in Python, so the schema check must reject the type."""
     tool = _load_tool()
     root = _repo(tmp_path, AND_POLICY)
-    _write(root, "base.txt", "one\n" + "added line\n" * 20)
-    _write(root, "extra.txt", "alpha\n" + "added line\n" * 20)
+    _write(root, "tools/base.py", "one\n" + "added line\n" * 20)
+    _write(root, "tools/extra.py", "alpha\n" + "added line\n" * 20)
     path, _ = tool.record_receipt(
         "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
     )
@@ -337,9 +391,12 @@ def test_receipt_json_has_exactly_the_documented_fields(tmp_path: Path) -> None:
     stored = json.loads(path.read_text(encoding="utf-8"))
 
     assert set(stored) == RECEIPT_FIELDS | {"findings"}
-    assert stored["schema"] == 1
+    assert stored["schema"] == 2
     assert isinstance(stored["schema"], int) and not isinstance(stored["schema"], bool)
     assert len(stored["tree_hash"]) == 64
+    assert stored["code_hash"] == stored["tree_hash"]
+    assert len(stored["guard_hash"]) == 64
+    assert stored["tests_meta"] == {}
     assert stored["reviewer"] == "codex"
     assert stored["model"] == "gpt-6.1-sol"
     assert stored["rationale"] == ""
@@ -382,7 +439,7 @@ def test_advisory_under_threshold_exits_0(tmp_path: Path, capsys) -> None:
     """Under threshold: exits 0, logs required false, and stays silent."""
     tool = _load_tool()
     root = _repo(tmp_path)
-    _write(root, "base.txt", "one\ntwo\n")
+    _write(root, "tools/base.py", "one\ntwo\n")
 
     assert tool.main(["verify", "--advisory"], root=root) == 0
 
@@ -426,7 +483,7 @@ def test_advisory_stats_counts_rows_and_ratio(tmp_path: Path, capsys) -> None:
     _over_threshold(root)
     assert tool.main(["verify", "--advisory"], root=root) == 0
 
-    _write(root, "base.txt", "one\n")
+    _write(root, "tools/base.py", "one\n")
     assert tool.main(["verify", "--advisory"], root=root) == 0
 
     assert tool.main(["stats"], root=root) == 0
@@ -453,11 +510,11 @@ def test_unstaged_edit_does_not_move_hash_or_counts(tmp_path: Path) -> None:
     """Only the index is hashed: an unstaged edit leaves hash and counts alone."""
     tool = _load_tool()
     root = _repo(tmp_path)
-    _write(root, "base.txt", "one\ntwo\n")  # staged: 1 file, 1 line
+    _write(root, "tools/base.py", "one\ntwo\n")  # staged: 1 file, 1 line
     staged = tool.compute_change_set(root)
 
     # Unstaged edit on top of the staged tree: invisible to git diff --cached.
-    (root / "base.txt").write_text("one\ntwo\nthree\nunstaged\n", encoding="utf-8")
+    (root / "tools/base.py").write_text("one\ntwo\nthree\nunstaged\n", encoding="utf-8")
     after = tool.compute_change_set(root)
 
     assert after["tree_hash"] == staged["tree_hash"]
@@ -469,10 +526,10 @@ def test_staging_same_content_twice_yields_same_hash(tmp_path: Path) -> None:
     """Staging is idempotent: re-adding identical bytes keeps the hash."""
     tool = _load_tool()
     root = _repo(tmp_path)
-    _write(root, "base.txt", "one\ntwo\n")
+    _write(root, "tools/base.py", "one\ntwo\n")
     first = tool.compute_change_set(root)
 
-    _git(root, "add", "base.txt")
+    _git(root, "add", "tools/base.py")
     second = tool.compute_change_set(root)
 
     assert first["tree_hash"] == second["tree_hash"]
@@ -483,16 +540,16 @@ def test_staging_moves_hash_but_unstaged_edit_does_not(tmp_path: Path) -> None:
     edit on top of the staged tree does not."""
     tool = _load_tool()
     root = _repo(tmp_path)
-    _write(root, "base.txt", "one\ntwo\n")  # staged: 1 file, 1 line
+    _write(root, "tools/base.py", "one\ntwo\n")  # staged: 1 file, 1 line
     staged = tool.compute_change_set(root)["tree_hash"]
 
     # Unstaged edit: invisible to `git diff --cached`, so the hash stays put.
-    (root / "base.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+    (root / "tools/base.py").write_text("one\ntwo\nthree\n", encoding="utf-8")
     unstaged = tool.compute_change_set(root)["tree_hash"]
     assert unstaged == staged
 
     # Stage that edit: the index changes, so the hash moves.
-    _git(root, "add", "base.txt")
+    _git(root, "add", "tools/base.py")
     restaged = tool.compute_change_set(root)["tree_hash"]
     assert restaged != staged
 
@@ -516,11 +573,13 @@ def test_stage_after_receipt_moves_hash_and_verify_exits_1(
     staged_hash = receipt["tree_hash"]
 
     # Edit again, still unstaged: the index is untouched, so the receipt fits.
-    (root / "base.txt").write_text("one\ntwo\nthree\nfour\nfive\n", encoding="utf-8")
+    (root / "tools/base.py").write_text(
+        "one\ntwo\nthree\nfour\nfive\n", encoding="utf-8"
+    )
     assert tool.compute_change_set(root)["tree_hash"] == staged_hash
 
     # Stage that edit: the hash moves and the old receipt no longer matches.
-    _git(root, "add", "base.txt")
+    _git(root, "add", "tools/base.py")
     assert tool.compute_change_set(root)["tree_hash"] != staged_hash
     assert tool.main(["verify"], root=root) == 1
     assert "no receipt" in capsys.readouterr().out
@@ -531,7 +590,7 @@ def test_five_files_ten_lines_not_required(tmp_path: Path, capsys) -> None:
     tool = _load_tool()
     root = _repo(tmp_path, SHIPPED_POLICY)
     for i in range(1, 6):
-        _write(root, f"f{i}.txt", "line 1\nline 2\n")
+        _write(root, f"tools/f{i}.py", "line 1\nline 2\n")
 
     change = tool.verify(root)
     assert change["changed_files"] == 5
@@ -545,9 +604,9 @@ def test_three_files_two_hundred_lines_not_required(tmp_path: Path, capsys) -> N
     """AND at the shipped numbers, file side: 3 files with 200 lines stays exempt."""
     tool = _load_tool()
     root = _repo(tmp_path, SHIPPED_POLICY)
-    _write(root, "a.txt", "".join(f"line {i}\n" for i in range(1, 101)))
-    _write(root, "b.txt", "".join(f"line {i}\n" for i in range(1, 61)))
-    _write(root, "c.txt", "".join(f"line {i}\n" for i in range(1, 41)))
+    _write(root, "tools/a.py", "".join(f"line {i}\n" for i in range(1, 101)))
+    _write(root, "tools/b.py", "".join(f"line {i}\n" for i in range(1, 61)))
+    _write(root, "tools/c.py", "".join(f"line {i}\n" for i in range(1, 41)))
 
     change = tool.verify(root)
     assert change["changed_files"] == 3
@@ -562,7 +621,7 @@ def test_five_files_one_hundred_twenty_lines_required(tmp_path: Path, capsys) ->
     tool = _load_tool()
     root = _repo(tmp_path, SHIPPED_POLICY)
     for i in range(1, 6):
-        _write(root, f"f{i}.txt", "".join(f"line {j}\n" for j in range(1, 25)))
+        _write(root, f"tools/f{i}.py", "".join(f"line {j}\n" for j in range(1, 25)))
 
     change = tool.verify(root)
     assert change["changed_files"] == 5
@@ -577,7 +636,7 @@ def test_record_then_add_file_past_threshold_exits_1(tmp_path: Path, capsys) -> 
     tool = _load_tool()
     root = _repo(tmp_path, SHIPPED_POLICY)
     for i in range(1, 6):
-        _write(root, f"f{i}.txt", "".join(f"line {j}\n" for j in range(1, 25)))
+        _write(root, f"tools/f{i}.py", "".join(f"line {j}\n" for j in range(1, 25)))
 
     path, receipt = tool.record_receipt(
         "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
@@ -585,7 +644,7 @@ def test_record_then_add_file_past_threshold_exits_1(tmp_path: Path, capsys) -> 
     assert path.is_file()
     assert tool.main(["verify"], root=root) == 0
 
-    _write(root, "f6.txt", "line 1\n")
+    _write(root, "tools/f6.py", "line 1\n")
     assert tool.main(["verify"], root=root) == 1
     assert "no receipt" in capsys.readouterr().out
 
@@ -600,14 +659,14 @@ def test_tree_hash_differs_for_two_invalid_utf8_patches(tmp_path: Path) -> None:
         pytest.skip("git is not available")
     tool = _load_tool()
     root = _repo(tmp_path)
-    path = root / "base.txt"
+    path = root / "tools/base.py"
 
     path.write_bytes(b"line\xffend\n")
-    _git(root, "add", "base.txt")
+    _git(root, "add", "tools/base.py")
     first = tool.compute_change_set(root)["tree_hash"]
 
     path.write_bytes(b"line\xfeend\n")
-    _git(root, "add", "base.txt")
+    _git(root, "add", "tools/base.py")
     second = tool.compute_change_set(root)["tree_hash"]
 
     assert first != second
@@ -749,7 +808,7 @@ def test_record_with_accepted_findings_writes_counts_and_sha256(
 
     report = tmp_path / "accepted_report.txt"
     report_text = (
-        "1. high | code | base.txt:2 | missing check\n"
+        "1. high | code | tools/base.py:2 | missing check\n"
         "  proof: ran python -m pytest -q\n"
         "2. low | feature | typo in comment\n"
         "  proof: inferred\n"
@@ -798,8 +857,8 @@ def test_record_with_rejected_findings_writes_nothing_and_returns_2(
     report = tmp_path / "rejected_report.txt"
     report.write_text(
         (
-            "3. high | code | base.txt:2 | unverified claim\n"
-            "  proof: read base.txt:1-4\n"
+            "3. high | code | tools/base.py:2 | unverified claim\n"
+            "  proof: read tools/base.py:1-4\n"
         ),
         encoding="utf-8",
     )
@@ -879,7 +938,7 @@ def test_small_change_without_findings_still_writes_receipt(tmp_path: Path) -> N
     """A change below threshold keeps writing a receipt when --findings is omitted."""
     tool = _load_tool()
     root = _repo(tmp_path)
-    _write(root, "base.txt", "one\ntwo\n")
+    _write(root, "tools/base.py", "one\ntwo\n")
 
     path, receipt = tool.record_receipt("codex", "gpt-6.1-sol", root)
 
@@ -894,7 +953,7 @@ def test_small_change_with_findings_writes_counts(tmp_path: Path) -> None:
     """A change below threshold with --findings still validates and stores counts."""
     tool = _load_tool()
     root = _repo(tmp_path)
-    _write(root, "base.txt", "one\ntwo\n")
+    _write(root, "tools/base.py", "one\ntwo\n")
     report = _accepted_report(tmp_path)
 
     path, receipt = tool.record_receipt(
@@ -965,6 +1024,375 @@ def test_verify_large_change_receipt_with_findings_ok(tmp_path: Path) -> None:
     assert decision["exit_code"] == 0
     assert decision["receipt"] is not None
     assert tool.main(["verify"], root=root) == 0
+
+
+# --- code-only hash, guard set and test strength -----------------------------
+
+
+def test_classify_covers_guard_code_test_and_other() -> None:
+    """The route decides what a receipt covers, so pin all four buckets."""
+    tool = _load_tool()
+    assert tool.classify("tools/test_guard_x.py") == "guard"
+    assert tool.classify("tools/test_review_pack.py") == "test"
+    assert tool.classify("tools/config/review-policy.json") == "code"
+    assert tool.classify(".harness.lock") == "other"
+    assert tool.classify("docs/x.md") == "other"
+
+
+def test_classify_defaults_to_code_outside_the_harness() -> None:
+    """Fail closed: only the four explicit exceptions stay out of the tree hash.
+
+    The gate ships into target projects, where the application is at
+    `src/app.py`, `app/models.py` or `package.json`. A fail-open default would
+    route every one of those to `other`, measure zero files, and silently stop
+    requiring a review - so everything not on the ignore list is `code`.
+    """
+    tool = _load_tool()
+    assert tool.classify("src/app.py") == "code"
+    assert tool.classify("app/models.py") == "code"
+    assert tool.classify("package.json") == "code"
+    assert tool.classify("AGENTS.md") == "code"
+    assert tool.classify(".kilo/skill/x/SKILL.md") == "code"
+    assert tool.classify("docs/guide.md") == "other"
+    assert tool.classify(".kilo/memory/MEMORY.md") == "other"
+    assert tool.classify(".solocode/reviews/x.json") == "other"
+    assert tool.classify(".harness.lock") == "other"
+
+
+def test_target_repo_code_change_invalidates_receipt(tmp_path: Path, capsys) -> None:
+    """The gate must fire on application code, not only on harness paths.
+
+    While classify() defaults to `other`, every path here is ignored: the change
+    measures 0 files, no receipt is required, and verify() exits 0 whatever
+    changed. This is the regression a target project would have hit.
+    """
+    tool = _load_tool()
+    # The policy sits at the repo root so the fixture keeps its "no tools/" shape.
+    tool.POLICY_PATH = Path("review-policy.json")
+    root = _target_repo(tmp_path)
+
+    _write(root, "src/app.py", "one\ntwo\nthree\n")
+    assert tool.verify(root)["changed_files"] == 1
+    tool.record_receipt(
+        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
+    )
+    assert tool.main(["verify"], root=root) == 0
+
+    # A second staged edit to the same application file moves the code hash.
+    _write(root, "src/app.py", "one\ntwo\nedited after review\n")
+    assert tool.main(["verify"], root=root) == 1
+    assert "no receipt" in capsys.readouterr().out
+
+
+def test_target_repo_test_only_change_keeps_receipt(tmp_path: Path) -> None:
+    """In a target project, a `test_*.py` edit is `test`: it cannot move the hash."""
+    tool = _load_tool()
+    tool.POLICY_PATH = Path("review-policy.json")
+    root = _target_repo(tmp_path)
+
+    _write(root, "src/app.py", "one\ntwo\nthree\n")
+    tool.record_receipt(
+        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
+    )
+    assert tool.main(["verify"], root=root) == 0
+
+    _write(
+        root,
+        "tests/test_app.py",
+        "def test_one():\n    assert True\n    assert 1 + 1 == 2\n",
+    )
+
+    assert tool.main(["verify"], root=root) == 0
+
+
+def test_target_repo_memory_only_change_keeps_receipt(tmp_path: Path) -> None:
+    """`.kilo/memory/` is an explicit exception: local notes cannot weaken code."""
+    tool = _load_tool()
+    tool.POLICY_PATH = Path("review-policy.json")
+    root = _target_repo(tmp_path)
+
+    _write(root, "src/app.py", "one\ntwo\nthree\n")
+    tool.record_receipt(
+        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
+    )
+    assert tool.main(["verify"], root=root) == 0
+
+    _write(root, ".kilo/memory/MEMORY.md", "a note taken after the review\n")
+
+    assert tool.classify(".kilo/memory/MEMORY.md") == "other"
+    assert tool.main(["verify"], root=root) == 0
+
+
+def test_test_only_staged_change_keeps_receipt(tmp_path: Path) -> None:
+    """A test edit cannot move the code hash, so the receipt still fits."""
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _commit(root, "tools/test_sample.py", "def test_one():\n    assert True\n")
+    _over_threshold(root)
+    tool.record_receipt(
+        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
+    )
+
+    _write(
+        root,
+        "tools/test_sample.py",
+        "def test_one():\n    assert True\n    assert 1 + 1 == 2\n",
+    )
+
+    assert tool.verify(root)["required"] is True
+    assert tool.main(["verify"], root=root) == 0
+
+
+def test_harness_lock_only_staged_change_keeps_receipt(tmp_path: Path) -> None:
+    """A lockfile edit is `other`: it cannot move the code hash."""
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _over_threshold(root)
+    tool.record_receipt(
+        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
+    )
+
+    _write(root, ".harness.lock", "regenerated\n")
+
+    assert tool.main(["verify"], root=root) == 0
+
+
+def test_guard_edit_invalidates_and_names_the_file(tmp_path: Path, capsys) -> None:
+    """A guard file decides what the gate enforces, so editing one re-opens review."""
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _over_threshold(root)
+    tool.record_receipt(
+        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
+    )
+
+    _write(
+        root,
+        "tools/test_adversarial_harness.py",
+        "def test_guard():\n    assert True\n",
+    )
+
+    assert tool.main(["verify"], root=root) == 1
+    assert "tools/test_adversarial_harness.py" in capsys.readouterr().out
+
+
+def test_removing_assert_from_test_file_invalidates_receipt(
+    tmp_path: Path, capsys
+) -> None:
+    """Weakening a test is exactly what a review receipt must catch."""
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _commit(
+        root,
+        "tools/test_sample.py",
+        "def test_one():\n    assert True\n    assert 1 == 1\n",
+    )
+    _over_threshold(root)
+    tool.record_receipt(
+        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
+    )
+
+    _write(root, "tools/test_sample.py", "def test_one():\n    assert True\n")
+
+    assert tool.main(["verify"], root=root) == 1
+    assert "tools/test_sample.py" in capsys.readouterr().out
+
+
+def test_adding_assert_to_test_file_keeps_receipt(tmp_path: Path) -> None:
+    """More asserts is stronger, never weaker: the receipt still fits."""
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _commit(root, "tools/test_sample.py", "def test_one():\n    assert True\n")
+    _over_threshold(root)
+    tool.record_receipt(
+        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
+    )
+
+    _write(
+        root,
+        "tools/test_sample.py",
+        "def test_one():\n    assert True\n    assert 1 == 1\n",
+    )
+
+    assert tool.main(["verify"], root=root) == 0
+
+
+def test_deleting_test_file_invalidates_receipt(tmp_path: Path, capsys) -> None:
+    """A recorded test that is gone cannot vouch for anything."""
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _commit(root, "tools/test_sample.py", "def test_one():\n    assert True\n")
+    _over_threshold(root)
+    tool.record_receipt(
+        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
+    )
+
+    _git(root, "rm", "-q", "tools/test_sample.py")
+
+    assert tool.main(["verify"], root=root) == 1
+    assert "tools/test_sample.py" in capsys.readouterr().out
+
+
+def test_schema_one_receipt_is_absent_and_says_record_again(
+    tmp_path: Path, capsys
+) -> None:
+    """An older receipt cannot be checked for guards or tests: absent, not corrupt."""
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _over_threshold(root)
+    path, _ = tool.record_receipt(
+        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
+    )
+
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    stored["schema"] = 1
+    path.write_text(json.dumps(stored, indent=2) + "\n", encoding="utf-8")
+
+    assert tool.main(["verify"], root=root) == 1
+    out = capsys.readouterr().out
+    assert "predates the format" in out
+    assert "recorded again" in out
+
+
+def test_threshold_counts_code_files_only(tmp_path: Path, capsys) -> None:
+    """Four code files plus ten test files must not cross the five-file threshold."""
+    tool = _load_tool()
+    root = _repo(tmp_path, SHIPPED_POLICY)
+    for i in range(1, 11):
+        _write(root, f"tools/test_bulk{i}.py", "def test_x():\n    assert True\n")
+    for i in range(1, 5):
+        _write(root, f"tools/mod{i}.py", "".join(f"line {j}\n" for j in range(1, 41)))
+
+    change = tool.verify(root)
+    assert change["changed_files"] == 4
+    assert not change["required"]
+    assert tool.main(["verify"], root=root) == 0
+    assert "review not required" in capsys.readouterr().out
+
+
+def test_tests_meta_counts_tests_and_asserts(tmp_path: Path) -> None:
+    """`tests_meta` measures module-level tests and every assert with ast."""
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _write(
+        root,
+        "tools/test_counted.py",
+        "def test_a():\n    assert True\n    assert 1 == 1\n\n"
+        "async def test_b():\n    assert 2 == 2\n    assert 3 == 3\n    assert 4 == 4\n",
+    )
+
+    meta = tool.tests_meta(root)["tools/test_counted.py"]
+
+    assert (meta["tests"], meta["asserts"]) == (2, 5)
+
+
+def test_tests_meta_syntax_error_reads_as_weakened(tmp_path: Path) -> None:
+    """A file that cannot be parsed fails closed as (-1, -1)."""
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _write(root, "tools/test_broken.py", "def test_x(:\n")
+
+    meta = tool.tests_meta(root)["tools/test_broken.py"]
+
+    assert (meta["tests"], meta["asserts"]) == (-1, -1)
+
+
+def test_tests_meta_counts_methods_inside_a_class(tmp_path):
+    """A class-based test method is a test; losing one must move the count."""
+    tool = _load_tool()
+    root = _target_repo(tmp_path)
+    body = (
+        "class TestThing:\n"
+        "    def test_a(self):\n"
+        "        assert True\n"
+        "\n"
+        "    def test_b(self):\n"
+        "        assert True\n"
+        "\n"
+        "\n"
+        "def test_c():\n"
+        "    assert True\n"
+    )
+    (root / "tests" / "test_cls.py").write_text(body, encoding="utf-8")
+    _git(root, "add", "tests/test_cls.py")
+
+    meta = tool.tests_meta(root)
+
+    assert meta["tests/test_cls.py"]["tests"] == 3
+    assert meta["tests/test_cls.py"]["asserts"] == 3
+
+
+def test_a_rename_of_a_test_file_stays_out_of_the_code_set(tmp_path):
+    """Both sides of a rename are test files, so neither enters the code set."""
+    tool = _load_tool()
+    root = _target_repo(tmp_path)
+    body = "".join(f"def test_{index}():\n    assert True\n\n" for index in range(6))
+    (root / "tests" / "test_app.py").write_text(body, encoding="utf-8")
+    _git(root, "commit", "-q", "-am", "grow test_app")
+    _git(root, "mv", "tests/test_app.py", "tests/test_renamed.py")
+    (root / "tests" / "test_renamed.py").write_text(
+        body + "def test_extra():\n    assert True\n", encoding="utf-8"
+    )
+    _git(root, "add", "tests")
+
+    change = tool.compute_change_set(root)
+
+    assert change["changed_lines"] == 0
+    assert change["changed_files"] == 0
+
+
+def test_a_rename_into_docs_is_measured_as_a_code_deletion(tmp_path: Path) -> None:
+    """Moving code out of the code set must still count the lines it removes."""
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    (root / "docs").mkdir()
+    _git(root, "mv", "tools/base.py", "docs/base.md")
+
+    change = tool.compute_change_set(root)
+
+    assert change["changed_files"] == 1
+    assert change["changed_lines"] == 1
+    assert change["code_files"] == ["tools/base.py"]
+
+
+def test_a_non_ascii_path_change_moves_the_tree_hash(tmp_path: Path) -> None:
+    """A quoted path matches no file: the hash must still see the content."""
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    name = "tools/caf\u00e9.py"
+    _write(root, name, "x = 1\n")
+    first = tool.compute_change_set(root)["tree_hash"]
+
+    _write(root, name, "x = 2\n")
+    second = tool.compute_change_set(root)["tree_hash"]
+
+    assert first != second
+
+
+def test_tests_meta_reads_a_non_ascii_test_file(tmp_path: Path) -> None:
+    """A test file whose name is not ASCII must still be counted."""
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    name = "tests/test_caf\u00e9.py"
+    _commit(root, name, "def test_one():\n    assert True\n")
+
+    meta = tool.tests_meta(root)
+
+    assert meta[name]["tests"] == 1
+
+
+def test_a_guard_prefixed_file_that_is_not_python_moves_the_guard_hash(
+    tmp_path: Path,
+) -> None:
+    """classify and the guard set must agree on what a guard file is."""
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _commit(root, "tools/test_guard_notes.txt", "v1\n")
+    before = tool.guard_hash(root)
+
+    _write(root, "tools/test_guard_notes.txt", "v2\n")
+
+    assert tool.guard_hash(root) != before
 
 
 if __name__ == "__main__":
