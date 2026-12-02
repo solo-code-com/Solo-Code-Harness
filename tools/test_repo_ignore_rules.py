@@ -77,3 +77,65 @@ def test_no_directory_exclusion_shadows_the_solocode_negations() -> None:
         "silently re-kills every negation below it; shadowing pattern(s) found: "
         f"{shadowing!r}"
     )
+
+
+@requires_git
+@pytest.mark.parametrize(
+    "rule",
+    [
+        ".agents/skills/",
+        ".gemini/antigravity/agents/",
+        ".gemini/antigravity/instruction/",
+        ".gemini/antigravity/skills/",
+        ".opencode/agents/",
+        ".opencode/commands/",
+        ".opencode/skills/",
+        ".opencode/opencode.json",
+    ],
+)
+def test_generated_mirrors_are_ignored(rule: str) -> None:
+    """The mirrors are build output: `.kilo/` is the only tracked source."""
+    result = _git("check-ignore", "--no-index", "-v", rule)
+    assert result.returncode == 0, f"{rule} is not ignored: {result.stderr.strip()}"
+    assert ".gitignore" in result.stdout
+
+
+@requires_git
+def test_no_generated_mirror_is_tracked() -> None:
+    """A tracked mirror would make the ignore rules a lie and the clone stale."""
+    listing = _git(
+        "ls-files",
+        "-z",
+        ".agents/skills",
+        ".opencode/skills",
+        ".gemini/antigravity/skills",
+        ".opencode/agents",
+        ".opencode/commands",
+    )
+    tracked = [p for p in listing.stdout.split("\0") if p.strip()]
+    assert tracked == [], f"still tracked: {tracked[:5]}"
+
+
+@requires_git
+def test_the_ignore_block_matches_the_constant_deploy_uses() -> None:
+    """The rules exist twice: as text in .gitignore, as a tuple in code.
+
+    deploy.py and bench_garden.py read the tuple, ruff reads the file, so the
+    two must name the same trees. Drift here is silent: the file would ignore a
+    tree the merge filter still copies to targets, or the reverse.
+    """
+    from tools.mirror_manifest import GENERATED_MIRROR_IGNORES
+
+    lines = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+    start = next(i for i, ln in enumerate(lines) if ">>> generated mirrors" in ln)
+    end = next(i for i, ln in enumerate(lines) if "<<< generated mirrors" in ln)
+    block = {
+        ln.strip()
+        for ln in lines[start + 1 : end]
+        if ln.strip() and not ln.strip().startswith("#")
+    }
+
+    assert block == set(GENERATED_MIRROR_IGNORES), (
+        f"only in .gitignore: {sorted(block - set(GENERATED_MIRROR_IGNORES))}; "
+        f"only in the constant: {sorted(set(GENERATED_MIRROR_IGNORES) - block)}"
+    )

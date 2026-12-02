@@ -42,6 +42,12 @@ from types import ModuleType
 ROOT = Path(__file__).resolve().parent.parent
 GARDEN = ROOT / "tools" / "garden.py"
 
+# `python tools/bench_garden.py` puts tools/ on sys.path, not the repo root.
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.mirror_manifest import GENERATED_MIRROR_IGNORES  # noqa: E402
+
 # main()'s call order in tools/garden.py. Kept identical so a row lines up
 # with the section the hook prints.
 CHECK_ORDER: tuple[str, ...] = (
@@ -288,6 +294,10 @@ def _copy_tracked(dest: Path) -> int:
     Tracked files only: the working tree also holds gitignored runtime state
     (.solocode/restore/ alone holds 1089 snapshots) that no check reads and
     that would dominate the drill's run time.
+
+    The generated mirrors are tracked by neither, so they are copied from disk
+    afterwards. Skipping them would hand garden a tree whose every mirror is
+    absent, and the injected drift would be lost in that noise.
     """
     listing = subprocess.run(  # noqa: S603 — fixed argv, no shell
         ["git", "-C", str(ROOT), "ls-files", "-z"],  # noqa: S607
@@ -303,6 +313,21 @@ def _copy_tracked(dest: Path) -> int:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / rel, target)
         copied += 1
+    for rel in GENERATED_MIRROR_IGNORES:
+        source = ROOT / rel
+        if source.is_file():
+            target = dest / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+            copied += 1
+        elif source.is_dir():
+            for path in source.rglob("*"):
+                if not path.is_file():
+                    continue
+                target = dest / path.relative_to(ROOT)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, target)
+                copied += 1
     return copied
 
 

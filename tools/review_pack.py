@@ -73,6 +73,8 @@ def _run(argv: list[str]) -> tuple[int, str]:
             cwd=ROOT,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
     except (OSError, ValueError) as exc:

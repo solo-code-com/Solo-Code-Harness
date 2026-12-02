@@ -24,6 +24,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 # Unconditional: under `pytest tools/` the root is already on sys.path, so a guard
 # left this file with one line the suite could never reach, and a duplicate entry
@@ -32,6 +34,21 @@ sys.path.insert(0, str(ROOT))
 
 from tools import deploy  # noqa: E402
 from tools.harness_fingerprint import lock_value  # noqa: E402
+
+# Captured before the autouse fixture below replaces it: the tests that exercise
+# the seam need the real function, and a fixture cannot be un-patched from a test.
+_REAL_ENSURE_MIRRORS = deploy._ensure_mirrors
+
+
+@pytest.fixture(autouse=True)
+def _no_mirror_generation(monkeypatch):
+    """A test must not regenerate the real repository's mirrors.
+
+    `_ensure_mirrors()` runs the generator against the checkout this file lives
+    in, so an unpatched call would write during a test run. The tests that
+    exercise the seam patch it again themselves.
+    """
+    monkeypatch.setattr(deploy, "_ensure_mirrors", lambda: 0)
 
 
 def _write(path: Path, text: str = "{}") -> None:
@@ -734,14 +751,96 @@ def test_gitignore_merge_is_idempotent(tmp_path: Path) -> None:
     assert first.decode("utf-8").count("added by the Solo-Code Harness deploy") == 1
 
 
-def test_fresh_target_gets_the_harness_gitignore_unchanged(tmp_path: Path) -> None:
-    """No existing file means the harness version is written verbatim."""
+def test_fresh_target_gets_the_harness_gitignore_without_the_mirror_block(
+    tmp_path: Path,
+) -> None:
+    """No existing file means the harness version is written, minus one block.
+
+    The source repo ignores its generated mirrors because it can rebuild them.
+    A target cannot: it receives them as files and has to commit them, so the
+    rules (and the comment explaining them) must not follow.
+    """
     proj = tmp_path / "fresh"
     proj.mkdir()
 
     assert deploy.deploy(str(proj), dry_run=False, assume_yes=True) == 0
 
-    assert (proj / ".gitignore").read_bytes() == (ROOT / ".gitignore").read_bytes()
+    source = (ROOT / ".gitignore").read_text(encoding="utf-8")
+    written = (proj / ".gitignore").read_text(encoding="utf-8")
+    assert written == deploy._strip_generated_mirror_block(source)
+    assert written != source, "the mirror block was copied to the target"
+    assert ".env" in written and ".solocode/" in written
+
+
+def test_a_target_never_inherits_the_generated_mirror_rules(tmp_path: Path) -> None:
+    """The eight ignore rules would hide every skill from the target's git."""
+    proj = tmp_path / "no-mirror-rules"
+    proj.mkdir()
+
+    assert deploy.deploy(str(proj), dry_run=False, assume_yes=True) == 0
+
+    written = (proj / ".gitignore").read_text(encoding="utf-8")
+    rules = {ln.strip() for ln in written.splitlines()}
+    leaked = sorted(rule for rule in deploy.GENERATED_MIRROR_IGNORES if rule in rules)
+    assert leaked == [], f"a target would never commit its mirrors: {leaked}"
+    assert "generated mirrors" not in written, "the marker block followed the rules"
+
+
+def test_merging_into_a_project_gitignore_also_drops_the_block(tmp_path: Path) -> None:
+    """A project that already has .gitignore takes the merge path, not the copy."""
+    proj = tmp_path / "merge"
+    proj.mkdir()
+    _write(proj / ".gitignore", "project-only-rule/\n")
+
+    assert deploy.deploy(str(proj), dry_run=False, assume_yes=True) == 0
+
+    merged = (proj / ".gitignore").read_text(encoding="utf-8")
+    assert "project-only-rule/" in merged, "the project's own rule was dropped"
+    assert ".env" in merged, "the harness rules were not merged"
+    rules = {ln.strip() for ln in merged.splitlines()}
+    assert not any(rule in rules for rule in deploy.GENERATED_MIRROR_IGNORES)
+
+
+def test_ensure_mirrors_runs_the_generator_and_reports_its_code(monkeypatch) -> None:
+    seen = []
+
+    def fake_main(argv):
+        seen.append(argv)
+        return 0
+
+    monkeypatch.setattr(deploy.generate_harness, "main", fake_main)
+
+    assert _REAL_ENSURE_MIRRORS() == 0
+    assert seen == [["--harness", "all"]]
+
+
+def test_ensure_mirrors_refuses_a_failed_generation(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(deploy.generate_harness, "main", lambda argv: 4)
+
+    assert _REAL_ENSURE_MIRRORS() == 4
+    assert "refusing to deploy a partial harness" in capsys.readouterr().out
+
+
+def test_a_deploy_stops_when_the_mirrors_cannot_be_generated(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Shipping an empty mirror tree is worse than refusing: the engines load nothing."""
+    proj = tmp_path / "aborted"
+    proj.mkdir()
+    monkeypatch.setattr(deploy, "_ensure_mirrors", lambda: 1)
+
+    assert deploy.deploy(str(proj), dry_run=False, assume_yes=True) == 1
+    assert not (proj / ".gitignore").exists(), "a refused deploy still wrote files"
+
+
+def test_a_dry_run_never_generates(tmp_path: Path, monkeypatch) -> None:
+    proj = tmp_path / "dry"
+    proj.mkdir()
+    called = []
+    monkeypatch.setattr(deploy, "_ensure_mirrors", lambda: called.append(1) or 0)
+
+    assert deploy.deploy(str(proj), dry_run=True, assume_yes=True) == 0
+    assert called == [], "a dry run wrote to the repository"
 
 
 def test_gitignore_merge_matches_the_files_line_endings(tmp_path: Path) -> None:

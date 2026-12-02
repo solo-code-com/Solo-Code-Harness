@@ -6,13 +6,14 @@
 # Resolve Python: try python3, then python, then py (Windows launcher)
 PY := $(shell command -v python3 2>/dev/null || command -v python 2>/dev/null || echo py)
 
-.PHONY: help generate validate garden lint-budget stdlib-only text-hygiene bypass-claims prose lint-pin test test-integration portfolio retention eval check security-scan gitleaks
+.PHONY: help setup generate validate garden lint-budget stdlib-only text-hygiene bypass-claims prose lint-pin test test-integration portfolio retention eval check security-scan gitleaks
 
 help:
 	@echo "Solo-Code Harness — Quality Gates"
 	@echo "=================================="
 	@echo ""
 	@echo "Development:"
+	@echo "  make setup              Generate the mirrors a fresh clone needs, then stop"
 	@echo "  make generate           Regenerate every engine mirror from .kilo/ source"
 	@echo "  make validate           Validate agent/skill frontmatter (.kilo/ + .opencode/skills)"
 	@echo "  make garden             Drift detection (.kilo/ <-> generated engines)"
@@ -32,6 +33,11 @@ help:
 	@echo "  make security-scan      Scan for hardcoded secrets"
 	@echo "  make gitleaks           Scan with gitleaks (.gitleaks.toml config)"
 	@echo ""
+
+# A clone has no mirrors: they are gitignored build output. Run this once after
+# cloning, before any gate or engine reads .opencode/, .gemini/ or .agents/.
+setup:
+	$(PY) tools/generate_harness.py --harness all
 
 generate:
 	$(PY) tools/generate_harness.py --harness all

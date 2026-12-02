@@ -44,7 +44,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools import generate_harness  # noqa: E402
 from tools.harness_fingerprint import content_fingerprint  # noqa: E402
+from tools.mirror_manifest import GENERATED_MIRROR_IGNORES  # noqa: E402
 
 # Public name kept: callers and tests already use this one.
 harness_content_fingerprint = content_fingerprint
@@ -102,6 +104,7 @@ DEV_ONLY_ROOT_FILES = {
 #: merged, project-owned file, so nothing else would ever remove them; leaving
 #: them keeps a deployed project ignoring the skill library it just received.
 RETIRED_GITIGNORE_LINES = frozenset({"/.agents/skills/", "/.agents/skills"})
+
 
 RETIRED_ROOT_FILES = {
     "opencode.ps1",  # removed v4.0.0 (launcher superseded by opencode.json)
@@ -968,6 +971,32 @@ def should_copy(path: Path) -> bool:
     return not (path.is_file() and name.endswith(".pyc"))
 
 
+def _strip_generated_mirror_block(text: str) -> str:
+    """Remove the rules that ignore this repo's generated mirrors.
+
+    A target has no generator: it receives the mirrors as files and has to
+    track them. Inheriting these rules would leave a project whose every skill,
+    agent and command is on disk but never committed, so a fresh clone of that
+    project would have an engine that loads nothing. The marker block goes with
+    them, because a comment block explaining rules that are no longer there is
+    worse than no block at all.
+    """
+    kept: list[str] = []
+    inside = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("# >>> generated mirrors"):
+            inside = True
+            continue
+        if stripped.startswith("# <<< generated mirrors"):
+            inside = False
+            continue
+        if inside or stripped in GENERATED_MIRROR_IGNORES:
+            continue
+        kept.append(line)
+    return "\n".join(kept) + ("\n" if kept else "")
+
+
 def _merge_list_file(src: Path, dst: Path, dry_run: bool, base: Path) -> str:
     """Write `src` only when `dst` is absent; otherwise append just the missing lines.
 
@@ -982,7 +1011,13 @@ def _merge_list_file(src: Path, dst: Path, dry_run: bool, base: Path) -> str:
         if dry_run:
             return f"  [DRY] {rel} (written: target has none)"
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
+        if rel.as_posix() == ".gitignore":
+            text = src.read_text(encoding="utf-8", errors="replace")
+            dst.write_text(
+                _strip_generated_mirror_block(text), encoding="utf-8", newline=""
+            )
+        else:
+            shutil.copy2(src, dst)
         return f"  [NEW] {rel}"
 
     # newline="" so a CRLF file is seen as CRLF: opening without it would translate the endings to LF
@@ -1003,7 +1038,10 @@ def _merge_list_file(src: Path, dst: Path, dry_run: bool, base: Path) -> str:
             dst.write_text(text, encoding="utf-8", newline="")
     existing = {ln.strip() for ln in text.splitlines()}
     with src.open("r", encoding="utf-8", errors="replace", newline="") as fh:
-        wanted = fh.read().splitlines()
+        source_text = fh.read()
+    if rel.as_posix() == ".gitignore":
+        source_text = _strip_generated_mirror_block(source_text)
+    wanted = source_text.splitlines()
     # Comment-only lines are documentation, not rules. Targets often carry the same comment with a
     # different dash character, and appending those would duplicate the file for no behavioural
     # gain - the marker line already explains why rules were added.
@@ -1186,6 +1224,9 @@ def scaffold(
     # ── Step 0: Check target ─────────────────────────────────────
     if target_path.exists() and not target_path.is_dir():
         print(f"[ERROR] Target exists and is not a directory: {target_path}")
+        return 1
+
+    if not dry_run and _ensure_mirrors() != 0:
         return 1
 
     exists = target_path.exists()
@@ -1625,6 +1666,22 @@ def _ask_yes_no(question: str) -> bool:
         return False
 
 
+def _ensure_mirrors() -> int:
+    """Materialize the generated mirrors before anything copies them.
+
+    This repo does not track the mirrors: `.kilo/` is the only source and
+    `make setup` rebuilds them. A fresh clone therefore has none, and copying
+    that would ship a harness whose engines load nothing while its lock declares
+    files that do not exist - worse than refusing to deploy. The generator
+    verifies what it wrote against `.kilo/mirror-manifest.json`.
+    """
+    print("\n--- Generated mirrors ---")
+    rc = generate_harness.main(["--harness", "all"])
+    if rc != 0:
+        print("[ERROR] mirror generation failed - refusing to deploy a partial harness")
+    return rc
+
+
 def deploy(
     target: str,
     *,
@@ -1650,6 +1707,9 @@ def deploy(
     # Rulebooks and the env template must stay current (a stale rulebook silently teaches the wrong
     # rules), so they are replaced - but a project may have added sections, and the operator deserves
     # to see that in the output rather than discover it in a diff. Snapshotted before the copy.
+    if not dry_run and _ensure_mirrors() != 0:
+        return 1
+
     watched_before = {
         name: (target_path / name).read_bytes()
         for name in ("AGENTS.md", ".env.template")

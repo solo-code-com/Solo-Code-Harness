@@ -3,9 +3,9 @@
 Mirror Manifest - detect a damaged or stale generated mirror
 ===========================================================
 
-The engine mirrors are generated from .kilo/ and tracked in git. This module
-records the sha256 of every file a generator OWNS plus the sha256 of every
-source it reads, so a damaged or partially deleted mirror is detected and
+The engine mirrors are generated from .kilo/ and NOT tracked: only this manifest
+is, and it records the sha256 of every file a generator OWNS plus the sha256 of
+every source it reads, so a damaged or partially deleted mirror is detected and
 rebuilt from .kilo/ without a human having to notice by hand.
 
 Ownership is declared, never inferred
@@ -68,6 +68,22 @@ except ImportError:
     import workspace_snapshot
 
 MANIFEST_PATH = Path(".kilo/mirror-manifest.json")
+
+# Trees a generator writes from `.kilo/`, so this repo does not track them.
+# `deploy.py` strips these rules when it merges .gitignore into a target (a
+# target has no generator and must track what it receives), and
+# `bench_garden.py` copies them into its throwaway tree because `git ls-files`
+# cannot see them. One tuple, so the three uses cannot drift apart.
+GENERATED_MIRROR_IGNORES = (
+    ".agents/skills/",
+    ".gemini/antigravity/agents/",
+    ".gemini/antigravity/instruction/",
+    ".gemini/antigravity/skills/",
+    ".opencode/agents/",
+    ".opencode/commands/",
+    ".opencode/skills/",
+    ".opencode/opencode.json",
+)
 
 SCHEMA = 3
 

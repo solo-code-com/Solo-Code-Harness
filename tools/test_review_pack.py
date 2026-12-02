@@ -341,6 +341,33 @@ def test_run_tolerates_empty_streams(monkeypatch):
     assert out == ""
 
 
+def test_run_decodes_output_as_utf8_not_the_locale_codec(monkeypatch):
+    """A Windows console decodes child output with cp1252 unless told otherwise.
+
+    git emits UTF-8 paths, so a non-ASCII filename raised UnicodeDecodeError
+    inside subprocess's reader thread: the thread died, the output was silently
+    truncated, and the brief listed fewer files than the change set.
+    """
+    seen: dict[str, object] = {}
+
+    class _Result:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def _fake_run(argv, **kwargs):
+        seen.update(kwargs)
+        return _Result()
+
+    monkeypatch.setattr(review_pack.subprocess, "run", _fake_run)
+    monkeypatch.setattr(review_pack, "_run", _real_run)
+
+    review_pack._run(["git", "status"])
+
+    assert seen["encoding"] == "utf-8"
+    assert seen["errors"] == "replace"
+
+
 def test_git_reads_output_only_on_success(monkeypatch):
     monkeypatch.setattr(review_pack, "_run", lambda argv: (0, "main"))
     assert review_pack._git("branch", "--show-current") == "main"

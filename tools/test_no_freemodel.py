@@ -15,6 +15,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
@@ -28,10 +30,17 @@ def test_env_template_carries_the_freemodel_key() -> None:
 
 
 def test_generated_opencode_config_has_no_freemodel_provider() -> None:
-    """`.opencode/opencode.json` is generated, so a stale block would return on next run."""
-    data = json.loads(
-        (ROOT / ".opencode" / "opencode.json").read_text(encoding="utf-8")
-    )
+    """`.opencode/opencode.json` is generated, so a stale block would return on next run.
+
+    The file is not tracked: a fresh clone has none until `make setup` runs the
+    generator, and the same is true in CI before its generate step. Skipping
+    keeps that state distinguishable from a real regression, and the reason
+    names the command that fixes it.
+    """
+    generated = ROOT / ".opencode" / "opencode.json"
+    if not generated.is_file():
+        pytest.skip(f"{generated} is generated; run `make setup`")
+    data = json.loads(generated.read_text(encoding="utf-8"))
     assert "freemodel" not in data["providers"]
 
 
@@ -43,3 +52,20 @@ def test_env_file_provider_map_has_no_freemodel_entry() -> None:
 def test_agent_yaml_tags_have_no_freemodel() -> None:
     text = (ROOT / "agent.yaml").read_text(encoding="utf-8")
     assert "freemodel" not in text
+
+
+def test_the_generated_config_check_skips_when_the_mirror_is_absent(
+    monkeypatch, tmp_path
+) -> None:
+    """A fresh clone has no generated config until `make setup`.
+
+    Without this the check raised FileNotFoundError, so the first pytest run
+    after a clone failed with a traceback that named neither the cause nor the
+    fix. The skip reason is the only thing telling that developer what to do.
+    """
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+
+    with pytest.raises(pytest.skip.Exception) as excinfo:
+        test_generated_opencode_config_has_no_freemodel_provider()
+
+    assert "make setup" in str(excinfo.value)

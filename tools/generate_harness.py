@@ -390,9 +390,15 @@ def record_after_generation(root: Path, owned: set[Path]) -> int:
     return 1 if state in (manifest.STATE_MISSING, manifest.STATE_STALE) else 0
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    """Regenerate every engine mirror.
+
+    `argv` is exposed so `deploy.py` can run a generation in-process before it
+    copies the tree. Spawning this file instead would need a subprocess call
+    whose only purpose is to re-enter the same interpreter.
+    """
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     kilo_root = Path(args.kilo_root) if args.kilo_root else ROOT_DIR / ".kilo"
     # The manifest pairs .kilo/ sources with the mirrors they produced, so it

@@ -36,6 +36,13 @@ jobs:
           python -m pip install -e ".[dev]"
         shell: bash
 
+      # The engine mirrors are gitignored build output (.kilo/ is the only
+      # source), so a fresh checkout has none and every gate below that reads
+      # .opencode/, .gemini/ or .agents/ would measure an empty tree.
+      - name: Generate harness mirrors
+        run: python tools/generate_harness.py --harness all
+        shell: bash
+
       - name: Security Scan
         run: python .github/scripts/security_scan.py . --strict
         shell: bash
@@ -88,6 +95,13 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
+        shell: bash
+
+      # The engine mirrors are gitignored build output (.kilo/ is the only
+      # source), so a fresh checkout has none and every gate below that reads
+      # .opencode/, .gemini/ or .agents/ would measure an empty tree.
+      - name: Generate harness mirrors
+        run: python tools/generate_harness.py --harness all
         shell: bash
 
       - name: Prose Budget

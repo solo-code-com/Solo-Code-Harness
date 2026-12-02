@@ -20,8 +20,8 @@ tools/_version.py
 # Node
 node_modules/
 
-# NOTE: .opencode/opencode.json is TRACKED — it carries the OpenCode v2
-# `providers` block; the root opencode.json stays v1-safe for Kilo Code.
+# NOTE: .opencode/opencode.json is GENERATED (see the mirror block below);
+# the root opencode.json is tracked and stays v1-safe for Kilo Code.
 
 # Environment secrets
 .env
@@ -71,8 +71,23 @@ antigravity-sdk-python-main/
 # lints the vendored course's Python files and fails the checklist gate.
 learn-harness-engineering-main/
 
-# .agents/skills is generated and tracked: it is the vendor-neutral skills copy
-# that OpenCode reads, and it must survive the Claude Code engine's removal.
+# >>> generated mirrors -- do not edit these trees, they are build output.
+# `.kilo/` is the only source. `make setup` (or
+# `python tools/generate_harness.py --harness all`) rebuilds every tree below
+# and verifies the result against `.kilo/mirror-manifest.json`, which IS
+# tracked and records the sha256 of every file each generator owns. A clone is
+# therefore not runnable until `make setup`; CI runs it before any gate.
+# deploy.py strips this block when it merges .gitignore into a target, because
+# a target has no generator and must keep tracking the mirrors it receives.
+.agents/skills/
+.gemini/antigravity/agents/
+.gemini/antigravity/instruction/
+.gemini/antigravity/skills/
+.opencode/agents/
+.opencode/commands/
+.opencode/skills/
+.opencode/opencode.json
+# <<< generated mirrors
 
 # Local reference document kept on disk, not part of the harness or the project.
 # Promote it with `git add -f` after removing this rule if it should be tracked.
