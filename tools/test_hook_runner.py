@@ -1,0 +1,202 @@
+"""Tests for tools/hook_runner.py - the concurrent local-gate runner.
+
+The runner exists because six sequential pre-commit entries cost their sum.
+These tests pin what makes the concurrency safe to trust: the gates really
+overlap, the report keeps gate order regardless of completion order, a filter
+that matches nothing is a skip, and a gate that writes or raises fails the run
+instead of the process. Fake gates only - the real six are never executed here.
+
+Usage:
+    python -m pytest tools/test_hook_runner.py -v
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools import hook_runner  # noqa: E402
+
+
+def _gate(gate_id, code=0, sleep=0.0, files=None, skip=None, output=""):
+    """Build a fake gate so no test runs a real one."""
+
+    def runner(names):
+        time.sleep(sleep)
+        return code, output
+
+    return hook_runner.Gate(gate_id, runner, files, skip)
+
+
+def test_gates_run_concurrently(capsys):
+    gates = [_gate("a", sleep=0.3), _gate("b", sleep=0.3), _gate("c", sleep=0.3)]
+
+    started = time.monotonic()
+    code = hook_runner.main(
+        ["--jobs", "3"], gates=gates, root=ROOT, snapshot=lambda: ""
+    )
+    elapsed = time.monotonic() - started
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert out.count("PASS") == 3
+    assert elapsed < 0.6
+
+
+def test_a_failing_gate_fails_the_run(capsys):
+    gates = [_gate("garden-drift", code=1, output="boom")]
+
+    code = hook_runner.main([], gates=gates, root=ROOT, snapshot=lambda: "")
+    out = capsys.readouterr().out
+
+    assert code == 1
+    assert "FAIL" in out
+    assert "garden-drift" in out
+    assert "boom" in out
+
+
+def test_the_report_keeps_gate_order_when_completion_is_reversed(capsys):
+    gates = [_gate("slow", sleep=0.2), _gate("fast")]
+
+    code = hook_runner.main(
+        ["--jobs", "2"], gates=gates, root=ROOT, snapshot=lambda: ""
+    )
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert out.index("slow") < out.index("fast")
+
+
+def test_list_prints_the_gate_ids(capsys):
+    gates = [_gate("alpha"), _gate("beta")]
+
+    assert hook_runner.main(["--list"], gates=gates, root=ROOT) == 0
+    assert capsys.readouterr().out.splitlines() == ["alpha", "beta"]
+
+
+def test_only_runs_the_named_gate(capsys):
+    calls = []
+
+    def recording(gate_id):
+        def runner(names):
+            calls.append(gate_id)
+            return 0, ""
+
+        return hook_runner.Gate(gate_id, runner, None, None)
+
+    gates = [recording("a"), recording("b")]
+
+    code = hook_runner.main(
+        ["--only", "b"], gates=gates, root=ROOT, snapshot=lambda: ""
+    )
+
+    assert code == 0
+    assert calls == ["b"]
+
+
+def test_an_unknown_only_id_is_a_usage_error(capsys):
+    gates = [_gate("a")]
+
+    code = hook_runner.main(
+        ["--only", "nope"], gates=gates, root=ROOT, snapshot=lambda: ""
+    )
+    captured = capsys.readouterr()
+
+    assert code == 2
+    assert "nope" in captured.err
+
+
+def test_a_filtered_gate_is_skipped_without_a_matching_file(capsys):
+    calls = []
+
+    def runner(names):
+        calls.append(names)
+        return 0, ""
+
+    gate = hook_runner.Gate("docs", runner, re.compile(r"^docs/"), None)
+
+    code = hook_runner.main(
+        ["tools/x.py"], gates=[gate], root=ROOT, snapshot=lambda: ""
+    )
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert "SKIP" in out
+    assert calls == []
+
+
+def test_a_filtered_gate_runs_when_a_file_matches(capsys):
+    calls = []
+
+    def runner(names):
+        calls.append(names)
+        return 0, ""
+
+    gate = hook_runner.Gate("docs", runner, re.compile(r"^docs/"), None)
+
+    code = hook_runner.main(["docs/a.md"], gates=[gate], root=ROOT, snapshot=lambda: "")
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert "PASS" in out
+    assert calls == [["docs/a.md"]]
+
+
+def test_no_filenames_runs_every_filtered_gate(capsys):
+    calls = []
+
+    def runner(names):
+        calls.append(names)
+        return 0, ""
+
+    gate = hook_runner.Gate("docs", runner, re.compile(r"^docs/"), None)
+
+    code = hook_runner.main([], gates=[gate], root=ROOT, snapshot=lambda: "")
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert "PASS" in out
+    assert calls == [[]]
+
+
+def test_a_gate_that_modifies_the_tree_fails_the_run(capsys):
+    snapshots = iter(["", " M tools/x.py\n"])
+
+    code = hook_runner.main(
+        [], gates=[_gate("ok")], root=ROOT, snapshot=lambda: next(snapshots)
+    )
+    out = capsys.readouterr().out
+
+    assert code == 1
+    assert "modified the tree" in out
+
+
+def test_a_gate_that_raises_becomes_a_failure(capsys):
+    def runner(names):
+        raise RuntimeError("kaboom")
+
+    gate = hook_runner.Gate("broken", runner, None, None)
+
+    code = hook_runner.main([], gates=[gate], root=ROOT, snapshot=lambda: "")
+    out = capsys.readouterr().out
+
+    assert code == 1
+    assert "kaboom" in out
+
+
+def test_build_gates_returns_the_four_always_run_ids_in_order(tmp_path):
+    assert [gate.id for gate in hook_runner.build_gates()] == [
+        "garden-drift",
+        "security-scan",
+        "review-advisory",
+        "review-receipt",
+    ]
+    assert all(
+        gate.skip_reason is not None for gate in hook_runner.build_gates(tmp_path)
+    )

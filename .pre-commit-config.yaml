@@ -40,26 +40,30 @@ repos:
 
   - repo: local
     hooks:
+      # Four local entries. tools/hook_runner.py holds the four gates that run on
+      # every commit - garden-drift, security-scan, review-advisory,
+      # review-receipt - and runs them concurrently, printing one line per gate
+      # where pre-commit ran them one after another and the wait was their sum.
+      # The file-writing hooks above must stay above this block: a scanner that
+      # reads a file while ruff --fix rewrites it reports drift that is not there.
+      #
+      # validate-schemas and eslint keep their own entries because their
+      # behaviour depends on the staged file list: their filters decide when they
+      # apply, and the runner is invoked with pass_filenames: false, so it never
+      # sees that list.
+      # - validate-schemas applies only to .kilo/agents, .kilo/skill,
+      #   .opencode/agents and .opencode/skill.
+      # - eslint is optional: it skips with a message when node_modules is
+      #   missing, and lints the project rather than the staged files.
+      # - security-scan runs with --strict so the injection-pattern half actually
+      #   runs. review-advisory only measures and always exits 0; review-receipt
+      #   blocks, and the remedy is to run record after /review.
       - id: validate-schemas
         name: Validate agent/skill schemas
         entry: python tools/validate_schemas.py
         language: system
         types: [text]
         files: ^(\.kilo/agents/|\.kilo/skill/|\.opencode/agents/|\.opencode/skill/)
-        pass_filenames: false
-
-      - id: garden-drift
-        name: Garden drift detection
-        entry: python tools/garden.py
-        language: system
-        pass_filenames: false
-
-      - id: security-scan
-        name: Security scan
-        # --strict so the injection-pattern half actually runs; it is skipped for
-        # documentation (see the scanner's docstring), which is what kept it unused.
-        entry: python .github/scripts/security_scan.py . --strict
-        language: system
         pass_filenames: false
 
       - id: eslint
@@ -71,17 +75,15 @@ repos:
         # ESLint is optional — gracefully skip if not installed
         always_run: false
 
-      - id: review-advisory
-        name: Review receipt advisory measurement
-        entry: python tools/review_receipt.py verify --advisory
+      - id: gate-runner
+        name: Local gates (parallel)
+        entry: python tools/hook_runner.py
         language: system
-        pass_filenames: false
-        always_run: true
-        verbose: false
-      # Unlike the advisory hook above, this one blocks: the remedy is to run record after /review.
-      - id: review-receipt
-        name: Review receipt gate
-        entry: python tools/review_receipt.py verify
-        language: system
+        # false on purpose: `pre-commit run --all-files` passes every tracked path,
+        # 689 of them exceed the Windows command-line limit, pre-commit splits the
+        # list into 12 batches, and each batch would run every gate again (21.0 s
+        # measured, slower than the separate entries this replaces). With no
+        # filenames the runner treats the run as a full one and runs its four
+        # always-run gates once, in 4.1 s.
         pass_filenames: false
         always_run: true

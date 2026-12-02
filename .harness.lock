@@ -11,9 +11,9 @@
 [harness]
 version = "4.3.1"
 source = "solo-code-io/solo-code-cli"
-generated_at = "2026-12-02T09:44:09Z"
+generated_at = "2026-12-02T10:36:57Z"
 mode = "root"
-content_fingerprint = "sha256:0efaaaa280ab837f3d196dbe75775f960f170aaec692e70aad7811f305174fc7"
+content_fingerprint = "sha256:fa3b39677dac84be274c37254b5ad3064a8403940b0867a4486c87541c7ab9df"
 # sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
 
 # --- ENGINE STATUS (v4.3.1) ---
@@ -122,6 +122,7 @@ paths = [
     "tools/gui_server.py",
     "tools/harness_config.py",
     "tools/harness_fingerprint.py",
+    "tools/hook_runner.py",
     "tools/jev_decide.py",
     "tools/kilo_cli_delegate.py",
     "tools/kilo_server_manager.py",
@@ -184,6 +185,7 @@ paths = [
     "tools/test_gui_server.py",
     "tools/test_harness_config.py",
     "tools/test_hook_exit_claims.py",
+    "tools/test_hook_runner.py",
     "tools/test_integration.py",
     "tools/test_jev_decide.py",
     "tools/test_kilo_cli_delegate.py",
