@@ -1395,5 +1395,46 @@ def test_a_guard_prefixed_file_that_is_not_python_moves_the_guard_hash(
     assert tool.guard_hash(root) != before
 
 
+FIXTURE_IDENTITIES = ("tests@example.com", "t@example.com", "test@example.com")
+
+
+def test_this_repository_carries_no_fixture_identity() -> None:
+    """A test-fixture identity must never become the author of a real commit.
+
+    tools/test_*.py build throwaway repos and set a local `user.email` inside
+    them. When that same value ends up in THIS repository's `.git/config`, every
+    later commit silently inherits it - which is exactly what happened: nine
+    commits were authored by a fixture before it was noticed. Every git config
+    write in the suite is already fenced with `cwd=` or `-C`, so a value here can
+    only come from a hand-run command or a new test that forgot the fence.
+
+    A missing key is the healthy state: git then falls back to the global
+    identity, which belongs to the developer and not to this project.
+    """
+    local = Path(__file__).resolve().parent.parent
+
+    result = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        ["git", "config", "--local", "--get-regexp", r"^user\."],
+        cwd=local,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+
+    offending = [
+        line.strip()
+        for line in (result.stdout or "").splitlines()
+        if any(fixture in line for fixture in FIXTURE_IDENTITIES)
+    ]
+
+    assert not offending, (
+        "this repository overrides its git identity with a test fixture: "
+        f"{offending}. Run `git config --local --unset user.email` (and user.name) "
+        "so commits inherit the developer's global identity."
+    )
+
+
 if __name__ == "__main__":
     sys.exit("Run with: python -m pytest tools/test_review_receipt.py -q")

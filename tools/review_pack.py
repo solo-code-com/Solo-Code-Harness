@@ -91,15 +91,29 @@ SINGLE_SHOT_DISCIPLINE = (
 SINGLE_SHOT_CONTRACT = (
     "## Output contract (fixed shape; anything else is rejected)\n"
     "\n"
-    "1. One markdown table with exactly these four columns:\n"
+    "Part A - one markdown table with exactly these four columns:\n"
     "\n"
     "| # | Claim | Verdict | Evidence |\n"
     "\n"
     "   Verdict is UNVERIFIED, HIGH, MEDIUM, PASS or FAIL. UNVERIFIED means this\n"
     "   prompt does not let you check the claim. Evidence names the section and the\n"
     "   line you relied on.\n"
-    "2. Then exactly one line: VERDICT: PASS or VERDICT: FAIL\n"
-    "3. Then exactly one line: High: N / Medium: M\n"
+    "   Then exactly one line: VERDICT: PASS or VERDICT: FAIL\n"
+    "   Then exactly one line: High: N / Medium: M\n"
+    "\n"
+    "Part B - then, and this is mandatory, one entry per high or medium finding\n"
+    "from Part A, in exactly this shape, because a tool reads it and rejects\n"
+    "anything else:\n"
+    "\n"
+    "<number>. <high|medium> | <code|feature> | <what is wrong, one line>\n"
+    "  proof: ran <the command you ran that shows it>\n"
+    "\n"
+    "   Use `code` for a defect in the change and `feature` for a missing\n"
+    "   behaviour. The proof line must start with `ran` and name a command for a\n"
+    "   high or medium finding. If you found nothing at high or medium severity,\n"
+    "   write this single line instead of any Part B entry:\n"
+    "\n"
+    "No findings.\n"
 )
 
 
@@ -461,6 +475,31 @@ def check_verdict(path: Path) -> int:
     return 0 if usable else 3
 
 
+def extract_findings(text: str) -> str:
+    """Return only the Part B block of a reviewer answer, ready for review_check.
+
+    `review_check.check_file` reads `N. severity | kind | text` headers with a
+    `proof:` line and knows nothing about the markdown table the same prompt asks
+    for, so handing it a raw answer rejects a perfectly good review. That is why
+    `record --findings` was unusable with a single-shot prompt. This keeps the
+    lines review_check reads and drops everything else.
+
+    Part B is the last thing the contract asks for, so the block runs from its
+    first header to the end of the answer. When there is no header at all, the
+    literal `No findings.` is returned only if the answer says exactly that;
+    otherwise an empty string is returned, because a table that carries high or
+    medium rows and no Part B is a malformed answer, not an empty one.
+    """
+    header = re.compile(r"^\s*\d+[.:]\s*(high|medium|low)\s*\|", re.IGNORECASE)
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if header.match(line):
+            return "\n".join(lines[index:]).strip() + "\n"
+    if re.search(r"^\s*No findings\.?\s*$", text, re.MULTILINE):
+        return "No findings.\n"
+    return ""
+
+
 def write_prompts(directory: Path, prompts: list[str]) -> int:
     """Write prompt.md, or prompt-1.md .. prompt-N.md; return the total size.
 
@@ -511,7 +550,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--out",
         type=Path,
         default=None,
-        help="Brief file to write. Required unless --check-verdict is given. With "
+        help="Brief file to write. Required unless --check-verdict or "
+        "--extract-findings is given. With "
         "--single-shot only its directory is used: the prompt parts go there.",
     )
     parser.add_argument(
@@ -551,6 +591,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Validate a reviewer answer: exit 0 when usable, 3 when not.",
     )
     parser.add_argument(
+        "--extract-findings",
+        type=Path,
+        default=None,
+        metavar="ANSWER",
+        help="Print only the finding block of ANSWER, ready for review_check.py.",
+    )
+    parser.add_argument(
         "--max-prompt-chars",
         type=int,
         default=MAX_PROMPT_CHARS,
@@ -574,11 +621,33 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
 
+    if args.extract_findings is not None:
+        try:
+            text = args.extract_findings.read_text(encoding="utf-8-sig")
+        except OSError as exc:
+            print(
+                f"[review_pack] cannot read {args.extract_findings}: {exc}",
+                file=sys.stderr,
+            )
+            return 3
+        block = extract_findings(text)
+        if not block:
+            print(
+                "[review_pack] answer carries no finding block: the prompt asked "
+                "for `N. <severity> | <kind> | <text>` plus a `proof:` line",
+                file=sys.stderr,
+            )
+            return 3
+        print(block, end="")
+        return 0
+
     if args.check_verdict is not None:
         return check_verdict(args.check_verdict)
 
     if args.out is None:
-        parser.error("--out is required unless --check-verdict is given")
+        parser.error(
+            "--out is required unless --check-verdict or --extract-findings is given"
+        )
 
     files = changed_files(args.since)
     if not files:

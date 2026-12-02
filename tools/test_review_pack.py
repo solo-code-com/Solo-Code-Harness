@@ -862,3 +862,88 @@ def test_the_cli_reports_where_the_prompts_went(tmp_path, monkeypatch, capsys):
 
     assert review_pack.main() == 0
     assert str(tmp_path / "p") in capsys.readouterr().err
+
+
+def test_extract_findings_keeps_only_the_part_b_block():
+    """The markdown table is for a human; review_check reads only Part B."""
+    answer = (
+        "| # | Claim | Verdict | Evidence |\n"
+        "|---|---|---|---|\n"
+        "| 1 | x | PASS | y |\n"
+        "\n"
+        "VERDICT: FAIL\n"
+        "High: 1 / Medium: 0\n"
+        "\n"
+        "1. high | code | the lock is never refreshed\n"
+        "  proof: ran python tools/garden.py\n"
+    )
+
+    block = review_pack.extract_findings(answer)
+
+    assert block.startswith("1. high | code |")
+    assert "proof: ran" in block
+    assert "| Claim |" not in block
+    assert "VERDICT:" not in block
+
+
+def test_extract_findings_accepts_a_deliberate_empty_report():
+    """`No findings.` is a real answer, not a parse failure."""
+    assert (
+        review_pack.extract_findings("VERDICT: PASS\nNo findings.\n")
+        == "No findings.\n"
+    )
+
+
+def test_extract_findings_returns_nothing_for_a_table_without_part_b():
+    """A table with findings and no Part B is malformed, not empty."""
+    answer = (
+        "| # | Claim | Verdict | Evidence |\n|---|---|---|---|\n| 1 | x | HIGH | y |\n"
+    )
+
+    assert review_pack.extract_findings(answer) == ""
+
+
+def test_the_cli_writes_the_findings_block(tmp_path, capsys, monkeypatch):
+    """--extract-findings is what `record --findings` will be handed."""
+    answer = tmp_path / "answer.md"
+    _write(
+        answer,
+        "VERDICT: FAIL\nHigh: 1 / Medium: 0\n\n"
+        "1. high | code | broken\n  proof: ran python -m pytest -q\n",
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["review_pack.py", "--extract-findings", str(answer)]
+    )
+
+    assert review_pack.main() == 0
+    out = capsys.readouterr().out
+    assert out.startswith("1. high | code | broken")
+    assert out.endswith("\n")
+
+
+def test_the_cli_rejects_an_unreadable_answer(tmp_path, capsys, monkeypatch):
+    """A missing answer file is exit 3 with a reason, not a traceback."""
+    missing = tmp_path / "nope.md"
+    monkeypatch.setattr(
+        sys, "argv", ["review_pack.py", "--extract-findings", str(missing)]
+    )
+
+    assert review_pack.main() == 3
+    assert "cannot read" in capsys.readouterr().err
+
+
+def test_the_cli_rejects_an_answer_with_no_finding_block(tmp_path, capsys, monkeypatch):
+    """A table with findings and no Part B is refused, never passed on empty."""
+    answer = tmp_path / "answer.md"
+    _write(
+        answer,
+        "| # | Claim | Verdict | Evidence |\n"
+        "| --- | --- | --- | --- |\n"
+        "| 1 | a | HIGH | L4 |\n\nVERDICT: FAIL\nHigh: 1 / Medium: 0\n",
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["review_pack.py", "--extract-findings", str(answer)]
+    )
+
+    assert review_pack.main() == 3
+    assert "no finding block" in capsys.readouterr().err
