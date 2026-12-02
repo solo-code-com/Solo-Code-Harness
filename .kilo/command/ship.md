@@ -2,30 +2,22 @@
 description: "Pre-launch checklist: security scan, test suite, lint, schema validation, garden drift detection. Gate all changes before deployment."
 task: security-auditor, test-engineer
 ---
-Run the complete pre-launch checklist:
+Run the complete pre-launch checklist in its full form:
 
-**Gate 1 — Security**
-- Run `python .github/scripts/security_scan.py .`
-- If secrets found: BLOCK launch, report all findings
+```bash
+python .github/scripts/checklist.py . --full
+```
 
-**Gate 2 — Tests**
-- Run `python -m pytest tools/ -q`
-- If tests fail: BLOCK launch, report failures
+`--full` is stated rather than assumed on purpose. The local loop has an
+`--affected` mode that runs a subset of the tests and enforces coverage only on the
+modules a change touched; a ship gate that silently inherited it would ship on a
+partial run. Ship is the last place that may happen.
 
-**Gate 3 — Lint**
-- Run `ruff check .`
-- If lint errors: report but do not block (lint is advisory)
+If the command exits non-zero, report every failing check BY NAME with its output
+tail, and give the overall verdict BLOCKED with the specific reasons. Do not run the
+individual gates by hand instead of this command: the suite and the coverage ratchet
+are wired so the suite runs once, and running them separately both doubles the time
+and can measure two different trees.
 
-**Gate 4 — Schema Validation**
-- Run `python tools/validate_schemas.py`
-- If schema errors: BLOCK launch
-
-**Gate 5 — Drift Detection**
-- Run `python tools/garden.py`
-- If drift detected: BLOCK launch, show which files drifted
-
-**Gate 6 — Guard Hook**
-- Run `python -m pytest tools/test_claude_guard.py -q`
-- If tests fail: BLOCK launch
-
-Report a clear PASS/FAIL for each gate. Overall: READY or BLOCKED with specific reasons.
+If it exits zero, report every check the summary lists as PASS, and the overall
+verdict READY.

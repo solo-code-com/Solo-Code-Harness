@@ -382,11 +382,12 @@ def test_the_cli_runs_the_selector_when_evidence_is_wanted(tmp_path, monkeypatch
     monkeypatch.setattr(review_pack, "changed_files", lambda since: ["tools/garden.py"])
     monkeypatch.setattr(review_pack, "diff_for", lambda paths, since: "")
     called = []
-    monkeypatch.setattr(
-        review_pack,
-        "affected_test_paths",
-        lambda: called.append(1) or ["tools/test_x.py"],
-    )
+
+    def fake_affected():
+        called.append(1)
+        return ["tools/test_x.py"], "reverse dependency"
+
+    monkeypatch.setattr(review_pack, "affected_test_paths", fake_affected)
     monkeypatch.setattr(
         review_pack,
         "gather_evidence",
@@ -474,13 +475,42 @@ def test_affected_test_paths_asks_the_selector(monkeypatch):
         lambda argv: (0, "tools/test_a.py\ntools/test_b.py\n"),
     )
 
-    assert review_pack.affected_test_paths() == ["tools/test_a.py", "tools/test_b.py"]
+    paths, reason = review_pack.affected_test_paths()
+
+    assert paths == ["tools/test_a.py", "tools/test_b.py"]
+    assert reason == "reverse dependency"
 
 
 def test_affected_test_paths_treats_full_as_no_hint(monkeypatch):
+    """FULL carries a reason on stderr; the caller needs it to say why."""
+    monkeypatch.setattr(
+        review_pack,
+        "_run",
+        lambda argv: (0, "FULL\n[affected] tools/rake.py is a cross-cutting input\n"),
+    )
+
+    paths, reason = review_pack.affected_test_paths()
+
+    assert paths == []
+    assert reason == "tools/rake.py is a cross-cutting input"
+
+    # A bare FULL still has to yield a reason a reader can act on.
     monkeypatch.setattr(review_pack, "_run", lambda argv: (0, "FULL\n"))
 
-    assert review_pack.affected_test_paths() == []
+    paths, reason = review_pack.affected_test_paths()
+
+    assert paths == []
+    assert reason
+
+
+def test_affected_test_paths_admits_the_selector_failed(monkeypatch):
+    """A selector that cannot run must not look like "no tests needed"."""
+    monkeypatch.setattr(review_pack, "_run", lambda argv: (2, "boom"))
+
+    paths, reason = review_pack.affected_test_paths()
+
+    assert paths == []
+    assert "could not be run" in reason
 
 
 def test_the_module_entry_point_exits_with_the_main_status(tmp_path):
@@ -793,7 +823,11 @@ def test_the_cli_requires_out_unless_checking_a_verdict(monkeypatch, capsys):
 def test_the_cli_writes_single_shot_prompts(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(review_pack, "changed_files", lambda since: ["tools/garden.py"])
     monkeypatch.setattr(review_pack, "diff_for", lambda paths, since: "+line\n")
-    monkeypatch.setattr(review_pack, "affected_test_paths", lambda: ["tools/test_x.py"])
+    monkeypatch.setattr(
+        review_pack,
+        "affected_test_paths",
+        lambda: (["tools/test_x.py"], "reverse dependency"),
+    )
     monkeypatch.setattr(review_pack, "gather_evidence", lambda paths: _EVIDENCE)
     out = tmp_path / "p" / "prompt.md"
     monkeypatch.setattr(
@@ -852,7 +886,11 @@ def test_the_cli_reports_where_the_prompts_went(tmp_path, monkeypatch, capsys):
     """The prompt directory is the only way to find the parts after the run."""
     monkeypatch.setattr(review_pack, "changed_files", lambda since: ["tools/garden.py"])
     monkeypatch.setattr(review_pack, "diff_for", lambda paths, since: "+line\n")
-    monkeypatch.setattr(review_pack, "affected_test_paths", lambda: ["tools/test_x.py"])
+    monkeypatch.setattr(
+        review_pack,
+        "affected_test_paths",
+        lambda: (["tools/test_x.py"], "reverse dependency"),
+    )
     monkeypatch.setattr(review_pack, "gather_evidence", lambda paths: _EVIDENCE)
     monkeypatch.setattr(
         sys,
@@ -947,3 +985,78 @@ def test_the_cli_rejects_an_answer_with_no_finding_block(tmp_path, capsys, monke
 
     assert review_pack.main() == 3
     assert "no finding block" in capsys.readouterr().err
+
+
+# --- test scope -------------------------------------------------------------
+
+
+def test_scope_report_is_honest_when_no_subset_ran(monkeypatch):
+    """`full` must not read as "the suite ran here" - it did not."""
+    monkeypatch.setattr(
+        review_pack, "_collect_test_count", lambda paths: pytest.fail("must not count")
+    )
+
+    text = review_pack.test_scope_report([], "the change set has no narrow mapping")
+
+    assert text.startswith("full: no subset ran")
+    assert "whole suite" in text
+
+
+def test_scope_report_counts_the_tests_of_a_subset(monkeypatch):
+    monkeypatch.setattr(review_pack, "_collect_test_count", lambda paths: 42)
+
+    text = review_pack.test_scope_report(["tools/test_a.py", "tools/test_b.py"], "x")
+
+    assert text == "affected: 2 file(s) / 42 test(s)"
+
+
+def test_scope_report_admits_a_failed_collection(monkeypatch):
+    monkeypatch.setattr(review_pack, "_collect_test_count", lambda paths: None)
+
+    text = review_pack.test_scope_report(["tools/test_a.py"], "x")
+
+    assert "collection failed" in text
+
+
+def test_collect_test_count_reads_the_collect_only_output(monkeypatch):
+    """One `path::name` line per test; anything else is not a test."""
+
+    def fake_run(argv):
+        return (
+            0,
+            "tools/test_a.py::test_one\ntools/test_a.py::test_two\ntools/test_b.py::t\n\n2 tests\n",
+        )
+
+    monkeypatch.setattr(review_pack, "_run", fake_run)
+
+    assert review_pack._collect_test_count(["tools/test_a.py"]) == 3
+
+
+def test_collect_test_count_returns_none_when_collection_fails(monkeypatch):
+    monkeypatch.setattr(review_pack, "_run", lambda argv: (4, "usage error"))
+
+    assert review_pack._collect_test_count(["tools/test_a.py"]) is None
+
+
+def test_the_prompt_states_the_test_scope_first(tmp_path, monkeypatch):
+    """The scope line is what tells a reviewer how far the evidence reaches."""
+    monkeypatch.setattr(review_pack, "changed_files", lambda since: ["tools/garden.py"])
+    monkeypatch.setattr(review_pack, "diff_for", lambda paths, since: "+line\n")
+    monkeypatch.setattr(
+        review_pack, "affected_test_paths", lambda: ([], "cross-cutting input")
+    )
+    monkeypatch.setattr(review_pack, "gather_evidence", lambda paths: _EVIDENCE)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["review_pack.py", "--out", str(tmp_path / "p" / "prompt.md"), "--single-shot"],
+    )
+
+    assert review_pack.main() == 0
+    text = (tmp_path / "p" / "prompt.md").read_text(encoding="utf-8")
+    assert "Test scope" in text
+    assert "full: no subset ran" in text
+    # The heading is emitted for the whole section, so the scope line is the first
+    # ROW under it - ahead of every other piece of evidence.
+    assert text.index("## Evidence already gathered") < text.index("### Test scope")
+    assert text.index("### Test scope") < text.index("### Affected tests")

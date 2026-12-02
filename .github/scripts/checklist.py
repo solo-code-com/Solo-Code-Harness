@@ -336,6 +336,13 @@ def build_parser() -> argparse.ArgumentParser:
         "enforce coverage on the modules this change touched. Refused under CI. "
         "The default is the full gate.",
     )
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help="The complete gate: whole suite, full coverage ratchet. This is already "
+        "the default; the flag exists so ship and CI can state it explicitly and "
+        "cannot inherit a narrowed mode by accident.",
+    )
     return parser
 
 
@@ -390,6 +397,10 @@ def main():
             stream.reconfigure(errors="replace")
     parser = build_parser()
     args = parser.parse_args()
+
+    if args.affected and args.full:
+        print_error("--affected and --full are mutually exclusive")
+        sys.exit(2)
 
     if args.affected:
         reason = ci_reason()

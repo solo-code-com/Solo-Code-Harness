@@ -555,3 +555,11 @@ def test_the_ratchet_receives_the_affected_flag(tmp_path, monkeypatch):
 
     module.coverage_ratchet_check(_budget_project(tmp_path), affected=False)
     assert "--affected" not in seen["command"]
+
+
+def test_full_and_affected_are_mutually_exclusive():
+    checklist = _load_checklist()
+    parser = checklist.build_parser()
+
+    assert parser.parse_args(["."]).full is False
+    assert parser.parse_args([".", "--full"]).full is True

@@ -607,14 +607,73 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def affected_test_paths() -> list[str]:
-    """Ask affected_tests.py which tests this change needs."""
+def affected_test_paths() -> tuple[list[str], str]:
+    """Ask affected_tests.py which tests this change needs, and why.
+
+    The reason matters as much as the list: when the selector answers FULL it
+    returns no paths, and a caller that only saw `[]` could not tell "nothing to run"
+    from "the whole suite is required". On a FULL change set this function used to
+    hand `main()` an empty list, `gather_evidence([])` ran no pytest at all, and the
+    prompt then carried ruff and the security scan under a heading that a reviewer
+    reads as "the tests were checked".
+
+    affected_tests.py writes the paths (or `FULL`) to stdout and the reason to
+    stderr, and `_run` returns stdout followed by stderr, so `FULL` is the first
+    line here, not the last.
+    """
     code, out = _run([sys.executable, "tools/affected_tests.py", "--staged"])
-    if code != 0 or out.strip() == "FULL":
-        return []
-    return [
-        line.strip() for line in out.splitlines() if line.strip().startswith("tools/")
-    ]
+    if code != 0:
+        return [], "affected_tests.py could not be run"
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    if not lines:
+        return [], "affected_tests.py produced no output"
+    if "FULL" in lines:
+        reason = " ".join(
+            line.removeprefix("[affected] ")
+            for line in lines
+            if line.startswith("[affected] ")
+        )
+        return [], reason or "the change set has no narrow mapping"
+    return [line for line in lines if line.startswith("tools/")], "reverse dependency"
+
+
+def _collect_test_count(test_paths: list[str]) -> int | None:
+    """Count the tests those files collect, or None when collection fails.
+
+    `pytest --collect-only -q` prints one `path::name` line per test, which is the
+    only honest way to say "M tests": the number of FILES is not the number of tests,
+    and inventing a rate (say 40 per file) would be a guess presented as a count.
+    """
+    code, out = _run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            *test_paths,
+            "--collect-only",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+        ]
+    )
+    if code != 0:
+        return None
+    return sum(1 for line in out.splitlines() if "::" in line)
+
+
+def test_scope_report(test_paths: list[str], reason: str) -> str:
+    """State which tests ran, or say plainly that none did.
+
+    This is the line a reviewer reads to decide how much weight the evidence
+    carries. "full" is not a claim that the suite ran here - single-shot does not
+    run it - so the text says what is true: no subset ran, and why.
+    """
+    if not test_paths:
+        return f"full: no subset ran ({reason}); the change set needs the whole suite"
+    count = _collect_test_count(test_paths)
+    if count is None:
+        return f"affected: {len(test_paths)} file(s), collection failed"
+    return f"affected: {len(test_paths)} file(s) / {count} test(s)"
 
 
 def main() -> int:
@@ -654,10 +713,21 @@ def main() -> int:
         print("[review_pack] no staged changes to review", file=sys.stderr)
         return 1
 
+    scope_reason = "explicit --test-evidence"
     test_paths = args.test_evidence
     if test_paths is None and not args.no_evidence:
-        test_paths = affected_test_paths()
+        test_paths, scope_reason = affected_test_paths()
     evidence = [] if args.no_evidence else gather_evidence(test_paths or [])
+    if evidence:
+        evidence.insert(
+            0,
+            (
+                "Test scope",
+                "python tools/affected_tests.py --staged",
+                0,
+                test_scope_report(test_paths or [], scope_reason),
+            ),
+        )
 
     if args.single_shot:
         try:
