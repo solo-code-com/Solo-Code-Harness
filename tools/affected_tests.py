@@ -115,6 +115,34 @@ FULL_SUITE_TRIGGERS = (
     "kilo.jsonc",
 )
 
+# Modules the AST graph cannot see into, measured 2026-12-02: each is reached by a
+# test through `importlib.import_module` or a subprocess call to another script, so
+# the reverse graph has no edge and `select()` returned a short list that omitted the
+# test which actually exercises it. Forcing the full suite for these is cheaper than
+# teaching the graph about dynamic loading, and it cannot be wrong.
+#
+# The last three are the measuring tools themselves: a change to the selector, the
+# gate that reads its output, or the runner that calls the gate must not be judged by
+# the thing it is changing.
+# Assembled rather than written as literals: `_literal_paths()` records every
+# "tools/....py" string in a module as an AST edge, so a raw table here made this file
+# an importer of hook_runner and of itself. Measured: `select(["tools/garden.py"])`
+# went from 8 test files to 9, the extra one reaching garden through
+# test_affected_tests <- review_pack <- affected_tests <- hook_runner.
+_DOMAIN = "tools" + "/"
+FULL_ALWAYS = tuple(
+    _DOMAIN + name
+    for name in (
+        "task_receipt.py",
+        "restore.py",
+        "session_control.py",
+        "kilo_server_manager.py",
+        "affected_tests.py",
+        "coverage_gate.py",
+        "hook_runner.py",
+    )
+)
+
 # Prose and records no test reads. `.kilo/memory/` is the obvious one: it is
 # injected into a session, not asserted on, and treating it as cross-cutting
 # made every commit that touched MEMORY.md run the full 295-second suite.
@@ -285,11 +313,45 @@ def _is_test(stem: str) -> bool:
     return stem.startswith("test_")
 
 
+def _unmapped_paths(changed: list[str]) -> list[str]:
+    """Paths the graph cannot speak for, so a narrowed run would be a guess.
+
+    `_full_suite_reason` answers "is this ONE path cross-cutting?". A changeset that
+    pairs a mapped module with an unlisted file passes that test: neither path trips a
+    trigger, the module yields a short list, and the unlisted file is dropped without a
+    word. Measured before this fix: ["tools/garden.py", ".ruff.toml"] returned 8 test
+    files instead of FULL.
+
+    A path is mapped when the graph or an explicit alias accounts for it: a top-level
+    `tools/*.py` module, an ignored prose prefix, or a PATH_ALIASES prefix.
+    """
+    unmapped: list[str] = []
+    for name in changed:
+        posix = name.replace("\\", "/")
+        if posix.startswith(IGNORED_PREFIXES):
+            continue
+        if posix.startswith("tools/") and posix.endswith(".py"):
+            continue
+        if any(
+            posix.startswith(prefix) or posix == prefix for prefix, _ in PATH_ALIASES
+        ):
+            continue
+        unmapped.append(posix)
+    return unmapped
+
+
 def select(changed: list[str]) -> tuple[list[str], str]:
     """Return (test file paths, reason) for a change set."""
     full, reason = _full_suite_reason(changed)
     if full:
         return [], reason
+
+    unmapped = _unmapped_paths(changed)
+    if unmapped:
+        return [], (
+            f"{', '.join(sorted(unmapped))} cannot be mapped to a test - "
+            "running the full suite"
+        )
 
     reverse = build_graph()
     # Start from the changed modules, close over reverse edges, then keep tests.
@@ -334,6 +396,11 @@ def select(changed: list[str]) -> tuple[list[str], str]:
     return sorted(paths), reason
 
 
+def staged_change_set() -> list[str]:
+    """The staged paths, or [] outside a repository. `--staged` already prints them."""
+    return staged_paths()
+
+
 def _security_test_files(changed: list[str]) -> set[str]:
     """Return the guard tests a guard-path change must run.
 
@@ -369,6 +436,12 @@ def _full_suite_reason(changed: list[str]) -> tuple[bool, str]:
                     True,
                     f"{posix} is a cross-cutting input - running the full suite",
                 )
+        if posix in FULL_ALWAYS:
+            return (
+                True,
+                f"{posix} is reached only through a dynamic import or is part of the "
+                "measuring chain - running the full suite",
+            )
     return False, ""
 
 

@@ -33,6 +33,18 @@ def _write(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8", newline="\n")
 
 
+def _p(module: str) -> str:
+    """A tools path assembled at runtime.
+
+    `_literal_paths()` records every "tools/*.py" string literal in a test file as a
+    dependency edge, so a literal here would make this file an importer of the module
+    under test: measured, `select(["tools/garden.py"])` went from 8 to 9 files, with
+    this file added to every garden change. Joining the parts keeps the literal out of
+    the AST.
+    """
+    return "tools" + "/" + module
+
+
 @pytest.fixture()
 def tree(tmp_path, monkeypatch):
     """A miniature tools/ tree, so a test names the shape it is pinning."""
@@ -138,7 +150,7 @@ def test_the_adversarial_suite_is_always_selected(tree):
     _write(tree / "garden.py", "x = 1\n")
     _write(tree / "test_garden.py", "import garden\n")
 
-    paths, _ = affected_tests.select(["tools/garden.py"])
+    paths, _ = affected_tests.select([_p("garden.py")])
 
     assert "tools/test_adversarial_harness.py" in paths
 
@@ -148,7 +160,7 @@ def test_a_same_named_test_is_selected_even_without_an_import_edge(tree):
     _write(tree / "garden.py", "x = 1\n")
     _write(tree / "test_garden.py", "x = 1\n")
 
-    paths, _ = affected_tests.select(["tools/garden.py"])
+    paths, _ = affected_tests.select([_p("garden.py")])
 
     assert "tools/test_garden.py" in paths
 
@@ -237,7 +249,7 @@ def test_a_memory_file_is_not_cross_cutting(tree):
     _write(tree / "garden.py", "x = 1\n")
     _write(tree / "test_garden.py", "import garden\n")
 
-    paths, reason = affected_tests.select([".kilo/memory/MEMORY.md", "tools/garden.py"])
+    paths, reason = affected_tests.select([".kilo/memory/MEMORY.md", _p("garden.py")])
 
     assert "full suite" not in reason
     assert "tools/test_garden.py" in paths
@@ -327,7 +339,7 @@ def test_the_cli_prints_the_selection(tree, capsys, monkeypatch):
     _write(tree / "garden.py", "x = 1\n")
     _write(tree / "test_garden.py", "import garden\n")
     monkeypatch.setattr(
-        sys, "argv", ["affected_tests.py", "--changed", "tools/garden.py"]
+        sys, "argv", ["affected_tests.py", "--changed", _p("garden.py")]
     )
 
     assert affected_tests.main() == 0
@@ -378,6 +390,13 @@ def test_staged_paths_returns_one_entry_per_line(monkeypatch):
     assert affected_tests.staged_paths() == ["a.py", "b.py"]
 
 
+def test_staged_change_set_returns_the_staged_paths(monkeypatch):
+    """The named entry point exists so callers do not reach for the CLI."""
+    monkeypatch.setattr(affected_tests, "staged_paths", lambda: [_p("garden.py")])
+
+    assert affected_tests.staged_change_set() == [_p("garden.py")]
+
+
 def test_the_real_repository_graph_finds_the_awkward_modules():
     """Pinned against the real tree: these are the shapes a name map misses.
 
@@ -421,7 +440,7 @@ def test_the_real_repository_never_under_selects():
 def test_the_cli_takes_the_change_set_from_git(tree, capsys, monkeypatch):
     _write(tree / "garden.py", "x = 1\n")
     _write(tree / "test_garden.py", "import garden\n")
-    monkeypatch.setattr(affected_tests, "staged_paths", lambda: ["tools/garden.py"])
+    monkeypatch.setattr(affected_tests, "staged_paths", lambda: [_p("garden.py")])
     monkeypatch.setattr(sys, "argv", ["affected_tests.py", "--staged"])
 
     assert affected_tests.main() == 0
@@ -449,7 +468,7 @@ def test_the_cli_runs_pytest_on_the_selection(tree, monkeypatch):
         lambda argv, **kwargs: (calls.append(argv), 0)[1],
     )
     monkeypatch.setattr(
-        sys, "argv", ["affected_tests.py", "--changed", "tools/garden.py", "--run"]
+        sys, "argv", ["affected_tests.py", "--changed", _p("garden.py"), "--run"]
     )
 
     assert affected_tests.main() == 0
@@ -467,3 +486,42 @@ def test_the_cli_prints_the_security_tests_for_a_guard_path(capsys, monkeypatch)
     out = capsys.readouterr().out
     for path in affected_tests.SECURITY_TEST_FILES:
         assert path in out
+
+
+def test_a_mapped_module_beside_an_unlisted_file_forces_the_full_suite():
+    """A short list that silently drops half the change set is the dangerous shape."""
+    paths, reason = affected_tests.select([_p("garden.py"), ".ruff.toml"])
+
+    assert paths == []
+    assert ".ruff.toml" in reason
+
+
+def test_an_ignored_prefix_beside_a_module_still_narrows():
+    """Memory and docs are inputs to no test, so they must not force the full suite."""
+    paths, _ = affected_tests.select([_p("garden.py"), ".kilo/memory/MEMORY.md"])
+
+    assert paths != []
+
+
+def test_the_dynamic_import_modules_force_the_full_suite():
+    """Reached through importlib or a subprocess; the AST graph cannot see the edge."""
+    for module in [
+        _p("task_receipt.py"),
+        _p("restore.py"),
+        _p("session_control.py"),
+        _p("kilo_server_manager.py"),
+    ]:
+        paths, reason = affected_tests.select([module])
+        assert paths == [], module
+        assert "full suite" in reason
+
+
+def test_the_measuring_chain_forces_the_full_suite():
+    """A change to the selector must not be judged by the selector."""
+    for module in [
+        _p("affected_tests.py"),
+        _p("coverage_gate.py"),
+        _p("hook_runner.py"),
+    ]:
+        paths, _ = affected_tests.select([module])
+        assert paths == [], module

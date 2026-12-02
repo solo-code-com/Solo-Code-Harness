@@ -50,6 +50,7 @@ Usage:
     python tools/coverage_gate.py --report    # show current coverage vs budget
     python tools/coverage_gate.py --capture   # emit a baseline when this platform has none
     python tools/coverage_gate.py --force-capture  # re-emit the baseline even when one exists
+    python tools/coverage_gate.py --affected tools/garden.py  # ratchet the touched modules only
 """
 
 from __future__ import annotations
@@ -275,10 +276,18 @@ def _test_failure_detail(output: str) -> tuple[int, int, str]:
     return failed, collected + failed, reason or "the suite exited with an error"
 
 
-def run_coverage() -> dict[str, float]:
+def run_coverage(
+    test_paths: list[str] | None = None,
+    cov_targets: list[str] | None = None,
+) -> dict[str, float]:
     """Run pytest with coverage and return per-file coverage percentages.
 
     Returns dict mapping file path to coverage percentage.
+
+    The whole-suite run stays the default, so every existing caller is unchanged.
+    A test subset must pass `cov_targets` as DOTTED module names: `--cov=tools/
+    garden.py` makes pytest-cov report "No data to report" and write no
+    coverage.json (measured), while `--cov=tools.garden` works.
     """
     # Check if pytest-cov is available
     check_proc = subprocess.run(
@@ -294,21 +303,28 @@ def run_coverage() -> dict[str, float]:
             "pytest not installed. Install with: pip install pytest pytest-cov"
         )
 
+    selected = ["tools/"] if test_paths is None else list(test_paths)
+    ignores = [] if test_paths is not None else ["--ignore=deepseek-harness-master"]
+    covers = (
+        ["--cov=tools", "--cov=.claude", "--cov=.github/scripts"]
+        if cov_targets is None
+        else [f"--cov={target}" for target in cov_targets]
+    )
+    argv = [
+        sys.executable,
+        "-m",
+        "pytest",
+        *selected,
+        *ignores,
+        *covers,
+        "--cov-report=json",
+        "--cov-report=term-missing",
+        "-q",
+    ]
+
     # Run pytest with coverage
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "tools/",
-            "--ignore=deepseek-harness-master",
-            "--cov=tools",
-            "--cov=.claude",
-            "--cov=.github/scripts",
-            "--cov-report=json",
-            "--cov-report=term-missing",
-            "-q",
-        ],
+    proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        argv,
         capture_output=True,
         text=True,
         # The suite measured ~866s locally (1935 tests) before the coverage
@@ -370,7 +386,134 @@ def run_coverage() -> dict[str, float]:
     return files_coverage
 
 
-def collect_test_counts() -> dict[str, int]:
+def staged_change_set() -> list[str]:
+    """The staged paths, or [] outside a repository.
+
+    checklist.py invokes `coverage_gate.py --affected` with no arguments, so the
+    gate has to find the change set itself. `--cached` is what the receipt gate and
+    pre-commit both measure, so it is the same tree these results describe.
+    """
+    try:
+        proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            ["git", "diff", "--cached", "--name-only"],  # noqa: S607 - resolved via PATH
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=ROOT,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    return [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+
+
+def affected_coverage(changed: list[str]) -> int:
+    """Enforce the ratchet on the modules this change touched, in one pytest run.
+
+    Exit 0 when every touched budgeted module kept its baseline, 1 when one dropped
+    or could not be measured, 2 when the change set cannot be narrowed (the caller
+    should run the full gate). Only the touched modules are compared: the other
+    budgeted files did not run, and `check_ratchet` would report all 74 budgeted test
+    files as "did not run at all" - measured, 76 violations from a one-file run.
+
+    The subset is measured ONCE, with `--cov` already applied. Running a bare subset
+    and then re-running it under coverage would pay twice for the same tests.
+    """
+    sys.path.insert(0, str(ROOT / "tools"))
+    import affected_tests  # sibling tool, imported where it is used
+
+    if not changed:
+        print("[SKIP] affected: nothing staged, so nothing to narrow")
+        return 2
+
+    paths, reason = affected_tests.select(changed)
+    if not paths:
+        print(f"[SKIP] affected cannot narrow this change: {reason}")
+        return 2
+
+    budget_platform = load_budget().get(sys.platform, {})
+    test_counts = load_test_counts().get(sys.platform)
+
+    production = [
+        path
+        for path in changed
+        if path.replace("\\", "/").startswith("tools/")
+        and path.replace("\\", "/").endswith(".py")
+        and "/test_" not in path.replace("\\", "/")
+        and not path.replace("\\", "/").split("/")[-1].startswith("test_")
+        and path.replace("\\", "/") in budget_platform
+    ]
+    cov_targets = [
+        path.replace("\\", "/")[:-3].replace("/", ".") for path in production
+    ]
+
+    print(f"Running affected coverage on {len(paths)} test file(s)...")
+    try:
+        current = run_coverage(paths, cov_targets or None)
+    except TestRunFailed as exc:
+        print(f"[FAIL] tests failed, so coverage cannot be enforced: {exc.summary}")
+        print(
+            f"       {exc.count} failing test(s). Fix the tests; "
+            "the coverage budget is not the problem."
+        )
+        return 1
+    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        print(f"[FAIL] affected coverage run: {exc}")
+        return 1
+
+    violations: list[str] = []
+    checked = 0
+    for module in production:
+        old = budget_platform[module]
+        new = current.get(module)
+        if new is None:
+            violations.append(
+                f"  {module}: budgeted at {old:.2f}% but did not run - the selected "
+                "tests no longer import it"
+            )
+            continue
+        checked += 1
+        if new < old:
+            violations.append(
+                f"  {module}: {old:.2f}% -> {new:.2f}% (-{old - new:.2f}%)"
+            )
+
+    # test_counts is how a deleted test body is caught, and it costs nothing here:
+    # the subset already ran, so collect from that same subset.
+    touched_tests = {
+        path.replace("\\", "/")
+        for path in changed
+        if path.replace("\\", "/").split("/")[-1].startswith("test_")
+    }
+    if test_counts and touched_tests:
+        collected = collect_test_counts(paths)
+        counts_ok, count_violations = check_test_counts(
+            {k: v for k, v in test_counts.items() if k in touched_tests}, collected
+        )
+        violations.extend(count_violations)
+
+    skipped = len(budget_platform) - len(production)
+    print(
+        f"[AFFECTED] coverage checked on {checked} module(s); {len(paths)} test file(s)"
+    )
+    print(
+        f"[AFFECTED] {skipped} budgeted file(s) not run - the full ratchet covers them"
+    )
+    print("[AFFECTED] full ratchet: --full, the ship command, and CI")
+    if violations:
+        print(f"\n[FAIL] {len(violations)} affected coverage violation(s):")
+        for violation in violations:
+            print(violation)
+        return 1
+    print("\n[OK] Affected coverage maintained.")
+    return 0
+
+
+def collect_test_counts(test_paths: list[str] | None = None) -> dict[str, int]:
     """Count how many tests each test file collects on this platform.
 
     `pytest --collect-only -q` prints one `path::test_name` line per collected test,
@@ -378,14 +521,19 @@ def collect_test_counts() -> dict[str, int]:
     by construction. A run that fails prints one warning and returns {} rather than
     reporting "no tests", so a collection error can never make the count check look
     satisfied.
+
+    `test_paths` narrows the collection to those files; the caller passes the same
+    repo-relative paths the coverage run used. Existing callers pass nothing and keep
+    the whole-suite behaviour.
     """
+    selected = ["tools/"] if test_paths is None else list(test_paths)
     try:
-        proc = subprocess.run(
+        proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
             [
                 sys.executable,
                 "-m",
                 "pytest",
-                "tools/",
+                *selected,
                 "--collect-only",
                 "-q",
                 "-p",
@@ -641,6 +789,19 @@ def main() -> int:
         print(__doc__.strip())
         return 0
 
+    if "--affected" in sys.argv:
+        index = sys.argv.index("--affected")
+        changed = [item for item in sys.argv[index + 1 :] if not item.startswith("--")]
+        if not changed:
+            changed = staged_change_set()
+        if changed:
+            print(f"[AFFECTED] change set: {', '.join(sorted(changed))}")
+        code = affected_coverage(changed)
+        if code == 2:
+            print("[FALLBACK] running the full ratchet instead")
+            code = _full_ratchet()
+        return code
+
     if "--update" in sys.argv:
         # Read the existing budget before paying for a coverage run: a malformed
         # file must fail here and stay untouched, not after the suite has run.
@@ -814,9 +975,16 @@ def main() -> int:
         return 0
 
     # Default: enforce budget
-    # Measured on a real target: the gate failed with 40-odd files at 0% while the project was
-    # perfectly fine, because a deployed copy ships no harness tests and the budget keeps the full
-    # repo's baselines. Nothing to enforce is not the same as a regression.
+    return _full_ratchet()
+
+
+def _full_ratchet() -> int:
+    """Enforce every budgeted file, which means running the whole suite.
+
+    Measured on a real target: the gate failed with 40-odd files at 0% while the project was
+    perfectly fine, because a deployed copy ships no harness tests and the budget keeps the full
+    repo's baselines. Nothing to enforce is not the same as a regression.
+    """
     if not harness_tests_present(ROOT):
         print(
             "[SKIP] No tools/test_*.py in this checkout: a deployed runtime copy has no harness"

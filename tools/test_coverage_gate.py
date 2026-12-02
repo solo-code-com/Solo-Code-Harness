@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,17 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools import coverage_gate  # noqa: E402
+
+
+def _p(module: str) -> str:
+    """A tools path assembled at runtime.
+
+    `_literal_paths()` records every "tools/*.py" string literal in a test file as a
+    dependency edge, so a literal change-set path here would make this file an
+    importer of a module it only names. Joining the parts keeps the literal out of
+    the AST.
+    """
+    return "tools" + "/" + module
 
 
 def test_main_help_flag(monkeypatch, capsys):
@@ -1151,3 +1163,473 @@ def test_the_cli_says_tests_failed_not_coverage_failed(tmp_path, monkeypatch, ca
     assert code == 1
     assert "tests failed" in out
     assert "not the problem" in out
+
+
+def test_a_red_subset_fails_as_a_test_failure_not_a_coverage_number(
+    tmp_path, monkeypatch, capsys
+):
+    """A failing subset must fail as a TEST failure, not as a coverage number."""
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        coverage_gate, "load_budget", lambda: {sys.platform: {"tools/a.py": 90.0}}
+    )
+    monkeypatch.setattr(coverage_gate, "load_test_counts", lambda: {})
+    monkeypatch.setitem(
+        sys.modules,
+        "affected_tests",
+        types.SimpleNamespace(select=lambda changed: (["tools/test_a.py"], "1 file")),
+    )
+
+    def boom(test_paths=None, cov_targets=None):
+        raise coverage_gate.TestRunFailed(
+            "FAILED tools/test_a.py::x - assert 1 == 2", 1
+        )
+
+    monkeypatch.setattr(coverage_gate, "run_coverage", boom)
+
+    code = coverage_gate.affected_coverage([_p("a.py")])
+
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "tests failed" in out
+    assert "not the problem" in out
+
+
+def test_affected_mode_refuses_an_unnarrowable_change(monkeypatch, capsys):
+    """Exit 2 is how the caller learns to fall back to the full ratchet."""
+    monkeypatch.setitem(
+        sys.modules,
+        "affected_tests",
+        types.SimpleNamespace(
+            select=lambda changed: ([], "AGENTS.md is a cross-cutting input")
+        ),
+    )
+
+    assert coverage_gate.affected_coverage(["AGENTS.md"]) == 2
+    assert "cannot narrow" in capsys.readouterr().out
+
+
+def test_run_coverage_default_keeps_the_whole_suite(monkeypatch, tmp_path):
+    """The default argv must not drift: every existing caller relies on it."""
+    seen = {}
+
+    class _Proc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        if "--version" in cmd:
+            return _Proc()
+        seen["argv"] = cmd
+        (tmp_path / "coverage.json").write_text('{"files": {}}', encoding="utf-8")
+        return _Proc()
+
+    monkeypatch.setattr(coverage_gate.subprocess, "run", fake_run)
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(coverage_gate, "COVERAGE_FILE", tmp_path / ".coverage")
+
+    coverage_gate.run_coverage()
+
+    assert "tools/" in seen["argv"]
+    assert "--cov=tools" in seen["argv"]
+    assert "--ignore=deepseek-harness-master" in seen["argv"]
+
+
+def test_run_coverage_subset_uses_dotted_cov_targets(tmp_path, monkeypatch):
+    """`--cov=tools/x.py` reports "No data to report"; only the dotted form works."""
+    seen = {}
+
+    class _Proc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        if "--version" in cmd:
+            return _Proc()
+        seen["argv"] = cmd
+        (tmp_path / "coverage.json").write_text('{"files": {}}', encoding="utf-8")
+        return _Proc()
+
+    monkeypatch.setattr(coverage_gate.subprocess, "run", fake_run)
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(coverage_gate, "COVERAGE_FILE", tmp_path / ".coverage")
+
+    coverage_gate.run_coverage(["tools/test_a.py"], ["tools.a"])
+
+    assert "tools/test_a.py" in seen["argv"]
+    assert "--cov=tools.a" in seen["argv"]
+    assert "--cov=tools" not in seen["argv"]
+
+
+def _stub_affected_tests(monkeypatch, selection=("tools/test_a.py",)):
+    """Replace the sibling selector so these tests never build the real graph."""
+    monkeypatch.setitem(
+        sys.modules,
+        "affected_tests",
+        types.SimpleNamespace(select=lambda changed: (list(selection), "1 file")),
+    )
+
+
+def test_affected_coverage_passes_when_the_module_kept_its_baseline(
+    tmp_path, monkeypatch, capsys
+):
+    """The green path: one touched module, measured once, and the audit lines printed."""
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        coverage_gate,
+        "load_budget",
+        lambda: {sys.platform: {"tools/a.py": 90.0, "tools/b.py": 80.0}},
+    )
+    monkeypatch.setattr(coverage_gate, "load_test_counts", lambda: {})
+    monkeypatch.setattr(
+        coverage_gate,
+        "run_coverage",
+        lambda test_paths=None, cov_targets=None: {"tools/a.py": 92.0},
+    )
+    _stub_affected_tests(monkeypatch)
+
+    assert coverage_gate.affected_coverage([_p("a.py")]) == 0
+
+    out = capsys.readouterr().out
+    assert "[AFFECTED] coverage checked on 1 module(s); 1 test file(s)" in out
+    assert "[AFFECTED] 1 budgeted file(s) not run" in out
+    assert "[OK] Affected coverage maintained." in out
+
+
+def test_affected_coverage_fails_on_a_drop_below_baseline(
+    tmp_path, monkeypatch, capsys
+):
+    """Only the touched module is compared: a drop there is the whole verdict."""
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        coverage_gate, "load_budget", lambda: {sys.platform: {"tools/a.py": 90.0}}
+    )
+    monkeypatch.setattr(coverage_gate, "load_test_counts", lambda: {})
+    monkeypatch.setattr(
+        coverage_gate,
+        "run_coverage",
+        lambda test_paths=None, cov_targets=None: {"tools/a.py": 85.0},
+    )
+    _stub_affected_tests(monkeypatch)
+
+    assert coverage_gate.affected_coverage([_p("a.py")]) == 1
+
+    out = capsys.readouterr().out
+    assert "[FAIL] 1 affected coverage violation(s):" in out
+    assert "tools/a.py: 90.00% -> 85.00% (-5.00%)" in out
+
+
+def test_affected_coverage_flags_a_module_the_subset_did_not_import(
+    tmp_path, monkeypatch, capsys
+):
+    """A budgeted module that never appears in the run is unmeasured, not zero."""
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        coverage_gate, "load_budget", lambda: {sys.platform: {"tools/a.py": 90.0}}
+    )
+    monkeypatch.setattr(coverage_gate, "load_test_counts", lambda: {})
+    monkeypatch.setattr(
+        coverage_gate,
+        "run_coverage",
+        lambda test_paths=None, cov_targets=None: {},
+    )
+    _stub_affected_tests(monkeypatch)
+
+    assert coverage_gate.affected_coverage([_p("a.py")]) == 1
+
+    out = capsys.readouterr().out
+    assert "tools/a.py: budgeted at 90.00% but did not run" in out
+    assert "the selected tests no longer import it" in out
+    assert "coverage checked on 0 module(s)" in out
+
+
+def test_affected_coverage_reports_a_failed_coverage_run(tmp_path, monkeypatch, capsys):
+    """An OSError from pytest is a run failure, and must fail the gate."""
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        coverage_gate, "load_budget", lambda: {sys.platform: {"tools/a.py": 90.0}}
+    )
+    monkeypatch.setattr(coverage_gate, "load_test_counts", lambda: {})
+
+    def boom(test_paths=None, cov_targets=None):
+        raise OSError("pytest vanished")
+
+    monkeypatch.setattr(coverage_gate, "run_coverage", boom)
+    _stub_affected_tests(monkeypatch)
+
+    assert coverage_gate.affected_coverage([_p("a.py")]) == 1
+    assert "[FAIL] affected coverage run: pytest vanished" in capsys.readouterr().out
+
+
+def test_affected_coverage_checks_counts_on_a_touched_test_file(
+    tmp_path, monkeypatch, capsys
+):
+    """A touched test file is count-checked against its baseline, from the same subset."""
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        coverage_gate,
+        "load_budget",
+        lambda: {sys.platform: {"tools/a.py": 90.0, "tools/test_a.py": 100.0}},
+    )
+    monkeypatch.setattr(
+        coverage_gate,
+        "load_test_counts",
+        lambda: {sys.platform: {"tools/test_a.py": 3}},
+    )
+    monkeypatch.setattr(
+        coverage_gate,
+        "run_coverage",
+        lambda test_paths=None, cov_targets=None: {
+            "tools/a.py": 95.0,
+            "tools/test_a.py": 100.0,
+        },
+    )
+    monkeypatch.setattr(
+        coverage_gate, "collect_test_counts", lambda paths=None: {"tools/test_a.py": 2}
+    )
+    _stub_affected_tests(monkeypatch)
+
+    assert coverage_gate.affected_coverage([_p("a.py"), _p("test_a.py")]) == 1
+
+    out = capsys.readouterr().out
+    assert "tools/test_a.py: 3 collected tests -> 2 (-1) - tests were deleted" in out
+
+
+def test_affected_coverage_accepts_a_smaller_budget_when_nothing_is_budgeted(
+    tmp_path, monkeypatch, capsys
+):
+    """A change with no budgeted production module still reports and passes."""
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        coverage_gate, "load_budget", lambda: {sys.platform: {"tools/other.py": 90.0}}
+    )
+    monkeypatch.setattr(coverage_gate, "load_test_counts", lambda: {})
+    monkeypatch.setattr(
+        coverage_gate, "run_coverage", lambda test_paths=None, cov_targets=None: {}
+    )
+    _stub_affected_tests(monkeypatch)
+
+    assert coverage_gate.affected_coverage([_p("unbudgeted.py")]) == 0
+
+    out = capsys.readouterr().out
+    assert "coverage checked on 0 module(s)" in out
+    assert "[OK] Affected coverage maintained." in out
+
+
+def test_collect_test_counts_narrows_to_the_given_subset(monkeypatch):
+    """A subset run must collect from that subset, not from all of tools/."""
+    seen = {}
+
+    class _Proc:
+        returncode = 0
+        stdout = "tools/test_a.py::test_one\ntools/test_a.py::test_two\n"
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        seen["argv"] = cmd
+        return _Proc()
+
+    monkeypatch.setattr(coverage_gate.subprocess, "run", fake_run)
+
+    assert coverage_gate.collect_test_counts(["tools/test_a.py"]) == {
+        "tools/test_a.py": 2
+    }
+    assert "tools/test_a.py" in seen["argv"]
+    assert "tools/" not in seen["argv"]
+
+
+def test_collect_test_counts_returns_empty_when_pytest_cannot_start(
+    monkeypatch, capsys
+):
+    """A missing interpreter is a warning and an empty count, never a silent pass."""
+
+    def boom(*args, **kwargs):
+        raise OSError("no interpreter")
+
+    monkeypatch.setattr(coverage_gate.subprocess, "run", boom)
+
+    assert coverage_gate.collect_test_counts(["tools/test_a.py"]) == {}
+    out = capsys.readouterr().out
+    assert "[WARN] test collection failed: no interpreter" in out
+    assert "test counts were not verified" in out
+
+
+def test_collect_test_counts_returns_empty_when_collection_fails(monkeypatch, capsys):
+    """A non-zero collection reports the exit code and yields no counts."""
+
+    class _Proc:
+        returncode = 2
+        stdout = ""
+        stderr = "ImportError: no module named garden"
+
+    monkeypatch.setattr(coverage_gate.subprocess, "run", lambda *a, **k: _Proc())
+
+    assert coverage_gate.collect_test_counts(["tools/test_a.py"]) == {}
+    out = capsys.readouterr().out
+    assert "[WARN] test collection failed (exit 2)" in out
+    assert "test counts were not verified" in out
+
+
+def test_staged_change_set_reads_the_staged_paths(monkeypatch):
+    """The gate finds the change set itself when checklist passes no paths."""
+
+    class _Proc:
+        returncode = 0
+        stdout = "tools/garden.py\n\n tools/test_garden.py \n"
+
+    monkeypatch.setattr(coverage_gate.subprocess, "run", lambda *a, **k: _Proc())
+
+    assert coverage_gate.staged_change_set() == [
+        "tools/garden.py",
+        "tools/test_garden.py",
+    ]
+
+
+def test_staged_change_set_is_empty_when_git_fails(monkeypatch):
+    """Outside a repository the gate must say "nothing staged", not crash."""
+
+    class _Proc:
+        returncode = 128
+        stdout = ""
+
+    monkeypatch.setattr(coverage_gate.subprocess, "run", lambda *a, **k: _Proc())
+
+    assert coverage_gate.staged_change_set() == []
+
+
+def test_staged_change_set_is_empty_when_git_is_missing(monkeypatch):
+    def boom(*args, **kwargs):
+        raise OSError("git not found")
+
+    monkeypatch.setattr(coverage_gate.subprocess, "run", boom)
+
+    assert coverage_gate.staged_change_set() == []
+
+
+def test_main_affected_uses_the_paths_it_was_given(monkeypatch, capsys):
+    """Explicit paths win: the change set is audited in the log, then enforced."""
+    seen = {}
+
+    def fake_affected(changed):
+        seen["changed"] = changed
+        return 0
+
+    monkeypatch.setattr(coverage_gate, "affected_coverage", fake_affected)
+    monkeypatch.setattr(
+        coverage_gate,
+        "staged_change_set",
+        lambda: pytest.fail("explicit paths must not fall back to git"),
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["coverage_gate.py", "--affected", "tools/garden.py"]
+    )
+
+    assert coverage_gate.main() == 0
+
+    assert seen["changed"] == ["tools/garden.py"]
+    assert "[AFFECTED] change set: tools/garden.py" in capsys.readouterr().out
+
+
+def test_main_affected_reads_the_staged_set_when_given_no_paths(monkeypatch, capsys):
+    """checklist.py passes no paths, so the gate must read git instead of narrowing
+    to nothing and always falling back."""
+    seen = {}
+
+    def fake_affected(changed):
+        seen["changed"] = changed
+        return 0
+
+    monkeypatch.setattr(coverage_gate, "affected_coverage", fake_affected)
+    monkeypatch.setattr(coverage_gate, "staged_change_set", lambda: ["tools/garden.py"])
+    monkeypatch.setattr(sys, "argv", ["coverage_gate.py", "--affected"])
+
+    assert coverage_gate.main() == 0
+
+    assert seen["changed"] == ["tools/garden.py"]
+    assert "[AFFECTED] change set: tools/garden.py" in capsys.readouterr().out
+
+
+def test_main_affected_falls_back_to_the_full_ratchet(monkeypatch, capsys):
+    """Exit 2 means "cannot narrow": the full ratchet must run, never a green skip."""
+    monkeypatch.setattr(coverage_gate, "affected_coverage", lambda changed: 2)
+    monkeypatch.setattr(coverage_gate, "_full_ratchet", lambda: 1)
+    monkeypatch.setattr(sys, "argv", ["coverage_gate.py", "--affected", "AGENTS.md"])
+
+    assert coverage_gate.main() == 1
+    assert "[FALLBACK] running the full ratchet instead" in capsys.readouterr().out
+
+
+def _full_ratchet_with(monkeypatch, budget, current, counts=None, collected=None):
+    """Run recon on a fake budget and measurement, with the real checks in place."""
+    monkeypatch.setattr(coverage_gate, "load_budget", lambda: {sys.platform: budget})
+    monkeypatch.setattr(
+        coverage_gate, "load_test_counts", lambda: counts if counts else {}
+    )
+    monkeypatch.setattr(coverage_gate, "check_budget_paths", lambda *a, **k: (True, []))
+    monkeypatch.setattr(coverage_gate, "run_coverage", lambda *a, **k: dict(current))
+    monkeypatch.setattr(
+        coverage_gate, "collect_test_counts", lambda *a, **k: dict(collected or {})
+    )
+    monkeypatch.setattr(sys, "argv", ["coverage_gate.py"])
+
+
+def test_full_ratchet_reports_a_failed_coverage_run(monkeypatch, capsys):
+    """A run that could not start is a gate failure, not a maintained budget."""
+    monkeypatch.setattr(
+        coverage_gate, "load_budget", lambda: {sys.platform: {"tools/a.py": 90.0}}
+    )
+    monkeypatch.setattr(coverage_gate, "load_test_counts", lambda: {})
+    monkeypatch.setattr(coverage_gate, "check_budget_paths", lambda *a, **k: (True, []))
+    monkeypatch.setattr(
+        coverage_gate,
+        "run_coverage",
+        lambda *a, **k: (_ for _ in ()).throw(OSError("pytest vanished")),
+    )
+    monkeypatch.setattr(sys, "argv", ["coverage_gate.py"])
+
+    assert coverage_gate.main() == 1
+    assert "[FAIL] coverage run: pytest vanished" in capsys.readouterr().out
+
+
+def test_full_ratchet_prints_the_notes_and_fails(monkeypatch, capsys):
+    """The tolerant sub-point drop stays visible, and the drop itself still fails."""
+    _full_ratchet_with(
+        monkeypatch,
+        {"tools/a.py": 85.0, "tools/b.py": 90.0, "tools/test_a.py": 100.0},
+        {"tools/a.py": 84.2, "tools/b.py": 80.0, "tools/test_a.py": 100.0},
+        counts={sys.platform: {"tools/test_a.py": 1}},
+        collected={"tools/test_a.py": 1},
+    )
+
+    assert coverage_gate.main() == 1
+
+    out = capsys.readouterr().out
+    assert "Files tracked       : 3" in out
+    assert "Test files tracked  : 1" in out
+    assert "[NOTE] tools/a.py: 85.0% -> 84.2% (-0.8%, within tolerance)" in out
+    assert "[FAIL] 1 coverage/test-count violation(s):" in out
+    assert "run with --update to accept" in out
+
+
+def test_full_ratchet_reports_a_maintained_budget(monkeypatch, capsys):
+    """Nothing changed, nothing improved: the plain maintained verdict."""
+    _full_ratchet_with(monkeypatch, {"tools/a.py": 90.0}, {"tools/a.py": 90.0})
+
+    assert coverage_gate.main() == 0
+    assert "[OK] Coverage maintained." in capsys.readouterr().out
+
+
+def test_full_ratchet_reports_improvements_and_the_overflow(monkeypatch, capsys):
+    """--update is the only way to lock in a gain, so the run has to name it."""
+    budget = {f"tools/module_{index}.py": 90.0 for index in range(6)}
+    current = dict.fromkeys(budget, 95.0)
+    _full_ratchet_with(monkeypatch, budget, current)
+
+    assert coverage_gate.main() == 0
+
+    out = capsys.readouterr().out
+    assert "[OK] Coverage improved for 6 file(s):" in out
+    assert "... and 1 more" in out
+    assert "Run with --update to lock in these gains." in out

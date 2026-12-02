@@ -518,3 +518,40 @@ def test_fast_mode_keeps_its_own_pytest_run(tmp_path):
     )
 
     assert module.pytest_covered_by_ratchet(tmp_path, fast=True) is False
+
+
+def test_affected_is_refused_when_any_ci_variable_is_set():
+    module = _load_checklist()
+
+    assert module.ci_reason({"CI": "true"}) == "CI=true"
+    assert module.ci_reason({"GITHUB_ACTIONS": "true"}) == "GITHUB_ACTIONS=true"
+    assert module.ci_reason({"GITLAB_CI": "1"}) == "GITLAB_CI=1"
+    assert module.ci_reason({}) is None
+
+
+def test_the_affected_flag_exists_and_defaults_to_off():
+    module = _load_checklist()
+    parser = module.build_parser()
+    args = parser.parse_args(["."])
+
+    assert args.affected is False
+    args = parser.parse_args([".", "--affected"])
+    assert args.affected is True
+
+
+def test_the_ratchet_receives_the_affected_flag(tmp_path, monkeypatch):
+    """The flag has to reach coverage_gate.py, or the mode is cosmetic."""
+    module = _load_checklist()
+    seen = {}
+
+    def fake_run_check(name, command, timeout=120, required=True):
+        seen["command"] = command
+        return {"name": name, "passed": True, "output": "", "skipped": False}
+
+    monkeypatch.setattr(module, "run_check", fake_run_check)
+
+    module.coverage_ratchet_check(_budget_project(tmp_path), affected=True)
+    assert "--affected" in seen["command"]
+
+    module.coverage_ratchet_check(_budget_project(tmp_path), affected=False)
+    assert "--affected" not in seen["command"]

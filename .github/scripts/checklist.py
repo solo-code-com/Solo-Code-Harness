@@ -14,6 +14,7 @@ Priority:
 
 import argparse
 import contextlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -71,7 +72,7 @@ def print_error(text: str):
 COVERAGE_GATE_TIMEOUT = 2100
 
 
-def coverage_ratchet_check(project_path: Path) -> dict | None:
+def coverage_ratchet_check(project_path: Path, affected: bool = False) -> dict | None:
     """Run the coverage ratchet when the project has opted into one.
 
     Returns the run_check result, or None when the project carries no budget
@@ -84,9 +85,12 @@ def coverage_ratchet_check(project_path: Path) -> dict | None:
     if not (gate.exists() and budget.exists()):
         print_warning("No coverage budget found, skipping coverage ratchet")
         return None
+    command = [sys.executable, str(gate)]
+    if affected:
+        command.append("--affected")
     return run_check(
         "Coverage Ratchet",
-        [sys.executable, str(gate)],
+        command,
         # The gate allows its inner coverage run 1800s; the outer wait has to sit
         # above that, or the inner limit can never be reached on a slow machine.
         timeout=COVERAGE_GATE_TIMEOUT,
@@ -325,6 +329,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip the coverage ratchet (it re-runs the whole suite, ~3 min). Use "
         "while iterating; run the full gate before a commit.",
     )
+    parser.add_argument(
+        "--affected",
+        action="store_true",
+        help="Local loop only: run the subset tools/affected_tests.py selects and "
+        "enforce coverage on the modules this change touched. Refused under CI. "
+        "The default is the full gate.",
+    )
     return parser
 
 
@@ -343,6 +354,33 @@ def schema_validation_check(project_path: Path) -> dict | None:
     )
 
 
+CI_ENV_VARS = (
+    "CI",
+    "GITHUB_ACTIONS",
+    "GITHUB_WORKFLOW",
+    "GITLAB_CI",
+    "BUILDKITE",
+    "TF_BUILD",
+    "JENKINS_URL",
+)
+
+
+def ci_reason(environ: dict[str, str] | None = None) -> str | None:
+    """Name the variable that marks this run as CI, or None for a local run.
+
+    Refusing --affected is better than silently upgrading it: an agent that asked
+    for the cheap path must be told it got the full gate, not left believing it ran
+    a subset. The list covers the runners this harness is used from, plus the plain
+    `CI` that most services set.
+    """
+    values = os.environ if environ is None else environ
+    for name in CI_ENV_VARS:
+        value = values.get(name)
+        if value:
+            return f"{name}={value}"
+    return None
+
+
 def main():
     # A non-UTF-8 console must not crash the gate part-way through a run: the
     # evidence of a failing check carries check marks and Vietnamese text.
@@ -352,6 +390,19 @@ def main():
             stream.reconfigure(errors="replace")
     parser = build_parser()
     args = parser.parse_args()
+
+    if args.affected:
+        reason = ci_reason()
+        if reason is not None:
+            print_error(
+                f"--affected refused: this looks like CI ({reason}). "
+                "The full gate is the only valid mode here."
+            )
+            sys.exit(2)
+        print_warning(
+            "[LOCAL ONLY] affected mode: a subset of the tests, and coverage checked "
+            "only on the modules this change touched. Not a ship gate."
+        )
 
     project_path = Path(args.project).resolve()
     if not project_path.exists():
@@ -475,7 +526,9 @@ def main():
     else:
         print_warning("No tools/ test suite found, skipping pytest")
 
-    coverage_result = None if args.fast else coverage_ratchet_check(project_path)
+    coverage_result = (
+        None if args.fast else coverage_ratchet_check(project_path, args.affected)
+    )
     if coverage_result is not None:
         results.append(coverage_result)
 
