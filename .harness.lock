@@ -11,9 +11,9 @@
 [harness]
 version = "4.3.1"
 source = "solo-code-io/solo-code-cli"
-generated_at = "2026-12-03T05:27:33Z"
+generated_at = "2026-12-03T06:53:55Z"
 mode = "root"
-content_fingerprint = "sha256:5690ac09681ecdd4a2321a0c1aef5c4b9c3c7be341f29d9d987e43dd3306152e"
+content_fingerprint = "sha256:d317c4ddd9ec881f994c3ce185e03775bd540616ef7fd5f3fd272b6fd00c2fb6"
 # sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
 
 # --- ENGINE STATUS (v4.3.1) ---
@@ -81,6 +81,7 @@ paths = [
     "tools/agent_scope.py",
     "tools/antigravity_delegate.py",
     "tools/antigravity_probe.py",
+    "tools/bench_context_pack.py",
     "tools/bench_garden.py",
     "tools/bench_skill_router.py",
     "tools/benchmark_executors.py",
@@ -102,6 +103,7 @@ paths = [
     "tools/config/prose-budget.json",
     "tools/config/review-policy.json",
     "tools/conftest.py",
+    "tools/context_pack.py",
     "tools/control_paths.py",
     "tools/coverage_gate.py",
     "tools/deploy.py",
@@ -170,6 +172,7 @@ paths = [
     "tools/test_circuit_breaker.py",
     "tools/test_claude_guard.py",
     "tools/test_compaction.py",
+    "tools/test_context_pack.py",
     "tools/test_control_paths.py",
     "tools/test_coverage_gate.py",
     "tools/test_deploy.py",

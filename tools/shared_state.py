@@ -39,7 +39,11 @@ ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = ROOT / ".solocode" / "shared-state.db"
 LOCK_TIMEOUT_HOURS = 2
 MAX_SESSION_LOG_ROWS = 1000
-VALID_ENGINES = ("kilo", "opencode", "gemini", "free-claude", "free-chatgpt")
+#: "handoff" names the context-checkpoint writer (tools/context_pack.py), not an
+#: engine a delegation dispatches to, but it is a legitimate new writer of the
+#: session log, so it belongs in the accepted set. The set still refuses retired
+#: engine names on write, which is its purpose.
+VALID_ENGINES = ("kilo", "opencode", "gemini", "free-claude", "free-chatgpt", "handoff")
 
 
 # Windows resolves paths case-insensitively, so two workers that spell the same
@@ -132,6 +136,7 @@ CREATE TABLE IF NOT EXISTS session_log (
     model         TEXT NOT NULL,
     session_id    TEXT,
     summary       TEXT NOT NULL,
+    features_touched TEXT,
     files_changed TEXT,
     commits       TEXT,
     verification  TEXT
@@ -197,6 +202,16 @@ class SharedState:
                     self._conn.execute(
                         "ALTER TABLE active_locks ADD COLUMN pid INTEGER"
                     )
+                log_cols = {
+                    row[1]
+                    for row in self._conn.execute(
+                        "PRAGMA table_info(session_log)"
+                    ).fetchall()
+                }
+                if "features_touched" not in log_cols:
+                    self._conn.execute(
+                        "ALTER TABLE session_log ADD COLUMN features_touched TEXT"
+                    )
                 for table in _LEGACY_TABLES:
                     self._conn.execute(f"DROP TABLE IF EXISTS {table}")
                 return
@@ -255,6 +270,7 @@ class SharedState:
         model: str,
         summary: str,
         session_id: str = "",
+        features_touched: list[dict] | None = None,
         files_changed: list[str] | None = None,
         commits: list[str] | None = None,
         verification: dict[str, bool] | None = None,
@@ -265,8 +281,8 @@ class SharedState:
             self._conn.execute(
                 """
                 INSERT INTO session_log
-                    (timestamp, engine, model, session_id, summary, files_changed, commits, verification)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (timestamp, engine, model, session_id, summary, features_touched, files_changed, commits, verification)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     _now(),
@@ -274,12 +290,36 @@ class SharedState:
                     model,
                     session_id,
                     summary,
+                    json.dumps(features_touched or []),
                     json.dumps(files_changed or []),
                     json.dumps(commits or []),
                     json.dumps(verification or {}),
                 ),
             )
             self._prune_session_log()
+
+    def record_handoff(self, pack: dict) -> None:
+        """Log a context-checkpoint pack as a session entry.
+
+        The structured columns come from `context_pack.to_db_row`, so the row
+        records what the handoff actually carried rather than a prose blob in
+        `summary`. `model` holds the pack's branch: a handoff has no model, and
+        the branch is the only stable identifier the pack already names.
+        """
+        try:
+            from tools import context_pack
+        except ImportError:  # pragma: no cover - script-dir import path
+            import context_pack  # type: ignore[no-redef]
+        row = context_pack.to_db_row(pack)
+        self.add_session_entry(
+            engine="handoff",
+            model=pack.get("branch", ""),
+            summary=row["summary"],
+            features_touched=json.loads(row["features_touched"]),
+            files_changed=json.loads(row["files_changed"]),
+            commits=json.loads(row["commits"]),
+            verification=json.loads(row["verification"]),
+        )
 
     def get_recent_sessions(self, limit: int = 5) -> list[dict[str, Any]]:
         rows = self._conn.execute(
