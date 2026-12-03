@@ -12,7 +12,9 @@ Usage:
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -200,3 +202,56 @@ def test_build_gates_returns_the_four_always_run_ids_in_order(tmp_path):
     assert all(
         gate.skip_reason is not None for gate in hook_runner.build_gates(tmp_path)
     )
+
+
+def test_the_runner_materialises_mirrors_before_it_snapshots(tmp_path, monkeypatch):
+    """A missing mirror tree is repaired before any gate reads it."""
+    order = []
+    monkeypatch.setattr(
+        hook_runner, "ensure_mirrors_if_stale", lambda root: order.append("ensure") or 0
+    )
+
+    def fake_snapshot():
+        order.append("snapshot")
+        return ""
+
+    gate = hook_runner.Gate("a", lambda names: (0, ""))
+    assert (
+        hook_runner.main([], gates=[gate], root=tmp_path, snapshot=fake_snapshot) == 0
+    )
+    assert order[0] == "ensure"
+    assert "snapshot" in order
+
+
+def test_the_runner_starts_when_python_runs_it_as_a_script():
+    """pre-commit runs `python tools/hook_runner.py`, where `tools` is not importable.
+
+    A unit test that monkeypatches the mirror helper proves nothing about that: the
+    measured break was `ModuleNotFoundError: No module named 'tools'`, raised on the
+    first line of main() by the local `from tools import generate_harness`. Only a real
+    subprocess reproduces it.
+
+    `--only review-advisory` is used rather than `--list` because `main()` returns at
+    `--list` before the helper is called - measured, that invocation passes on the
+    broken code and would make this test inert. `--only` does not return early, and the
+    advisory gate always exits 0, so the run is deterministic and costs ~0.3 s.
+    """
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "tools" / "hook_runner.py"),
+            "--only",
+            "review-advisory",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        env={**os.environ, "PYTHONPATH": ""},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "review-advisory" in result.stdout
+    assert "ModuleNotFoundError" not in result.stderr

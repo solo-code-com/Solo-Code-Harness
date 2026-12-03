@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import io
 import sys
 from pathlib import Path
@@ -129,6 +130,60 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip rewriting .kilo/mirror-manifest.json after a normal run.",
     )
     return parser
+
+
+def _mirror_damage(root: Path) -> int:
+    """Count declared mirrors that are missing or no longer match the manifest.
+
+    This is the 57 ms probe, measured on this tree, that keeps a healthy checkout
+    almost free: it reads the tracked manifest and hashes the files it declares,
+    without importing an engine or running a generator. A clone has no mirrors at
+    all, so the count is the whole set and the caller regenerates.
+    """
+    manifest = _load_mirror_manifest().read(root)
+    if manifest is None:
+        return 1
+    damaged = 0
+    for rel, want in manifest.items():
+        path = root / rel
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != want:
+            damaged += 1
+    return damaged
+
+
+def ensure_mirrors_if_stale(root: Path = ROOT_DIR) -> int:
+    """Repair the generated mirrors when a gate is about to read a missing tree.
+
+    The mirror trees are build output: .gitignore keeps them out of the index, so a
+    fresh clone or `git worktree add` has none of them. Measured on such a worktree,
+    every test still passed and only `tools/garden.py` failed - and garden is both a
+    checklist gate and the `garden-drift` pre-commit hook, so a clone could not make
+    its first commit.
+
+    The probe decides. A healthy tree costs the manifest read plus one hash per
+    declared file (57 ms measured), and nothing is written. A damaged tree reaches
+    the generator (1.9 s), which repairs only .gitignore'd paths: measured,
+    `git status --porcelain` stays empty and `.kilo/mirror-manifest.json` stays
+    byte-identical, because a repair rewrites the same bytes.
+
+    A project that carries no `.kilo/` is not this repository: it may be a deployed
+    target, where the mirrors are tracked and there is no generator to run. Return 0
+    without touching anything.
+
+    `root` must be this checkout. `main()` writes ROOT_DIR, so a call naming another
+    tree would probe one checkout and regenerate this one; such a call returns 0
+    without doing either.
+    """
+    root = Path(root)
+    if not (root / ".kilo").is_dir():
+        return 0
+    if root.resolve() != ROOT_DIR.resolve():
+        # main() writes ROOT_DIR, so probing another tree and regenerating this one
+        # would repair the wrong checkout while reporting on a different one.
+        return 0
+    if _mirror_damage(root) == 0:
+        return 0
+    return main(["--harness", "all", "--if-stale"])
 
 
 def _reparse(path: Path) -> bool:

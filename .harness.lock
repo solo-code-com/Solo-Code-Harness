@@ -11,9 +11,9 @@
 [harness]
 version = "4.3.1"
 source = "solo-code-io/solo-code-cli"
-generated_at = "2026-12-02T15:30:54Z"
+generated_at = "2026-12-03T00:21:27Z"
 mode = "root"
-content_fingerprint = "sha256:bcd2075947b657640a6fdcb8a5173ad0233015146efa07226019dbc3de47631b"
+content_fingerprint = "sha256:a4da802dd92c8493f786bf5e5202e111737ca7cdb58e3b4143b10d3e58b7a6f3"
 # sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
 
 # --- ENGINE STATUS (v4.3.1) ---
@@ -100,6 +100,7 @@ paths = [
     "tools/config/model-roles.json",
     "tools/config/prose-budget.json",
     "tools/config/review-policy.json",
+    "tools/conftest.py",
     "tools/control_paths.py",
     "tools/coverage_gate.py",
     "tools/deploy.py",

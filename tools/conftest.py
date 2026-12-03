@@ -1,0 +1,51 @@
+"""Materialise the generated mirrors before a test session reads them.
+
+The mirror trees are build output and .gitignore keeps them out of the index, so a
+fresh clone or worktree has none. Every test here builds its own fixtures and still
+passes without them - measured - but `tools/garden.py` does not, and a contributor
+who clones and runs the gates hits that before anything else.
+
+Two conditions keep this from costing anything it should not:
+
+- `--collect-only` returns immediately. `tools/review_pack.py` counts tests with
+  `pytest --collect-only -q`, and paying for a generator run there would slow every
+  review prompt for a tree nothing is about to read.
+- A root without `.kilo/` is not this repository. A deployed target keeps its
+  mirrors tracked and has no generator, so the probe must not run there.
+
+The work itself is one manifest read and a hash per declared file (57 ms measured on
+a healthy tree); the generator is reached only when that probe finds damage.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _collect_only(argv: list[str]) -> bool:
+    """True when pytest is only listing tests, so nothing will read a mirror."""
+    return any(
+        arg in ("--collect-only", "--co") or arg.startswith("--collect-only=")
+        for arg in argv
+    )
+
+
+def _materialise(root: Path = ROOT) -> int:
+    """Repair the mirrors for `root`, or do nothing when it is not this repository."""
+    if not (root / ".kilo").is_dir():
+        return 0
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from tools import generate_harness
+
+    return generate_harness.ensure_mirrors_if_stale(root)
+
+
+def pytest_sessionstart(session) -> None:  # noqa: ARG001 - pytest's hook signature
+    """Repair the mirrors once per session, before the first test runs."""
+    if _collect_only(sys.argv):
+        return
+    _materialise()

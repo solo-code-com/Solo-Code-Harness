@@ -769,3 +769,88 @@ def test_the_engine_loaders_work_when_tools_is_not_on_the_path(monkeypatch):
         )
         assert loader().__name__ == module_name
         assert tools_dir in sys.path
+
+
+# ─── mirror probe and repair ─────────────────────────────────────────────────
+
+
+def test_the_probe_counts_missing_and_changed_mirrors(tmp_path, monkeypatch):
+    """The cheap probe is what keeps a healthy checkout free of a 1.9 s generator."""
+    import hashlib
+    import json
+
+    (tmp_path / ".kilo").mkdir()
+    (tmp_path / ".kilo" / "mirror-manifest.json").write_text(
+        json.dumps(
+            {
+                "schema": 3,
+                "sources": {},
+                "files": {
+                    "a.txt": hashlib.sha256(b"one").hexdigest(),
+                    "b.txt": hashlib.sha256(b"two").hexdigest(),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "a.txt").write_bytes(b"one")  # matches
+    (tmp_path / "b.txt").write_bytes(b"WRONG")  # changed
+    assert generate_harness._mirror_damage(tmp_path) == 1
+
+    (tmp_path / "b.txt").unlink()  # missing
+    (tmp_path / "a.txt").write_bytes(b"WRONG")  # changed too
+    assert generate_harness._mirror_damage(tmp_path) == 2
+
+
+def test_ensure_repairs_only_when_the_probe_finds_damage(tmp_path, monkeypatch):
+    """A clean tree must not reach the generator; a damaged one must."""
+    calls = []
+    monkeypatch.setattr(generate_harness, "main", lambda argv: calls.append(argv) or 0)
+
+    (tmp_path / ".kilo").mkdir()
+    monkeypatch.setattr(generate_harness, "ROOT_DIR", tmp_path)
+    monkeypatch.setattr(generate_harness, "_mirror_damage", lambda root: 0)
+    assert generate_harness.ensure_mirrors_if_stale(tmp_path) == 0
+    assert calls == []
+
+    monkeypatch.setattr(generate_harness, "_mirror_damage", lambda root: 3)
+    assert generate_harness.ensure_mirrors_if_stale(tmp_path) == 0
+    assert calls == [["--harness", "all", "--if-stale"]]
+
+
+def test_ensure_ignores_a_directory_that_is_not_this_repository(tmp_path, monkeypatch):
+    """A deployed target has no .kilo/ and no generator: the probe must not run."""
+    monkeypatch.setattr(
+        generate_harness, "_mirror_damage", lambda root: pytest.fail("must not probe")
+    )
+
+    assert generate_harness.ensure_mirrors_if_stale(tmp_path) == 0
+
+
+def test_the_conftest_skips_collect_only_and_foreign_roots(tmp_path):
+    """Counting tests must not trigger a generator run, and a target has no .kilo."""
+    import importlib.util
+
+    conftest_path = Path(__file__).resolve().parent / "conftest.py"
+    spec = importlib.util.spec_from_file_location("tools_conftest", conftest_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    assert module._collect_only(["pytest", "tools/", "--collect-only", "-q"]) is True
+    assert module._collect_only(["pytest", "--collect-only=1", "tools/"]) is True
+    assert module._collect_only(["pytest", "--co", "-q", "tools/"]) is True
+    assert module._collect_only(["pytest", "tools/"]) is False
+    assert module._materialise(tmp_path) == 0  # no .kilo/ here
+
+
+def test_ensure_refuses_a_root_that_is_not_this_checkout(tmp_path, monkeypatch):
+    """main() always writes ROOT_DIR, so probing another tree would repair the wrong one."""
+    (tmp_path / ".kilo").mkdir()
+    monkeypatch.setattr(
+        generate_harness, "_mirror_damage", lambda root: pytest.fail("must not probe")
+    )
+    monkeypatch.setattr(
+        generate_harness, "main", lambda argv: pytest.fail("must not regenerate")
+    )
+
+    assert generate_harness.ensure_mirrors_if_stale(tmp_path) == 0

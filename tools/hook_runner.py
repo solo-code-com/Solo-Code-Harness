@@ -271,6 +271,22 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def ensure_mirrors_if_stale(root: Path) -> int:
+    """Materialise missing mirrors through generate_harness, if any are damaged.
+
+    The import is local and the root is put on `sys.path` here because pre-commit runs
+    this file as `python tools/hook_runner.py`: `sys.path[0]` is then `tools/`, and
+    `tools` itself is not importable. Measured: without this, every commit failed with
+    `ModuleNotFoundError: No module named 'tools'` before any gate ran.
+    """
+    repo_root = Path(__file__).resolve().parent.parent
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from tools import generate_harness
+
+    return generate_harness.ensure_mirrors_if_stale(root)
+
+
 def main(
     argv: list[str] | None = None,
     gates: Sequence[Gate] | None = None,
@@ -307,6 +323,7 @@ def main(
     take_snapshot = snapshot if snapshot is not None else lambda: _snapshot(base)
     workers = args.jobs if args.jobs > 0 else max(1, len(selected))
 
+    ensure_mirrors_if_stale(base)
     before = take_snapshot()
     print(f"[hook_runner] {len(selected)} gate(s), {workers} job(s)")
     started = time.monotonic()
