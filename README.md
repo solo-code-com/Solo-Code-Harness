@@ -92,8 +92,8 @@ python tools/deploy.py
 
 | Directory | Purpose |
 |---|---|
-| `.kilo/` | **Generation root** — every generated engine is produced from this directory. Kilo Code: agents (16), skills (54), commands (15, incl. `ship`), hooks, memory, instruction. Edit here first. The Kilo runtime hooks still live here, but the repository targets OpenCode v2, not the Kilo application. |
-| `.gemini/antigravity/` | Gemini/Antigravity: agents (16), skills (54), commands (14), knowledge (2). Auto-synced from `.kilo/` by `tools/generate_harness.py`; checked by `tools/garden.py`. |
+| `.kilo/` | **Generation root** — every generated engine is produced from this directory. Kilo Code: agents (16), skills (53), commands (15, incl. `ship`), hooks, memory, instruction. Edit here first. The Kilo runtime hooks still live here, but the repository targets OpenCode v2, not the Kilo application. |
+| `.gemini/antigravity/` | Gemini/Antigravity: agents (16), skills (53), commands (14), knowledge (2). Auto-synced from `.kilo/` by `tools/generate_harness.py`; checked by `tools/garden.py`. |
 | `.github/` | Shared scripts: `security_scan.py`, `checklist.py`, `check_skips.py`, `eval_harness.py`, `boundary_audit.py`, `security-allowlist.txt` |
 | `tools/` | Generator (`generate_harness.py`, `skills_engine.py`), validator, drift detector (`garden.py`), integration tests, `shared_state.py` |
 
@@ -121,9 +121,11 @@ Work is routed through three roles, declared in `.kilo/agents/solocode-orchestra
 |---|---|---|
 | **solocode-orchestrator** — routes only | agent on `opencode-go/deepseek-v4.1-flash` | `edit: deny`; the wrapper launches it without `--auto` so the deny binds; it also resolves the project `default_agent` before granting `--auto`, and `tools/router.py` records the routing decision |
 | **DeepSeek V4.1 Flash** — implementation | OpenCode CLI (`tools/opencode_delegate.py`) or the direct API arm (`tools/model_api.py`) | one-shot: 2.3 s trivial, 22 s one file; 503 above ~38 K-token prompts; `--sandbox wsl` runs the same brief inside the namespace fence (8.5 s warm); `--enforce-scope` (on opencode_delegate.py only) strictly fails with exit 4 on out-of-scope edits |
-| **Gemini 4 Hydrogen** — fast and broad work | Antigravity CLI, tiers `low`/`medium`/`high` (`tools/antigravity_delegate.py`) | independent review, repo-wide survey |
+| **OpenCode (DeepSeek)** — fast and broad work | OpenCode CLI (`tools/opencode_delegate.py`) | quick lookups, repo-wide survey |
 
 Architecture, product and security judgment is not delegated: workers are context-blind.
+
+**Independent review is a manual round.** `python tools/review_pack.py --out <dir> --single-shot` writes a reviewer prompt; the operator pastes it into Gemini by hand and brings the answer back, then `python tools/review_receipt.py record --reviewer ... --model ... --findings ...` seals it. No CLI wrapper drives Gemini any more — `tools/antigravity_delegate.py` was removed. The automated second lane is `tools/free_delegate.py` (Claude/ChatGPT), which refuses a `tier=client` project unless `--allow-client-data` is passed.
 
 **A worker's output is a claim, not a result.** In controlled tests each worker produced at least
 one error invisible in its own summary — a wrong finding marked "Confident: Yes", two false
@@ -252,23 +254,13 @@ Bản đồ hai store và lý do tách vai trò: [`.kilo/instruction/shared-stat
 | `/commit` | Create conventional commit |
 | `/debug` | Systematic debugging workflow |
 
-## Gemini/Antigravity workers (headless CLI + GUI fallback)
+## Gemini/Antigravity workers (GUI handoff)
 
-Antigravity runs headless through `tools/antigravity_delegate.py`, which wraps
-`agy.exe --print --output-format stream-json`. Read-only is the default; a write
-requires both `--auto-approve` and an explicit `--allow-dir`, and the wrapper
-takes a shared-state directory lock and audits the post-run scope. A plain
-read-only run cannot answer the `command` permission prompt, so pass
-`--allow-tools` when an audit must run greps or tests; the wrapper then fails
-loudly (exit 5) if a tool was auto-denied instead of reporting a silent success.
-
-Pick the model by task complexity — `gemini-4-hydrogen-low|medium|high`. Inspect
-the binary and its models with `python tools/antigravity_probe.py`.
-
-The GUI inbox/outbox protocol in `.gemini/antigravity/handoff/` stays as a
-fallback when a *rendered* UI needs human verification: The orchestrator writes a plan to
-`handoff/inbox/<slug>-plan.md`, you relay one line to Antigravity, and
-start. Full protocol: `.gemini/antigravity/handoff/README.md`.
+The Antigravity CLI wrapper was retired. The Antigravity IDE remains a GUI
+handoff channel when a *rendered* UI needs human verification: the orchestrator
+writes a plan to `.gemini/antigravity/handoff/inbox/<slug>-plan.md`, you relay
+one line to Antigravity, and start. No command line is needed to talk to it.
+Full protocol: `.gemini/antigravity/handoff/README.md`.
 
 ### Which worker gets which job
 
@@ -400,8 +392,8 @@ python tools/deploy.py
 
 | Thư mục | Mục đích |
 |---|---|
-| `.kilo/` | **Gốc sinh mã** — các engine được sinh tự động từ thư mục này. Kilo Code: agents (16), skills (54), commands (15, gồm `ship`), hooks, memory, instruction. Sửa ở đây trước tiên. Kilo runtime hooks vẫn nằm ở đây, nhưng repository nhắm tới OpenCode v2, không phải ứng dụng Kilo. |
-| `.gemini/antigravity/` | Gemini/Antigravity: agents (16), skills (54), commands (14), knowledge (2). Auto-synced from `.kilo/` by `tools/generate_harness.py`; checked by `tools/garden.py`. |
+| `.kilo/` | **Gốc sinh mã** — các engine được sinh tự động từ thư mục này. Kilo Code: agents (16), skills (53), commands (15, gồm `ship`), hooks, memory, instruction. Sửa ở đây trước tiên. Kilo runtime hooks vẫn nằm ở đây, nhưng repository nhắm tới OpenCode v2, không phải ứng dụng Kilo. |
+| `.gemini/antigravity/` | Gemini/Antigravity: agents (16), skills (53), commands (14), knowledge (2). Auto-synced from `.kilo/` by `tools/generate_harness.py`; checked by `tools/garden.py`. |
 | `.github/` | Script dùng chung: `security_scan.py`, `checklist.py`, `check_skips.py`, `eval_harness.py`, `boundary_audit.py` |
 | `tools/` | Generator (`generate_harness.py`, `skills_engine.py`), validator, drift detector (`garden.py`), integration tests, `shared_state.py` (runtime dep của session hooks) |
 
@@ -426,7 +418,7 @@ Việc được định tuyến qua 3 vai trò, khai ở `.kilo/agents/solocode-
 |---|---|---|
 | **solocode-orchestrator** — chỉ định tuyến | agent trên `opencode-go/deepseek-v4.1-flash` | `edit: deny`; wrapper chạy không `--auto` để deny có hiệu lực |
 | **DeepSeek V4.1 Flash** — code | OpenCode CLI (`tools/opencode_delegate.py`) hoặc arm API trực tiếp (`tools/model_api.py`) | one-shot: 2,3 s việc nhỏ, 22 s một file; 503 khi prompt trên ~38K token; `--sandbox wsl` chạy cùng brief trong fence namespace (8.5 s khi WSL ấm) |
-| **Gemini 4 Hydrogen** — việc nhanh, rộng | Antigravity CLI, tier `low`/`medium`/`high` (`tools/antigravity_delegate.py`) | review độc lập, khảo sát toàn repo |
+| **OpenCode (DeepSeek)** — việc nhanh, rộng | OpenCode CLI (`tools/opencode_delegate.py`) | tra cứu nhanh, khảo sát toàn repo |
 
 Quyết định kiến trúc, sản phẩm, bảo mật không được giao: worker không có lịch sử hội thoại.
 
@@ -517,21 +509,12 @@ cần đổi harness.
 | `/commit` | Tạo conventional commit |
 | `/debug` | Quy trình debug có hệ thống |
 
-## Worker Gemini/Antigravity (CLI headless + GUI dự phòng)
+## Worker Gemini/Antigravity (GUI handoff)
 
-Antigravity chạy headless qua `tools/antigravity_delegate.py`, wrapper của
-`agy.exe --print --output-format stream-json`. Mặc định read-only; muốn ghi phải
-có cả `--auto-approve` và `--allow-dir`, wrapper lấy directory lock và audit
-scope sau khi chạy. Run read-only thường không trả lời được prompt quyền
-`command`, nên truyền `--allow-tools` khi cần chạy grep/test; khi đó wrapper fail
-rõ ràng (exit 5) nếu tool bị auto-deny thay vì báo "thành công" giả.
-
-Chọn model theo độ phức tạp — `gemini-4-hydrogen-low|medium|high`. Kiểm tra binary
-và model bằng `python tools/antigravity_probe.py`.
-
-Giao thức GUI inbox/outbox trong `.gemini/antigravity/handoff/` vẫn là dự phòng
-khi cần người xác minh UI đã render: orchestrator ghi plan vào
-`handoff/inbox/<slug>-plan.md`, bạn chuyển 1 dòng cho Antigravity, và
+CLI wrapper Antigravity đã bị loại bỏ. Antigravity IDE vẫn là kênh GUI handoff
+khi cần người xác minh UI đã *render*: orchestrator ghi plan vào
+`.gemini/antigravity/handoff/inbox/<slug>-plan.md`, bạn chuyển một dòng cho
+Antigravity, rồi bắt đầu. Không cần dòng lệnh nào để nói chuyện với nó.
 Chi tiết: `.gemini/antigravity/handoff/README.md`.
 
 ### Giao việc cho ai

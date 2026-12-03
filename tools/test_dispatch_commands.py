@@ -36,7 +36,6 @@ FLAG_RE = re.compile(r"(?<![\w-])(--?[A-Za-z][\w-]*)")
 #: wrapper path -> the flag that makes its write real
 WRAPPER_FENCE = {
     "tools/opencode_delegate.py": ["--enforce-scope"],
-    "tools/antigravity_delegate.py": ["--auto-approve", "--allow-dir"],
     "tools/free_delegate.py": ["--enforce-scope", "--write"],
 }
 
@@ -78,7 +77,7 @@ def _plan(fleet, arm: str, role_task: str, directory: str = "src") -> dict:
     return dispatch.plan(role_task, [arm], fleet, {}, {}, "auto", None, directory)
 
 
-@pytest.mark.parametrize("arm", ["deepseek", "gemini", "claude", "chatgpt"])
+@pytest.mark.parametrize("arm", ["deepseek", "claude", "chatgpt"])
 @pytest.mark.parametrize("task", ["implement a retry", "review the auth module"])
 def test_every_flag_is_defined_by_its_wrapper(arm, task, fleet, help_flags):
     decision = _plan(fleet, arm, task)
@@ -90,7 +89,7 @@ def test_every_flag_is_defined_by_its_wrapper(arm, task, fleet, help_flags):
     assert not unknown, f"{arm} emits {unknown} which {wrapper} does not define"
 
 
-@pytest.mark.parametrize("arm", ["deepseek", "gemini", "claude", "chatgpt"])
+@pytest.mark.parametrize("arm", ["deepseek", "claude", "chatgpt"])
 def test_a_write_plan_emits_the_flag_that_enforces_it(arm, fleet):
     """A plan that says "enforced" must carry the flag, not just the word."""
     decision = _plan(fleet, arm, "implement a retry")
@@ -101,7 +100,7 @@ def test_a_write_plan_emits_the_flag_that_enforces_it(arm, fleet):
         assert flag in decision["command"], f"{arm} claims enforced without {flag}"
 
 
-@pytest.mark.parametrize("arm", ["deepseek", "gemini", "claude", "chatgpt"])
+@pytest.mark.parametrize("arm", ["deepseek", "claude", "chatgpt"])
 def test_a_code_plan_is_not_reported_read_only_silently(arm, fleet):
     """A code task on an arm without a write template must say so."""
     decision = _plan(fleet, arm, "implement a retry")

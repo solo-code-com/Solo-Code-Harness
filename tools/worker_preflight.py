@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Worker preflight - which of the harness's workers can run right now.
 
-The repo has six ways to run a worker (opencode, kilo, antigravity, model_api, dsh)
+The repo has six ways to run a worker (opencode, kilo, antigravity GUI, model_api, dsh)
 and no single command that says which of them is usable. In practice a session finds out one
 at a time, by watching a delegate fail: the Kilo arm timed out in ~40% of runs and Codex
 returned empty replies, and both facts were discovered by trial.
@@ -35,7 +35,6 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-import antigravity_delegate  # noqa: E402
 import dsh_delegate  # noqa: E402
 import env_file  # noqa: E402
 import kilo_cli_delegate  # noqa: E402
@@ -116,19 +115,18 @@ def check_kilo() -> dict[str, object]:
 
 
 def check_antigravity() -> dict[str, object]:
-    """antigravity: the `agy` binary the delegate resolves, or running IDE orchestrator."""
-    binary = antigravity_delegate.find_agy_binary()
-    if binary:
-        ok, version = probe_version(binary)
-        return _row("antigravity", True, version, "ready" if ok else "unusable")
-    # Active Antigravity session/IDE environment check
+    """antigravity: a live Antigravity IDE session, via GUI handoff only.
+
+    The CLI wrapper was retired, so there is no `agy` binary to probe. What remains is
+    the IDE the operator drives by hand: its environment variables or its state dir.
+    """
     if (
         os.environ.get("ANTIGRAVITY_SOURCE_METADATA")
         or os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
         or (Path.home() / ".gemini" / "antigravity").is_dir()
     ):
         return _row("antigravity", True, "active IDE orchestrator session", "ready")
-    return _row("antigravity", False, "binary not found", "unusable")
+    return _row("antigravity", False, "no CLI wrapper (retired)", "unusable")
 
 
 def check_model_api() -> dict[str, object]:

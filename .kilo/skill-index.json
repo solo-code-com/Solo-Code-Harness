@@ -363,24 +363,6 @@
       ]
     },
     {
-      "id": "gemini-delegation",
-      "description": "Routes read-heavy work, broad scoped changes, and independent review to Gemini through the Antigravity headless CLI, selecting gemini-4-hydrogen medium or high by task complexity. Use GUI inbox/outbox handoff only when a rendered UI needs human verification.",
-      "keywords": [
-        "gemini",
-        "delegation",
-        "antigravity",
-        "broad",
-        "changes",
-        "cli",
-        "complexity",
-        "gui",
-        "handoff",
-        "geminis",
-        "delegations",
-        "broads"
-      ]
-    },
-    {
       "id": "git-workflow-master",
       "description": "Structures git workflow practices. Use when making any code change. Use when committing, branching, resolving conflicts, or when you need to organize work across multiple parallel streams.",
       "keywords": [

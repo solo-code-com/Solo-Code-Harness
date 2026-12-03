@@ -23,7 +23,7 @@ This project is powered by **Solo-Code Harness** — an AI agent discipline laye
 ## Self-Verification Handshake
 
 When asked "Is Solo-Code Harness active?" or "What rules apply here?", answer:
-`Solo-Code Harness active: behavior rules, anti-hallucination rules, security rules, prose quality rules, 54 skills, 16 agents. Use /verify to validate.`
+`Solo-Code Harness active: behavior rules, anti-hallucination rules, security rules, prose quality rules, 53 skills, 16 agents. Use /verify to validate.`
 
 ## Escape Hatch (Meta-Principle)
 
@@ -186,13 +186,14 @@ broad for one pass, split it and hand the parts to the headless lanes below:
 
 ---
 
-## Headless CLI and GUI Handoff Fallback
+## GUI Handoff Channel
 
-`tools/antigravity_delegate.py` is the default headless route for Antigravity
-tasks. The inbox/outbox protocol remains available when a GUI-only task needs a
-human relay. Check `.gemini/antigravity/handoff/inbox/` for `*-plan.md` files
-with `status: pending` in the frontmatter — these are tasks Claude Code
-delegated to you. Full protocol: `.gemini/antigravity/handoff/README.md`.
+The Antigravity CLI route was retired on 2026-12-03; `tools/antigravity_delegate.py` was removed,
+so no command line drives Antigravity any more. The GUI handoff channel under
+`.gemini/antigravity/handoff/` remains: it is how a GUI-only task reaches a human
+relay. Check `.gemini/antigravity/handoff/inbox/` for `*-plan.md` files with
+`status: pending` in the frontmatter — these are tasks the orchestrator delegated to
+you. Full protocol: `.gemini/antigravity/handoff/README.md`.
 
 ### Authentication and quota
 

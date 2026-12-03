@@ -38,7 +38,6 @@ PROBE = ROOT / ".solocode" / "free_arm" / "models.json"
 LAST_WRITE = ROOT / ".solocode" / "last-write.json"
 TOOL_FOR = {
     "deepseek": "tools/opencode_delegate.py",
-    "gemini": "tools/antigravity_delegate.py",
 }
 
 
@@ -79,8 +78,6 @@ def enabled_arms(spec, project, env, fleet) -> list:
     arms = []
     if (ROOT / "tools" / "opencode_delegate.py").exists():
         arms.append("deepseek")
-    if (ROOT / "tools" / "antigravity_delegate.py").exists():
-        arms.append("gemini")
     if env.get("FREEMODEL_API"):
         arms += [
             f
@@ -185,9 +182,9 @@ def known_model_ids(family_key: str) -> set[str]:
 def model_exists_for_lane(family_key: str, model: str | None) -> bool:
     """True when `model` is both on `family_key`'s lane and in its catalogue.
 
-    A lane check alone lets `gemini-4-hydrogen-unknown` through: it starts with
-    `gemini-` and resolves nowhere. Measured 2026-11-30, a hand-written fleet
-    planned `antigravity_delegate.py ... --model gemini-4-hydrogen-unknown`.
+    A lane check alone lets `claude-opus-5-unknown` through: it starts with
+    `claude-` and resolves nowhere. Measured 2026-11-30, a hand-written fleet
+    planned `free_delegate.py --platform claude ... --model claude-opus-5-unknown`.
     A family with no catalogue of its own (a project-defined arm) is not checked.
     """
     if not model or not model_matches_lane(family_key, model):
@@ -203,10 +200,11 @@ def model_matches_lane(family_key: str, model: str | None) -> bool:
     """True when `model` belongs to `family_key`'s lane.
 
     Measured 2026-11-29: a project override could set
-    `{"models": {"gemini": {"review": "opencode-go/deepseek-v4.1-flash"}}}`, and
-    `plan()` printed `antigravity_delegate.py ... --model
+    `{"models": {"claude": {"review": "opencode-go/deepseek-v4.1-flash"}}}`, and
+    `plan()` printed `free_delegate.py --platform claude ... --model
     opencode-go/deepseek-v4.1-flash` -- one CLI asked to run another lane's model.
-    Antigravity serves Gemini only; DeepSeek never travels through it.
+    FreeModel's claude platform serves Claude ids only; DeepSeek never travels
+    through it.
     """
     if not model:
         return False

@@ -144,23 +144,23 @@ def test_an_arm_with_no_model_is_skipped():
 def test_an_invented_model_on_the_right_lane_is_skipped(capsys):
     """A lane prefix is not an existence proof.
 
-    Measured 2026-11-30: `gemini-4-hydrogen-unknown` starts with `gemini-`, so the
-    lane check passed and the plan emitted `--model gemini-4-hydrogen-unknown`.
+    Measured 2026-11-30: `claude-opus-5-unknown` starts with `claude-`, so the
+    lane check passed and the plan emitted `--model claude-opus-5-unknown`.
     """
     fleet = {
         "families": {
-            "gemini": {
+            "claude": {
                 "command": "x",
-                "models": {"review": "gemini-4-hydrogen-unknown"},
+                "models": {"review": "claude-opus-5-unknown"},
             }
         }
     }
     decision = dispatch.plan(
-        "review the auth change", ["gemini"], fleet, {}, {}, "auto", None
+        "review the auth change", ["claude"], fleet, {}, {}, "auto", None
     )
     assert decision["family"] is None
     assert decision["command"] is None
-    assert "gemini:no-model-for-review" in decision["skipped"]
+    assert "claude:no-model-for-review" in decision["skipped"]
     assert "is not a known model" in capsys.readouterr().err
 
 
@@ -172,31 +172,31 @@ def test_an_empty_family_default_is_not_planned():
     """
     fleet = {
         "families": {
-            "gemini": {"command": "x --model {model}", "models": {"review": ""}}
+            "claude": {"command": "x --model {model}", "models": {"review": ""}}
         }
     }
     decision = dispatch.plan(
-        "review the auth change", ["gemini"], fleet, {}, {}, "auto", None
+        "review the auth change", ["claude"], fleet, {}, {}, "auto", None
     )
     assert decision["family"] is None
     assert decision["command"] is None
-    assert "gemini:no-model-for-review" in decision["skipped"]
+    assert "claude:no-model-for-review" in decision["skipped"]
 
 
 def test_an_invented_model_in_a_project_override_is_refused(capsys):
     """The override path needs the catalogue check too, not only the lane check.
 
-    A lane prefix passes `gemini-4-hydrogen-unknown`, so without the membership
+    A lane prefix passes `claude-opus-5-unknown`, so without the membership
     check the override would be honoured and the wrapper would receive a model
     that does not exist.
     """
     fleet = json.loads(FLEET.read_text(encoding="utf-8"))
-    project = {"models": {"gemini": {"review": "gemini-4-hydrogen-unknown"}}}
+    project = {"models": {"claude": {"review": "claude-opus-5-unknown"}}}
     decision = dispatch.plan(
-        "review the auth change", ["gemini"], fleet, project, {}, "auto", None
+        "review the auth change", ["claude"], fleet, project, {}, "auto", None
     )
-    assert decision["model"] == fleet["families"]["gemini"]["models"]["review"]
-    assert "ignored models.gemini.review='gemini-4-hydrogen-unknown'" in (
+    assert decision["model"] == fleet["families"]["claude"]["models"]["review"]
+    assert "ignored models.claude.review='claude-opus-5-unknown'" in (
         capsys.readouterr().err
     )
 
@@ -299,7 +299,7 @@ def test_every_fleet_model_id_exists_for_its_cli():
     """An id that resolves nowhere is a plan the wrapper cannot run.
 
     Covers `models` and `cost`: measured 2026-11-29, a `cost` entry of
-    `gemini-4-hydrogen-unknown` passed every test because the cost map was only
+    `claude-opus-5-unknown` passed every test because the cost map was only
     lane-checked, never compared with a catalogue.
     """
     fleet = json.loads(FLEET.read_text(encoding="utf-8"))["families"]
@@ -356,37 +356,36 @@ def test_every_catalogued_model_declares_a_tier_and_a_price():
 
 # ── A plan must not ask one CLI to run another lane's model ───────────────
 # Measured 2026-11-29 before the fix: a project override set
-# models.gemini.review to a DeepSeek id, and plan() printed
-# `antigravity_delegate.py ... --model opencode-go/deepseek-v4.1-flash`.
-# Antigravity serves Gemini only, so that command cannot work.
+# models.claude.review to a DeepSeek id, and plan() printed
+# `free_delegate.py --platform claude ... --model opencode-go/deepseek-v4.1-flash`.
+# FreeModel's claude platform serves Claude ids only, so that command cannot work.
 
 
 def test_a_cross_lane_override_is_refused_and_the_default_is_used(capsys):
     fleet = json.loads(FLEET.read_text(encoding="utf-8"))
-    project = {"models": {"gemini": {"review": "opencode-go/deepseek-v4.1-flash"}}}
+    project = {"models": {"claude": {"review": "opencode-go/deepseek-v4.1-flash"}}}
     decision = dispatch.plan(
-        "review the auth change", ["gemini"], fleet, project, {}, "auto", None, "tools"
+        "review the auth change", ["claude"], fleet, project, {}, "auto", None, "tools"
     )
-    assert decision["model"] == fleet["families"]["gemini"]["models"]["review"]
-    assert "not a known model on the gemini lane" in capsys.readouterr().err
+    assert decision["model"] == fleet["families"]["claude"]["models"]["review"]
+    assert "not a known model on the claude lane" in capsys.readouterr().err
 
 
 def test_a_same_lane_override_is_honoured():
     fleet = json.loads(FLEET.read_text(encoding="utf-8"))
-    project = {"models": {"gemini": {"review": "gemini-4-hydrogen-medium"}}}
+    project = {"models": {"claude": {"review": "claude-sonnet-5-5"}}}
     decision = dispatch.plan(
-        "review the auth change", ["gemini"], fleet, project, {}, "auto", None, "tools"
+        "review the auth change", ["claude"], fleet, project, {}, "auto", None, "tools"
     )
-    assert decision["model"] == "gemini-4-hydrogen-medium"
+    assert decision["model"] == "claude-sonnet-5-5"
 
 
 def test_model_matches_lane_accepts_every_family_namespace():
     """`gpt-6-astra` stands in for the 6.2 ids, which the gateway answers as gpt-6-sol."""
     assert dispatch.model_matches_lane("deepseek", "opencode-go/deepseek-v4.1-flash")
-    assert dispatch.model_matches_lane("gemini", "gemini-4-hydrogen-high")
-    assert dispatch.model_matches_lane("claude", "claude-sonnet-5-5")
+    assert dispatch.model_matches_lane("claude", "claude-opus-5-5")
     assert dispatch.model_matches_lane("chatgpt", "gpt-6-astra")
-    assert not dispatch.model_matches_lane("gemini", "opencode-go/deepseek-v4.1-flash")
+    assert not dispatch.model_matches_lane("claude", "opencode-go/deepseek-v4.1-flash")
     assert not dispatch.model_matches_lane("claude", "gpt-6-astra")
     assert not dispatch.model_matches_lane("chatgpt", "claude-opus-5-5")
 

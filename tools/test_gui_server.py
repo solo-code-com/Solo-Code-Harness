@@ -72,32 +72,19 @@ def test_known_models_builds_flat_refs():
 def test_workers_ready_requires_cli_and_wrapper(tmp_path, monkeypatch):
     mod = _load()
     (tmp_path / "tools").mkdir()
-    (tmp_path / "tools" / "antigravity_delegate.py").write_text("", encoding="utf-8")
+    (tmp_path / "tools" / "opencode_delegate.py").write_text("", encoding="utf-8")
     monkeypatch.setattr(
-        mod.shutil, "which", lambda name: f"/usr/bin/{name}" if name == "agy" else None
+        mod.shutil,
+        "which",
+        lambda name: f"/usr/bin/{name}" if name == "opencode" else None,
     )
     by_id = {w["id"]: w for w in mod.workers(tmp_path)}
-    assert by_id["gemini"]["ready"] is True
-    assert by_id["opencode"]["ready"] is False  # CLI present? no -> not ready
+    assert by_id["opencode"]["ready"] is True
+    assert by_id["kilo"]["ready"] is False  # CLI present? no -> not ready
     assert all(w["note"] is None for w in by_id.values())  # no worker is 'pending'
 
 
 # ── argv builder / validation (the security-relevant part) ───────────────────
-
-
-def test_build_argv_gemini_with_tools():
-    mod = _load()
-    argv = mod.build_argv(
-        "gemini", "do x", "gemini-3.8-flash-medium", {"allow_tools": True}
-    )
-    assert argv == [
-        sys.executable,
-        "tools/antigravity_delegate.py",
-        "do x",
-        "--model",
-        "gemini-3.8-flash-medium",
-        "--allow-tools",
-    ]
 
 
 def test_build_argv_opencode_free():
@@ -134,14 +121,14 @@ def test_build_argv_rejects_unknown_worker():
 
 def test_validate_run_accepts_and_rejects():
     mod = _load()
-    for worker in ("gemini", "opencode", "kilo", "dsh"):
+    for worker in ("opencode", "kilo", "dsh"):
         mod.validate_run(worker, "x", None, set())
-    mod.validate_run("gemini", "x", "prov/key", {"prov/key"})
+    mod.validate_run("opencode", "x", "prov/key", {"prov/key"})
     for args in (
         ("bogus", "x", None, set()),
         ("opencode", "   ", None, set()),
         ("opencode", "x" * 25_000, None, set()),
-        ("gemini", "x", "prov/nope", {"prov/key"}),
+        ("opencode", "x", "prov/nope", {"prov/key"}),
     ):
         with pytest.raises(ValueError):
             mod.validate_run(*args)

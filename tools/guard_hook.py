@@ -4,7 +4,7 @@ solocode-guard -- the PreToolUse safety gate.
 
 The rules live in tools/guard_rules.py so a delegation wrapper can reuse them
 without running this hook. Callers: tools/opencode_delegate.py and
-tools/antigravity_delegate.py run match_prompt() before they spawn a worker,
+tools/kilo_cli_delegate.py run match_prompt() before they spawn a worker,
 and .kilo/hooks/pre-tool-use/gate-guard.js carries the same rule table for the
 interactive Kilo session. Stdlib-only Python (no jq/bash) for Windows.
 

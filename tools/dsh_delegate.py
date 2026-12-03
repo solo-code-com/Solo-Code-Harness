@@ -12,9 +12,10 @@ loads `DEEPSEEK_API_KEY` from the project `.env`, runs the task from source with
 real run needs that checkout, `pnpm` on PATH, and one `pnpm build` in it.
 
 This wrapper injects NO guardrail prompt, takes no directory lock, and runs no
-post-run scope audit -- unlike `antigravity_delegate.py`. Whatever the task can
-write, it writes: containment comes from the dsh profile it launches, not from
-this file. Pass a read-only profile if you need read-only.
+post-run scope audit -- unlike `free_delegate.py`, which takes a directory lock
+and audits the tree after the run. Whatever the task can write, it writes:
+containment comes from the dsh profile it launches, not from this file. Pass a
+read-only profile if you need read-only.
 
 UNVERIFIED: dsh has not been installed or built on this machine beyond checking
 that its prerequisites (Node >= 22.19, pnpm) are satisfied, so this wrapper's

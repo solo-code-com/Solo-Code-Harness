@@ -16,7 +16,7 @@ runtime, silently.
 | Model | Lane | Wrapper | Vendor |
 |---|---|---|---|
 | DeepSeek | OpenCode CLI | `tools/opencode_delegate.py` | `opencode-go` |
-| Gemini | Antigravity CLI | `tools/antigravity_delegate.py` | Google Antigravity (an IDE; Gemini only) |
+| Gemini | Antigravity CLI — retired 2026-12-03 | `tools/review_pack.py --single-shot` writes the review prompt; no CLI wrapper | Google Antigravity (an IDE; GUI handoff only) |
 | ChatGPT | Codex CLI | `tools/free_delegate.py --platform chatgpt` | FreeModel |
 | Claude | Claude Code CLI | `tools/free_delegate.py --platform claude` | FreeModel |
 

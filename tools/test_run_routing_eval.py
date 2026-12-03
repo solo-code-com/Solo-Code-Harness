@@ -128,3 +128,12 @@ def test_the_shipped_dataset_loads_and_runs(capsys):
     assert code == 0
     assert "router evidence: rules:v2" in out
     assert "accuracy" in out.splitlines()[-1]
+
+
+def test_no_row_expects_a_retired_worker():
+    rows = run_routing_eval.load_dataset(run_routing_eval.DEFAULT_DATASET)
+
+    retired = [row["id"] for row in rows if row["expected_worker"] == "cli:antigravity"]
+
+    assert retired == []
+    assert {row["expected_worker"] for row in rows} <= run_routing_eval.DECLARED_WORKERS

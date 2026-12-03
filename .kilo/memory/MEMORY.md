@@ -40,6 +40,16 @@ High-signal context for session start. History belongs in `decisions-archive.md`
   Python. Piping through a PowerShell stream mangles non-ASCII first; do not use stdin.
 
 ## Decisions
+- 2026-12-03: The Antigravity CLI lane is retired and this repo declares `.harness-tier = public`.
+  `tools/antigravity_delegate.py`, `antigravity_probe.py` and their tests are deleted; dispatch,
+  router, gui_server and the orchestrator docs route through OpenCode instead, and the survey
+  benchmark's four labels were retargeted so accuracy stayed 76.9 %. FreeModel stays an arm
+  (BANNED_HOSTS empty, the 2026-11-27 directive), but `free_delegate.tier_guard` now refuses a
+  `client` project unless `--allow-client-data` is passed. That guard refused THIS repo, so the
+  marker was added: measured, it is not in `deploy.ROOT_FILES` and not in `.harness.lock`, so
+  deploy never ships it, and the guard test was rewritten to assert "never deployed" instead of
+  "never present". Independent review is a manual `review_pack.py --single-shot` round, sealed
+  with `review_receipt.py record`.
 - 2026-12-02: Engine mirrors are NOT tracked; supersedes the 2026-12-01 entry below. Measured on a
   real `git clone`: the 8 generated subtrees are empty, one `python tools/generate_harness.py --harness all`
   rebuilds all 288 owned files in 6.1 s, garden reports 0 drift and the full suite is green

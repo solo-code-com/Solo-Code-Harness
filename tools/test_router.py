@@ -517,11 +517,11 @@ def test_jev_route_split_within_group_is_accepted(monkeypatch):
             "answers": {
                 "worker": {
                     "type": "choice",
-                    "choice": "cli:antigravity",
+                    "choice": "cli:opencode",
                     "confidence": 0.55,
                     "probabilities": {
-                        "cli:antigravity": 0.55,
-                        "subagent:explore": 0.30,
+                        "cli:opencode": 0.55,
+                        "cli:kilo": 0.30,
                     },
                 },
                 "safe": {"type": "noul", "noul": 0.10},
@@ -532,7 +532,7 @@ def test_jev_route_split_within_group_is_accepted(monkeypatch):
 
     decision = router.jev_route(CASES["simple_edit"])
 
-    assert decision["worker"] == "cli:antigravity"
+    assert decision["worker"] == "cli:opencode"
     assert decision["brain"] == "jev"
     assert decision["jev_note"] == "accepted"
     assert "0.55" in decision["reason"]
@@ -545,11 +545,11 @@ def test_jev_route_split_within_group_below_threshold_is_rejected(monkeypatch):
             "answers": {
                 "worker": {
                     "type": "choice",
-                    "choice": "cli:antigravity",
+                    "choice": "cli:opencode",
                     "confidence": 0.30,
                     "probabilities": {
-                        "cli:antigravity": 0.30,
-                        "subagent:explore": 0.20,
+                        "cli:opencode": 0.30,
+                        "cli:kilo": 0.20,
                     },
                 },
                 "safe": {"type": "noul", "noul": 0.10},
@@ -892,11 +892,11 @@ def test_decide_route_split_within_group_is_accepted(monkeypatch):
         lambda *_args, **_kwargs: {
             "worker": {
                 "type": "choice",
-                "choice": "cli:antigravity",
+                "choice": "cli:opencode",
                 "confidence": 0.40,
                 "probabilities": {
-                    "cli:antigravity": 0.40,
-                    "subagent:explore": 0.25,
+                    "cli:opencode": 0.40,
+                    "cli:kilo": 0.25,
                 },
             },
             "safe": {"type": "noul", "noul": 0.10},
@@ -905,7 +905,7 @@ def test_decide_route_split_within_group_is_accepted(monkeypatch):
 
     decision = router.decide_route(CASES["simple_edit"])
 
-    assert decision["worker"] == "cli:antigravity"
+    assert decision["worker"] == "cli:opencode"
     assert decision["brain"] == "gemini"
     assert decision["jev_note"] == "accepted"
     assert "jev" not in decision

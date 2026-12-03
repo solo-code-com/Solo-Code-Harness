@@ -104,10 +104,9 @@ def test_a_missing_jev_router_falls_to_the_declared_brain(monkeypatch):
 
 # ── Lane guard: this file feeds OpenCode agents only ─────────────────────
 #
-# Four model lanes exist, each with its own transport:
+# Three model lanes exist, each with its own transport:
 #
 #   deepseek  -> tools/opencode_delegate.py   -> opencode-go provider
-#   gemini    -> tools/antigravity_delegate.py -> Antigravity CLI
 #   claude    -> tools/free_delegate.py        -> FreeModel -> claude CLI
 #   chatgpt   -> tools/free_delegate.py        -> FreeModel -> codex CLI
 #

@@ -5,8 +5,9 @@ FreeModel arm wrapper - unit tests
 Network-free coverage for the parts of tools/free_delegate.py that decide what
 runs and whether a run is trustworthy: binary resolution past a Windows .cmd
 shim, argv construction for both CLIs, output parsing (zero-width watermark,
-Codex log noise), failure classification, the model chain, the scope fence, and
-the fail-closed refusal of a fence the snapshot cannot see.
+Codex log noise), failure classification, the model chain, the scope fence, the
+fail-closed refusal of a fence the snapshot cannot see, and the tier gate that
+keeps a client-tier brief off FreeModel.
 
 Usage:
     python -m pytest tools/test_free_delegate.py -v
@@ -178,6 +179,7 @@ def test_enforce_scope_fails_closed_without_snapshot(monkeypatch, tmp_path, caps
             "--directory",
             ".",
             "--enforce-scope",
+            "--allow-client-data",
         ]
     )
     assert rc == 4
@@ -350,6 +352,7 @@ def test_ignored_fence_is_refused(tmp_path, monkeypatch, capsys):
             ".solocode/fence",
             "--write",
             "--enforce-scope",
+            "--allow-client-data",
         ]
     )
     assert rc == 2
@@ -423,7 +426,16 @@ def test_bounded_evidence_keeps_the_tail():
 
 
 def _delegate_args(**overrides):
-    argv = ["brief", "--platform", "claude", "--model", "m", "--directory", "."]
+    argv = [
+        "brief",
+        "--platform",
+        "claude",
+        "--model",
+        "m",
+        "--directory",
+        ".",
+        "--allow-client-data",
+    ]
     args = fd.build_parser().parse_args(argv)
     for key, value in overrides.items():
         setattr(args, key, value)
@@ -643,7 +655,15 @@ def _captured_argv(monkeypatch):
 
 def _handoff_args():
     return fd.build_parser().parse_args(
-        ["brief", "--platform", "chatgpt", "--model", "m", "--handoff"]
+        [
+            "brief",
+            "--platform",
+            "chatgpt",
+            "--model",
+            "m",
+            "--allow-client-data",
+            "--handoff",
+        ]
     )
 
 
@@ -664,3 +684,84 @@ def test_handoff_stale_pack_keeps_the_bare_brief(tmp_path, monkeypatch):
     assert fd.delegate(_handoff_args()) == 0
     assert not any(a.startswith("<handoff") for a in captured[0])
     assert "brief" in captured[0]
+
+
+def _fake_gate(tier, reason=""):
+    return type(
+        "M",
+        (),
+        {
+            "resolve_tier": lambda _directory: tier,
+            "refusal_for_project": lambda _directory: reason,
+        },
+    )
+
+
+def test_tier_guard_refuses_client_tier_without_override(tmp_path):
+    """A missing .harness-tier resolves to client, so the brief must not go out."""
+    refusal = fd.tier_guard(tmp_path)
+    assert refusal is not None
+    assert "tier='client'" in refusal
+    assert "--allow-client-data" in refusal
+
+
+def test_tier_guard_allows_the_client_tier_with_the_override(tmp_path):
+    assert fd.tier_guard(tmp_path, allow_client_data=True) is None
+
+
+def test_tier_guard_allows_a_public_project(tmp_path):
+    (tmp_path / ".harness-tier").write_text("public\n", encoding="utf-8")
+    assert fd.tier_guard(tmp_path) is None
+
+
+def test_tier_guard_blocks_an_unknown_tier(tmp_path, monkeypatch):
+    """A whitelist refuses a tier this code has never heard of."""
+    monkeypatch.setattr(fd, "_load_sibling", lambda name: _fake_gate("private"))
+    refusal = fd.tier_guard(tmp_path)
+    assert isinstance(refusal, str)
+    assert "'private'" in refusal
+
+
+def test_tier_guard_blocks_a_none_tier(tmp_path, monkeypatch):
+    """A missing resolve_tier result is not a pass either."""
+    monkeypatch.setattr(fd, "_load_sibling", lambda name: _fake_gate(None))
+    refusal = fd.tier_guard(tmp_path)
+    assert isinstance(refusal, str)
+    assert "None" in refusal
+
+
+def test_tier_guard_blocks_when_the_gate_cannot_be_imported(tmp_path, monkeypatch):
+    """An unreadable gate must fail closed: the tier cannot be verified."""
+
+    def missing(_name):
+        raise ImportError("no tier_gate")
+
+    monkeypatch.setattr(fd, "_load_sibling", missing)
+    refusal = fd.tier_guard(tmp_path)
+    assert isinstance(refusal, str)
+    assert "unavailable" in refusal
+
+
+def test_tier_guard_allows_when_the_gate_cannot_be_imported_and_the_flag_is_set(
+    tmp_path, monkeypatch
+):
+    def missing(_name):
+        raise ImportError("no tier_gate")
+
+    monkeypatch.setattr(fd, "_load_sibling", missing)
+    assert fd.tier_guard(tmp_path, allow_client_data=True) is None
+
+
+def test_delegate_refuses_client_tier_before_reading_the_env(
+    tmp_path, monkeypatch, capsys
+):
+    """The refusal costs nothing: no .env is read and nothing reaches stdout."""
+    monkeypatch.setattr(fd, "find_env_file", lambda start: None)
+    args = fd.build_parser().parse_args(
+        ["brief", "--platform", "claude", "--model", "m", "--directory", str(tmp_path)]
+    )
+    # exit 6, not exit 2: the tier gate ran before the missing .env mattered.
+    assert fd.delegate(args) == fd.TIER_EXIT_CODE
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "tier='client'" in captured.err

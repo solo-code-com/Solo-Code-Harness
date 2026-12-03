@@ -46,6 +46,7 @@ ZW = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff"), None)
 LOG = ROOT / ".solocode" / "free_arm" / "runs.jsonl"
 PROVIDER_EXIT_CODE = 3
 SCOPE_EXIT_CODE = 4
+TIER_EXIT_CODE = 6
 OVERLOAD_HINTS = (
     "overloaded",
     "overload",
@@ -266,6 +267,39 @@ def _load_sibling(module_name: str):
     return __import__(module_name)
 
 
+def tier_guard(directory: str | Path, *, allow_client_data: bool = False) -> str | None:
+    """Why this run may not reach FreeModel, or None when it may.
+
+    FreeModel is an anonymous gateway, so the rule is a whitelist: only a `public`
+    project may reach it, or any project when the caller passes `--allow-client-data`.
+    Every other tier is refused - including a tier this code has never heard of, and
+    a missing marker, which resolves to `client` - because a blacklist would let an
+    unexpected value through. The cost of a leak is not recoverable by a retry.
+    """
+    try:
+        module = _load_sibling("tier_gate")
+    except Exception:  # noqa: BLE001 - an unreadable gate must not silently allow a run
+        if allow_client_data:
+            return None
+        return (
+            "tier gate unavailable, so the data tier cannot be verified; refusing to send this "
+            "brief to FreeModel. Pass --allow-client-data only when the operator has approved "
+            "sending this project's code to an anonymous gateway."
+        )
+    tier = module.resolve_tier(directory)
+    if allow_client_data:
+        return None
+    if tier == "public":
+        return None
+    reason = module.refusal_for_project(directory)
+    suffix = f" ({reason})" if reason else ""
+    return (
+        f"tier={tier!r}; refusing to send this brief to FreeModel{suffix}. "
+        "Only a `public` project may reach an anonymous gateway. Pass --allow-client-data "
+        "when the operator has approved sending this project's code out."
+    )
+
+
 def snapshot_root():
     """Hash the whole repository, or None when it cannot be read.
 
@@ -459,6 +493,17 @@ def log_run(entry: dict) -> None:
 
 
 def delegate(args: argparse.Namespace) -> int:
+    # The tier gate runs before anything is read or spawned, so a refusal costs
+    # nothing and puts no brief on the wire.
+    refusal = tier_guard(args.directory, allow_client_data=args.allow_client_data)
+    if refusal:
+        _stderr(f"free_delegate: {refusal}")
+        return TIER_EXIT_CODE
+    if args.allow_client_data and tier_guard(args.directory) is not None:
+        # Say it only when the bypass actually mattered (the gate would have refused).
+        _stderr(
+            "free_delegate: --allow-client-data given; tier gate bypassed for this run"
+        )
     start = Path.cwd()
     env_file = find_env_file(start)
     if env_file is None:
@@ -784,6 +829,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--retries", type=int, default=1, help="Extra attempts per model on overload"
     )
     parser.add_argument("--binary", help="Explicit path to the claude/codex executable")
+    parser.add_argument(
+        "--allow-client-data",
+        action="store_true",
+        help="Permit sending a tier=client project's code to FreeModel (operator approval)",
+    )
     parser.add_argument(
         "--json", action="store_true", help="Print a JSON envelope instead of raw text"
     )

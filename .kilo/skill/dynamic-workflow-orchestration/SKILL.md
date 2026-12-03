@@ -147,6 +147,6 @@ must be structured, or when the work needs independent reviewers.
 **Write an inline script** for a one-off task that will not recur, even a small
 one: fewer files to keep in step.
 
-**Use CLI delegation** (`tools/antigravity_delegate.py`,
-`tools/opencode_delegate.py`) when you need a different model, when the work
+**Use CLI delegation** (`tools/opencode_delegate.py`,
+`tools/free_delegate.py`) when you need a different model, when the work
 exceeds Claude's context, or for UI verification.

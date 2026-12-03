@@ -6,12 +6,12 @@ a session. It describes what exists and adds no rules. For rules see `AGENTS.md`
 
 ## 1. What runs this, and who may write
 
-Four lanes, each carrying exactly one vendor (`AGENTS.md` has the table):
+Three lanes, each carrying exactly one vendor (`AGENTS.md` has the table):
 
 | Lane | Model | Reached through | What |
 |---|---|---|---|
 | Orchestrator + deep code | DeepSeek | `tools/opencode_delegate.py` (OpenCode CLI) | holds the context, splits the task, implements the brief |
-| Quick work + review | Gemini | `tools/antigravity_delegate.py` (Antigravity CLI) | lookups, read-heavy passes, the first review |
+| Quick work + review | DeepSeek | `tools/opencode_delegate.py` (OpenCode CLI) | lookups, read-heavy passes, the first review |
 | Second review | ChatGPT | `tools/free_delegate.py --platform chatgpt` (codex CLI) | a review from outside the DeepSeek/Gemini pair |
 | Escalation | Claude | `tools/free_delegate.py --platform claude` (claude CLI) | breaks a tie the other two cannot |
 
@@ -27,7 +27,7 @@ a wide change records that pass as a receipt.
 
 A worker is either an API call or a CLI. `tools/model_api.py` speaks a provider's chat
 API directly with a fenced tool loop. `tools/opencode_delegate.py`,
-`tools/kilo_cli_delegate.py`, `tools/antigravity_delegate.py` and `tools/dsh_delegate.py`
+`tools/kilo_cli_delegate.py` and `tools/dsh_delegate.py`
 each drive a CLI.
 
 ## 2. Where the source lives and what is generated from it

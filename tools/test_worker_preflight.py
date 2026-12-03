@@ -26,7 +26,7 @@ def _which(name: str) -> str | None:
 
 @pytest.fixture
 def all_ready(monkeypatch):
-    """Seven ready workers with every external dependency replaced."""
+    """Six ready workers with every external dependency replaced."""
     monkeypatch.setattr(
         preflight.opencode_delegate,
         "find_opencode_binary",
@@ -38,9 +38,7 @@ def all_ready(monkeypatch):
     monkeypatch.setattr(
         preflight.kilo_server_manager, "health_check", lambda *a, **k: True
     )
-    monkeypatch.setattr(
-        preflight.antigravity_delegate, "find_agy_binary", lambda: "/fake/agy"
-    )
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "token")
     monkeypatch.setattr(
         preflight.dsh_delegate, "find_dsh_dir", lambda explicit=None: Path("/fake/dsh")
     )
@@ -264,9 +262,8 @@ def test_check_kilo_reports_a_missing_binary(monkeypatch):
 
 
 def test_check_antigravity_falls_back_to_a_live_ide_session(monkeypatch, tmp_path):
-    """The GUI orchestrator ships no `agy` binary; its session environment is
+    """The retired CLI leaves no `agy` binary; the IDE session environment is
     the evidence that it is usable."""
-    monkeypatch.setattr(preflight.antigravity_delegate, "find_agy_binary", lambda: None)
     monkeypatch.setattr(preflight.Path, "home", staticmethod(lambda: tmp_path / "h"))
     monkeypatch.delenv("ANTIGRAVITY_SOURCE_METADATA", raising=False)
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "token")
@@ -278,9 +275,8 @@ def test_check_antigravity_falls_back_to_a_live_ide_session(monkeypatch, tmp_pat
     assert row["verdict"] == "ready"
 
 
-def test_check_antigravity_reports_a_missing_binary(monkeypatch, tmp_path):
-    """No `agy`, no IDE environment, no IDE state directory: unusable."""
-    monkeypatch.setattr(preflight.antigravity_delegate, "find_agy_binary", lambda: None)
+def test_check_antigravity_reports_a_retired_wrapper(monkeypatch, tmp_path):
+    """No IDE environment and no IDE state directory: the wrapper is gone."""
     monkeypatch.setattr(preflight.Path, "home", staticmethod(lambda: tmp_path / "h"))
     monkeypatch.delenv("ANTIGRAVITY_SOURCE_METADATA", raising=False)
     monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
@@ -288,7 +284,7 @@ def test_check_antigravity_reports_a_missing_binary(monkeypatch, tmp_path):
     row = preflight.check_antigravity()
 
     assert row["found"] is False
-    assert row["state"] == "binary not found"
+    assert row["state"] == "no CLI wrapper (retired)"
     assert row["verdict"] == "unusable"
 
 

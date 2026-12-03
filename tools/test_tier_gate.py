@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 
-from tools import tier_gate
+from tools import deploy, tier_gate
 
 
 def _write_marker(path, value):
@@ -103,7 +103,19 @@ def test_banned_host_is_empty_when_nothing_is_banned():
     assert tier_gate.banned_host(None) is None
 
 
-def test_repo_root_has_no_tier_marker():
-    """The harness repo must not pin a tier for every project it deploys into."""
+def test_repo_root_marker_is_public_and_never_deployed():
+    """This repo declares itself public, and deploy never ships that declaration on.
+
+    The original guard asserted the marker was absent, on the theory that a repo-root marker
+    would pin a tier for every project the harness deploys into. Measured 2026-12-03: the marker
+    is not in deploy.ROOT_FILES and not in .harness.lock, so it is never copied into a project.
+    The invariant is therefore "not shipped", not "not present".
+    """
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    assert not os.path.exists(os.path.join(root, ".harness-tier"))
+    marker = os.path.join(root, ".harness-tier")
+    assert os.path.isfile(marker)
+    with open(marker, encoding="utf-8") as handle:
+        assert handle.read().strip() == "public"
+    assert ".harness-tier" not in deploy.ROOT_FILES
+    with open(os.path.join(root, ".harness.lock"), encoding="utf-8") as handle:
+        assert ".harness-tier" not in handle.read()

@@ -5,7 +5,7 @@ Why: a review round cost the reviewer most of its time re-discovering what the
 author already knew. It ran the suite, re-read whole files, and produced findings
 whose "proof" the author then had to re-verify by hand. Measured 2026-12-02: one
 round took 168-309 s for a diff of 138 KB, and a single diff exceeded
-`antigravity_delegate.MAX_PROMPT_CHARS` (30 000) by 6.8x, so the raw diff could
+`opencode_delegate.MAX_PROMPT_CHARS` (30 000) by 6.8x, so the raw diff could
 not be sent at all.
 
 This tool writes ONE brief that carries the evidence that already exists:
