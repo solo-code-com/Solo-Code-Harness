@@ -19,6 +19,46 @@ import subprocess
 import sys
 from pathlib import Path
 
+MIRROR_PROGRAM = (
+    "import sys; from pathlib import Path\n"
+    "root = Path({root})\n"
+    "sys.path.insert(0, str(root))\n"
+    "from tools import generate_harness\n"
+    "sys.exit(generate_harness.ensure_mirrors_if_stale(root))\n"
+)
+
+
+def ensure_mirrors(project_path: Path) -> None:
+    """Materialise the generated mirrors before any gate reads them.
+
+    The mirror trees are build output and .gitignore keeps them out of the index, so a
+    fresh clone or `git worktree add` has none. Every test builds its own fixtures and
+    passes without them, but a gate that reads a mirror does not - and the checklist is
+    the first thing a contributor runs.
+
+    This runs as a subprocess for the same reason the fingerprint check does: the
+    checklist lives in `.github/scripts/`, where neither the repository root nor `tools`
+    is on `sys.path`. It is best-effort by design - a repair that fails must not fail
+    the checklist, because the gate that needed the mirror will report the drift with
+    its own message and its own evidence.
+
+    Skipped when the project carries no `.kilo/`: that is a deployed target, where the
+    mirrors are tracked and there is no generator to run.
+    """
+    if not (project_path / ".kilo").is_dir():
+        return
+    program = MIRROR_PROGRAM.format(root=repr(str(project_path)))
+    subprocess.run(  # noqa: S603 - fixed argv, no shell
+        [sys.executable, "-c", program],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+        check=False,
+        cwd=project_path,
+    )
+
 
 class Colors:
     HEADER = "\033[95m"
@@ -419,6 +459,8 @@ def main():
     if not project_path.exists():
         print_error(f"Project path does not exist: {project_path}")
         sys.exit(1)
+
+    ensure_mirrors(project_path)
 
     print_header("SOLO-CODE CHECKLIST")
     print(f"Project: {project_path}")

@@ -19,6 +19,8 @@ import io
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 CHECKLIST = ROOT / ".github" / "scripts" / "checklist.py"
 
@@ -563,3 +565,43 @@ def test_full_and_affected_are_mutually_exclusive():
 
     assert parser.parse_args(["."]).full is False
     assert parser.parse_args([".", "--full"]).full is True
+
+
+def test_ensure_mirrors_is_skipped_when_the_project_has_no_kilo(
+    tmp_path, monkeypatch
+) -> None:
+    """A deployed target tracks its mirrors and has no generator to run."""
+    module = _load_checklist()
+    monkeypatch.setattr(
+        module.subprocess,
+        "run",
+        lambda *a, **k: pytest.fail("must not run the generator without .kilo/"),
+    )
+
+    assert module.ensure_mirrors(tmp_path) is None
+
+
+def test_ensure_mirrors_runs_the_generator_for_this_repository(
+    tmp_path, monkeypatch
+) -> None:
+    """A checkout with .kilo/ gets the repair, in a subprocess with its own sys.path."""
+    module = _load_checklist()
+    (tmp_path / ".kilo").mkdir()
+    seen: dict = {}
+
+    class _Result:
+        returncode = 0
+
+    def fake_run(argv, **kwargs):
+        seen["argv"] = argv
+        seen["cwd"] = kwargs.get("cwd")
+        return _Result()
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    module.ensure_mirrors(tmp_path)
+
+    assert seen["cwd"] == tmp_path
+    program = seen["argv"][2]
+    assert "ensure_mirrors_if_stale" in program
+    # The path is embedded via repr(), so Windows backslashes arrive escaped.
+    assert repr(str(tmp_path)) in program

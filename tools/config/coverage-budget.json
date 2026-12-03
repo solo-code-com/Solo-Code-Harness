@@ -128,6 +128,7 @@
       "tools/gui_server.py": 81.17,
       "tools/harness_config.py": 94.42,
       "tools/harness_fingerprint.py": 86.73,
+      "tools/hook_runner.py": 89.93,
       "tools/jev_decide.py": 74.27,
       "tools/kilo_cli_delegate.py": 96.27,
       "tools/kilo_server_manager.py": 90.95,
