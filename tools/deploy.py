@@ -286,6 +286,35 @@ DIRS_OPENCODE = [
     "tools",
 ]
 
+# `--profile governance-only` ships this exact file list instead of the engine
+# trees. It is the import closure of the gate facade (`tools/gov_gate.py`) plus
+# the checklist it shells out to, and nothing else: no agent, skill, hook or
+# rulebook. `tools/gov_gate.py` resolves the checklist as
+# `ROOT/.github/scripts/checklist.py` where ROOT is its own grandparent, so the
+# relative layout below is what it expects at the target — a flat copy would
+# resolve to nothing. Order is irrelevant; the deploy reports in this order.
+GOVERNANCE_PROFILE_FILES: tuple[str, ...] = (
+    "tools/__init__.py",
+    "tools/gov_gate.py",
+    "tools/control_paths.py",
+    "tools/protected_state.py",
+    "tools/guard_hook.py",
+    "tools/guard_rules.py",
+    "tools/tier_gate.py",
+    "tools/workspace_snapshot.py",
+    "tools/review_pack.py",
+    "tools/review_check.py",
+    "tools/review_receipt.py",
+    "tools/config/review-policy.json",
+    "tools/config/historical-docs.txt",
+    "tools/validate_schemas.py",
+    ".github/scripts/checklist.py",
+    ".github/scripts/security_scan.py",
+    ".github/scripts/boundary_audit.py",
+    ".github/scripts/check_skips.py",
+    ".pre-commit-config.yaml",
+)
+
 # Patterns to exclude from copy
 EXCLUDE_DIRS = {
     ".pytest_cache",
@@ -524,6 +553,55 @@ markers = [
     ".harness.lock",
     ".solocode",
 {bridge_marker}]
+"""
+
+# The governance-only profile ships no engine tree, so the full lock template is
+# wrong for it: its [boundaries] dirs and root `files` list name agents, skills
+# and rulebooks the target never receives. This template carries the keys the
+# readers actually use -- `[harness] mode` and `content_fingerprint` via
+# `tools/harness_fingerprint.lock_value`, and `[shared_files] paths` via
+# `lock_shared_paths` (tools/garden.py::check_harness_fingerprint). See
+# `_write_governance_lock` for why the full writer is not reused.
+GOVERNANCE_LOCK_TEMPLATE = """# Solo-Code Harness Manifest (governance-only profile)
+# ===========================
+# Ranh giới harness/project cho một bản deploy `--profile governance-only`:
+# chỉ gate + checklist, không có engine nào.
+#
+# MỌI đường dẫn trong [shared_files] là harness. [boundaries] dirs rỗng vì
+# profile này không ship agent, skill, hook hay rulebook nào.
+
+[harness]
+version = "{version}"
+source = "solo-code-io/solo-code-cli"
+generated_at = "{timestamp}"
+mode = "target"
+content_fingerprint = "{content_fingerprint}"
+# sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
+
+[boundaries]
+dirs = []
+
+# Thư mục DÙNG CHUNG — chỉ những đường dẫn trong [shared_files] mới là harness.
+shared_dirs = [
+    ".github",
+    "tools",
+]
+
+[shared_files]
+paths = [
+{shared_files}
+]
+
+# File gốc harness — KHÔNG phải code dự án
+files = [
+{root_files}
+]
+
+# File đánh dấu dành riêng cho harness
+markers = [
+    ".harness.lock",
+    ".solocode",
+]
 """
 
 
@@ -1682,12 +1760,155 @@ def _ensure_mirrors() -> int:
     return rc
 
 
+def _harness_version() -> str:
+    """Version of the harness being deployed, as `pyproject.toml` declares it."""
+    version = "3.6.0"
+    src_pyproject = ROOT / "pyproject.toml"
+    if src_pyproject.is_file():
+        for line in src_pyproject.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped == 'dynamic = ["version"]':
+                continue
+            if stripped.startswith("fallback-version"):
+                version = stripped.split("=", 1)[1].strip().strip('"')
+                break
+    return version
+
+
+def _write_governance_lock(target: Path) -> None:
+    """Write the target's `.harness.lock` for the governance-only profile.
+
+    `_generate_harness_lock` cannot be reused here: it derives `[shared_files]`
+    from `SHARED_DIRS` and always emits the full template, whose `[boundaries]
+    dirs` and root `files` list name engine trees this profile never ships.
+    A lock that declares absent agents and skills is worse than a short one, so
+    this writes the same keys the readers use and says what it shipped:
+
+    * `[harness] mode` and `content_fingerprint` -- read by
+      `tools/harness_fingerprint.lock_value` (garden's fingerprint check);
+    * `[shared_files] paths` -- read by `lock_shared_paths`, hashed with the same
+      `content_fingerprint` the full writer uses.
+    """
+    shared = [
+        rel for rel in GOVERNANCE_PROFILE_FILES if rel.split("/")[0] in SHARED_DIRS
+    ]
+    root_files = [
+        rel for rel in GOVERNANCE_PROFILE_FILES if rel.split("/")[0] not in SHARED_DIRS
+    ]
+    content = GOVERNANCE_LOCK_TEMPLATE.format(
+        version=_harness_version(),
+        timestamp=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        content_fingerprint=harness_content_fingerprint(shared, target),
+        shared_files="\n".join(f'    "{rel}",' for rel in shared),
+        root_files="\n".join(f'    "{rel}",' for rel in root_files),
+    )
+    (target / ".harness.lock").write_text(content, encoding="utf-8", newline="\n")
+    print(
+        f"  [NEW] .harness.lock — governance-only ({len(shared)} shared + "
+        f"{len(root_files)} root path(s))"
+    )
+
+
+def _unsatisfied_local_hooks(shipped: tuple[str, ...]) -> list[str]:
+    """Local pre-commit entries whose tool this profile does not ship.
+
+    `.pre-commit-config.yaml` ships unmodified (the profile has no licence to
+    edit it), and its `repo: local` block runs `python tools/hook_runner.py` and
+    `python tools/validate_schemas.py`. Neither is in the whitelist, so the file
+    would reference tools that are absent. Read the entries rather than
+    hardcode the names, so an edited config cannot make this note lie.
+    """
+    try:
+        text = (ROOT / ".pre-commit-config.yaml").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return []
+    shipped_set = set(shipped)
+    missing: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("entry:"):
+            continue
+        for token in stripped.split():
+            if token.endswith(".py") and token not in shipped_set:
+                missing.append(token)
+    return missing
+
+
+def deploy_governance_only(target_path: Path, dry_run: bool) -> int:
+    """Ship exactly the governance gate, with no engine tree at all.
+
+    No mirror generation, no DIRS_ALL/ROOT_FILES copy, no memory templates: the
+    whitelist is the whole deploy. All sources are checked before the first
+    write, so a missing file cannot leave a half-deployed gate that looks
+    installed.
+    """
+    missing = [rel for rel in GOVERNANCE_PROFILE_FILES if not (ROOT / rel).is_file()]
+    if missing:
+        print("[ERROR] governance-only profile is incomplete — missing source(s):")
+        for rel in missing:
+            print(f"  [MISSING] {rel}")
+        return 1
+
+    mode = "DRY RUN" if dry_run else "LIVE"
+    print(f"=== Solo-Code Harness Deploy ({mode}) ===")
+    print(f"  Source  : {ROOT}")
+    print(f"  Target  : {target_path}")
+    print("  Profile : governance-only")
+    print()
+
+    print(f"--- Governance-only files ({len(GOVERNANCE_PROFILE_FILES)}) ---")
+    for rel in GOVERNANCE_PROFILE_FILES:
+        src = ROOT / rel
+        dst = target_path / rel
+        if dry_run:
+            print(f"  [DRY] {rel}")
+            continue
+        existed = dst.exists()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        print(f"  [{'UPD' if existed else 'NEW'}] {rel}")
+
+    print("\n--- .harness.lock ---")
+    if dry_run:
+        print("  [DRY] Would generate: .harness.lock")
+    else:
+        _write_governance_lock(target_path)
+
+    unsatisfied = _unsatisfied_local_hooks(GOVERNANCE_PROFILE_FILES)
+    if unsatisfied:
+        print()
+        print("  NOTE: .pre-commit-config.yaml ships unmodified and names local")
+        print("        hooks whose tools this profile does not include:")
+        for rel in unsatisfied:
+            print(f"        {rel}")
+        print("        `pre-commit install` will fail on those ids until you add the")
+        print("        tools or drop the entries from that file.")
+
+    print()
+    print("=" * 60)
+    if dry_run:
+        print(
+            f"  DRY RUN — would write {len(GOVERNANCE_PROFILE_FILES)} governed "
+            "file(s) + .harness.lock"
+        )
+    else:
+        print(
+            f"  Deployed: {len(GOVERNANCE_PROFILE_FILES)} governed file(s) + "
+            ".harness.lock"
+        )
+    print("=" * 60)
+    return 0
+
+
 def deploy(
     target: str,
     *,
     engine: str = "all",
     dry_run: bool = False,
     assume_yes: bool = False,
+    profile: str | None = None,
 ) -> int:
     """Deploy harness to an existing target directory."""
     target_path = Path(target).resolve()
@@ -1703,6 +1924,12 @@ def deploy(
     if not dry_run and not _confirm_unsafe_deploy(target_path, assume_yes):
         print("[ABORT] Deploy cancelled — nothing was written.")
         return 1
+
+    # `--profile` replaces the engine deploy below, and only after the safety
+    # check: it overwrites control paths, which a dirty tree cannot undo either.
+    # With no profile every path from here on is the original one.
+    if profile == "governance-only":
+        return deploy_governance_only(target_path, dry_run)
 
     # Rulebooks and the env template must stay current (a stale rulebook silently teaches the wrong
     # rules), so they are replaced - but a project may have added sections, and the operator deserves
@@ -1932,7 +2159,8 @@ def _looks_like_path(value: str) -> bool:
     return bool(Path(value).exists())
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """The CLI surface, separate from main() so tests can inspect it."""
     parser = argparse.ArgumentParser(
         description="Deploy or scaffold Solo-Code Harness for new/existing projects.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1986,8 +2214,17 @@ def main() -> int:
         "shared dirs) and exit. Do not use the deploy path for it: a target "
         "receives a subset, so that path drops boundaries the root lock keeps.",
     )
+    parser.add_argument(
+        "--profile",
+        choices=["governance-only"],
+        default=None,
+        help="Ship a minimal governance gate instead of the full harness.",
+    )
+    return parser
 
-    args = parser.parse_args()
+
+def main() -> int:
+    args = build_parser().parse_args()
     positional = args.args
 
     if args.root_lock:
@@ -2031,6 +2268,11 @@ def main() -> int:
         return 1
 
     if mode == "scaffold":
+        # A scaffold builds a new project; a governance profile trims an existing
+        # one. Silently ignoring the flag would ship the full harness instead.
+        if args.profile is not None:
+            print("[ERROR] --profile applies to deploy mode, not scaffold.")
+            return 2
         return scaffold(
             target,
             engine=args.engine,
@@ -2040,7 +2282,11 @@ def main() -> int:
         )
     else:
         return deploy(
-            target, engine=args.engine, dry_run=args.dry_run, assume_yes=args.yes
+            target,
+            engine=args.engine,
+            dry_run=args.dry_run,
+            assume_yes=args.yes,
+            profile=args.profile,
         )
 
 

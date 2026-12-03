@@ -11,9 +11,9 @@
 [harness]
 version = "4.3.1"
 source = "solo-code-io/solo-code-cli"
-generated_at = "2026-12-03T16:25:24Z"
+generated_at = "2026-12-03T23:45:21Z"
 mode = "root"
-content_fingerprint = "sha256:b656e9ee8d485e1a6774567827f93112adaba6a67b9041499626a90f3c96c16e"
+content_fingerprint = "sha256:e3e0fe625970360b45d59b624984105b4cefe1de0e936c0e60da5cf4d5dc4473"
 # sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
 
 # --- ENGINE STATUS (v4.3.1) ---
@@ -173,6 +173,7 @@ paths = [
     "tools/test_control_paths.py",
     "tools/test_coverage_gate.py",
     "tools/test_deploy.py",
+    "tools/test_deploy_governance_profile.py",
     "tools/test_dispatch_commands.py",
     "tools/test_dispatch_plan.py",
     "tools/test_dsh_delegate.py",
