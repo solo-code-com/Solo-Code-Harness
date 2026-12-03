@@ -405,3 +405,102 @@ def test_capture_works_inside_an_ignored_parent(tmp_path):
 
     (target / "a.txt").write_text("y", encoding="utf-8")
     assert len(restore.plan(root, snap)["restore"]) == 1
+
+
+def _snapshot_dirs(store: Path, count: int) -> list[str]:
+    """Create `count` fake snapshot directories named like real run ids."""
+    run_ids = [f"restore-20261124-10000{i}-11223{i}" for i in range(count)]
+    for run_id in run_ids:
+        directory = store / run_id
+        directory.mkdir(parents=True)
+        (directory / "manifest.json").write_text("{}", encoding="utf-8")
+    return run_ids
+
+
+def test_enforce_retention_keeps_newest_and_removes_oldest(tmp_path, monkeypatch):
+    """The oldest snapshots go first, so the newest N survive."""
+    store = tmp_path / restore.RESTORE_DIR
+    run_ids = _snapshot_dirs(store, 4)
+    monkeypatch.setenv("HARNESS_RESTORE_KEEP", "2")
+
+    removed = restore._enforce_retention(store)
+
+    assert removed == 2
+    assert sorted(p.name for p in store.iterdir()) == run_ids[2:]
+
+
+def test_enforce_retention_leaves_a_non_snapshot_directory_alone(tmp_path, monkeypatch):
+    """Only a name matching the run-id format is a candidate."""
+    store = tmp_path / restore.RESTORE_DIR
+    _snapshot_dirs(store, 3)
+    other = store / "not-a-snapshot"
+    other.mkdir()
+    monkeypatch.setenv("HARNESS_RESTORE_KEEP", "2")
+
+    assert restore._enforce_retention(store) == 1
+    assert other.is_dir()
+
+
+def test_restore_keep_limit_reads_the_env_override(monkeypatch):
+    """A positive int wins; absent or unparsable falls back to the default."""
+    monkeypatch.delenv("HARNESS_RESTORE_KEEP", raising=False)
+    assert restore._restore_keep_limit() == restore.MAX_RESTORE_SNAPSHOTS
+
+    monkeypatch.setenv("HARNESS_RESTORE_KEEP", "7")
+    assert restore._restore_keep_limit() == 7
+
+    monkeypatch.setenv("HARNESS_RESTORE_KEEP", "not-a-number")
+    assert restore._restore_keep_limit() == restore.MAX_RESTORE_SNAPSHOTS
+
+
+def test_enforce_retention_is_disabled_by_a_non_positive_keep(tmp_path, monkeypatch):
+    """0 and negative values keep every snapshot instead of pruning all of them."""
+    store = tmp_path / restore.RESTORE_DIR
+    _snapshot_dirs(store, 3)
+    monkeypatch.setenv("HARNESS_RESTORE_KEEP", "0")
+
+    assert restore._enforce_retention(store) == 0
+    assert len(list(store.iterdir())) == 3
+
+
+def test_enforce_retention_survives_an_unreadable_store(tmp_path, monkeypatch):
+    """A missing path or a file where the store should be is not an error."""
+    monkeypatch.setenv("HARNESS_RESTORE_KEEP", "2")
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("x", encoding="utf-8")
+
+    assert restore._enforce_retention(tmp_path / "absent") == 0
+    assert restore._enforce_retention(blocker) == 0
+
+
+def test_enforce_retention_ignores_a_rmtree_failure(tmp_path, monkeypatch):
+    """A snapshot that cannot be removed is skipped, not raised."""
+    store = tmp_path / restore.RESTORE_DIR
+    _snapshot_dirs(store, 3)
+    monkeypatch.setenv("HARNESS_RESTORE_KEEP", "2")
+
+    def _locked(_path):
+        raise OSError("locked")
+
+    monkeypatch.setattr(restore.shutil, "rmtree", _locked)
+
+    assert restore._enforce_retention(store) == 0
+    assert len(list(store.iterdir())) == 3
+
+
+def test_capture_prunes_the_oldest_snapshot_at_capture_time(tmp_path, monkeypatch):
+    """The cap is enforced by capture itself, after the new manifest exists."""
+    root = tmp_path
+    (root / "a.txt").write_text("x", encoding="utf-8")
+    monkeypatch.setenv("HARNESS_RESTORE_KEEP", "2")
+
+    for index in range(3):
+        restore.capture(
+            root, root, run_id=f"restore-20261124-10000{index}-11223{index}"
+        )
+
+    remaining = sorted(p.name for p in (root / restore.RESTORE_DIR).iterdir())
+    assert remaining == [
+        "restore-20261124-100001-112231",
+        "restore-20261124-100002-112232",
+    ]

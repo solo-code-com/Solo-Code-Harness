@@ -37,6 +37,7 @@ import argparse
 import copy
 import json
 import re
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -338,6 +339,15 @@ def trim(pack: dict, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
     instead of silently losing one.
     """
     result = copy.deepcopy(pack)
+    # A mistyped field is dropped, not passed through: `render_handoff` coerces
+    # with `_as_list` and skips a non-dict target, so `trim` keeps the same shape.
+    for key in ("targets", "decisions", "verify"):
+        if key in result and not isinstance(result[key], list):
+            result.pop(key)
+    if isinstance(result.get("targets"), list):
+        result["targets"] = [
+            target for target in result["targets"] if isinstance(target, dict)
+        ]
     if _size(result) <= max_chars:
         return result
 
@@ -349,13 +359,9 @@ def trim(pack: dict, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
         if _size(result) <= max_chars:
             return result
 
-    targets = [t for t in _as_list(result.get("targets")) if isinstance(t, dict)]
+    targets = _as_list(result.get("targets"))
     for target in targets:
         target.pop("lines", None)
-    if isinstance(result.get("targets"), list):
-        result["targets"] = targets
-    else:
-        result.pop("targets", None)
     if _size(result) <= max_chars:
         return result
 
@@ -614,11 +620,66 @@ def _renderable(pack: dict, root: Path) -> bool:
     return staleness(pack, root) is None
 
 
+def _changed_paths(root: Path) -> list[str]:
+    """The working-tree paths a stamp covers: modified plus untracked, capped at 8.
+
+    Derived from git rather than from a hook, so an operator stamp costs two short
+    subprocess calls. A failed call is not an error: it yields no paths, and the
+    caller reports "nothing changed".
+    """
+    commands = (
+        ["git", "diff", "--name-only", "HEAD"],
+        ["git", "ls-files", "--others", "--exclude-standard"],
+    )
+    paths: set[str] = set()
+    for command in commands:
+        try:
+            result = subprocess.run(  # noqa: S603 - fixed argv, no shell
+                command,
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if result.returncode != 0:
+            continue
+        paths.update(
+            line.strip() for line in result.stdout.splitlines() if line.strip()
+        )
+    return sorted(paths)[:8]
+
+
+def _stamp(args: argparse.Namespace, root: Path) -> int:
+    """Write a pack for the current changes. Operator-invoked, never hooked."""
+    branch, sha = _git_state(root)
+    if not branch or not sha:
+        print("--stamp needs a readable git branch and sha", file=sys.stderr)
+        return 1
+    if args.targets:
+        paths = [value.strip() for value in args.targets if value.strip()]
+    else:
+        paths = _changed_paths(root)
+    if not paths:
+        print("nothing changed", file=sys.stderr)
+        return 0
+    try:
+        built = pack(branch=branch, sha=sha, targets=[{"path": p} for p in paths])
+        write(built, root)
+        print(json.dumps(read(root)))
+    except (OSError, TypeError, ValueError):
+        print("cannot write pack", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _cli_parser() -> argparse.ArgumentParser:
-    """The argument parser for the render/read/write CLI."""
+    """The argument parser for the render/read/write/stamp CLI."""
     parser = argparse.ArgumentParser(
         prog="context_pack",
-        description="Render, read or write a context handoff pack.",
+        description="Render, read, write or stamp a context handoff pack.",
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
@@ -628,6 +689,11 @@ def _cli_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--write", action="store_true", help="write a pack built from --spec"
     )
+    mode.add_argument(
+        "--stamp",
+        action="store_true",
+        help="write a pack for the changed files (repeat --targets to name them)",
+    )
     parser.add_argument(
         "path", nargs="?", default=None, help="input path (default: the checkpoint)"
     )
@@ -636,6 +702,13 @@ def _cli_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--spec", default=None, help="JSON spec for --write")
     parser.add_argument("--path", dest="out_path", default=None, help="output path")
+    parser.add_argument(
+        "--targets",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help="target path for --stamp; repeat the flag for more than one",
+    )
     return parser
 
 
@@ -657,6 +730,8 @@ def main(argv: list[str] | None = None) -> int:
         path = Path(args.path) if args.path else _checkpoint_path(root)
         print(json.dumps(read_path(path)))
         return 0
+    if args.stamp:
+        return _stamp(args, root)
     if not args.spec:
         print("--write needs --spec FILE", file=sys.stderr)
         return 1

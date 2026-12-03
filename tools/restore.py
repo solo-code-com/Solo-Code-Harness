@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import stat
 import sys
@@ -40,6 +41,8 @@ class RestoreError(RuntimeError):
 
 RESTORE_DIR = Path(".solocode") / "restore"
 DEFAULT_MAX_BYTES = 100 * 1024 * 1024
+MAX_RESTORE_SNAPSHOTS = 50
+_RUN_ID_PATTERN = re.compile(r"^restore-\d{8}-\d{6}-[0-9a-f]{6}$")
 
 LAST_PARTIAL_NOTE: str | None = None
 LAST_STOPPED_PATH: str | None = None
@@ -91,6 +94,58 @@ def new_run_id(now: datetime.datetime | None = None) -> str:
     elif now.tzinfo is not None:
         now = now.astimezone(datetime.timezone.utc)
     return f"restore-{now.strftime('%Y%m%d-%H%M%S')}-{os.urandom(3).hex()}"
+
+
+def _restore_keep_limit() -> int:
+    """The snapshot cap: HARNESS_RESTORE_KEEP when it parses, else 50.
+
+    A value of 0 or less disables pruning, and an unparsable value falls back to
+    the default rather than silently keeping everything forever.
+    """
+    raw = os.environ.get("HARNESS_RESTORE_KEEP")
+    if raw is None:
+        return MAX_RESTORE_SNAPSHOTS
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return MAX_RESTORE_SNAPSHOTS
+
+
+def _enforce_retention(store_root: Path) -> int:
+    """Delete the oldest snapshots beyond the cap; return how many were removed.
+
+    Only `restore-<date>-<time>-<hex>` directories inside `store_root` are
+    candidates, and only the oldest of them: the snapshot a capture just wrote is
+    the newest, so an oldest-first sweep can never select it. Any I/O failure ends
+    the sweep quietly — a snapshot that cannot be pruned is better than a capture
+    that raises.
+    """
+    keep = _restore_keep_limit()
+    if keep <= 0:
+        return 0
+    store_path = Path(store_root)
+    try:
+        snapshots = sorted(
+            (
+                entry
+                for entry in store_path.iterdir()
+                if entry.is_dir() and _RUN_ID_PATTERN.match(entry.name)
+            ),
+            key=lambda entry: entry.name,
+        )
+    except OSError:
+        return 0
+    excess = len(snapshots) - keep
+    if excess <= 0:
+        return 0
+    removed = 0
+    for entry in snapshots[:excess]:
+        try:
+            shutil.rmtree(entry)
+        except OSError:
+            continue
+        removed += 1
+    return removed
 
 
 def _verify_safe_path(root: Path, path_str: str) -> Path:
@@ -243,6 +298,19 @@ def capture(
     manifest_file = store / "manifest.json"
     with manifest_file.open("w", encoding="utf-8") as handle:
         json.dump(manifest_data, handle, indent=2)
+
+    # Only now, with the new manifest on disk: it is the newest snapshot, so an
+    # oldest-first prune cannot pick it by accident.
+    try:
+        _enforce_retention(abs_root / RESTORE_DIR)
+    except OSError:
+        # A snapshot that cannot be pruned is better than a capture that raises.
+        pass
+    except Exception:  # noqa: BLE001 - pruning must never fail a capture
+        print(
+            "restore: snapshot retention failed; the new snapshot is kept",
+            file=sys.stderr,
+        )
 
     return snapshot
 

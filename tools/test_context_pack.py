@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import copy
 import json
+import subprocess
+
+import pytest
 
 from tools import context_pack
 from tools.shared_state import SharedState
@@ -567,6 +570,7 @@ def test_trim_ignores_a_mistyped_targets_field():
 
     assert isinstance(trimmed, dict)
     assert trimmed["schema"] == 2
+    assert "targets" not in trimmed
 
 
 def test_to_db_row_ignores_a_mistyped_targets_field():
@@ -587,3 +591,173 @@ def test_render_handoff_skips_a_non_dict_target():
 
     assert "junk" not in rendered
     assert "targets: a" in rendered
+
+
+def test_trim_drops_a_non_dict_target():
+    """A non-dict target is dropped, so trim keeps the same shape as render."""
+    trimmed = context_pack.trim(
+        {"schema": 2, "targets": [{"path": "a"}, "junk", 3]}, 1200
+    )
+
+    assert trimmed["targets"] == [{"path": "a"}]
+
+
+def test_trim_pops_a_decisions_field_that_is_not_a_list():
+    """A decisions field of the wrong type is dropped instead of passed through."""
+    trimmed = context_pack.trim({"schema": 2, "decisions": "nope"}, 1200)
+
+    assert trimmed == {"schema": 2}
+
+
+def test_trim_drops_a_mistyped_verify_field():
+    """A verify field of the wrong type is dropped, matching render_handoff."""
+    packed = {"schema": 2, "targets": [{"path": "a"}], "verify": 123}
+    trimmed = context_pack.trim(packed, 1200)
+
+    assert "verify" not in trimmed
+    assert "verify:" not in context_pack.render_handoff(packed)
+
+
+def test_trim_keeps_a_well_formed_pack_byte_for_byte():
+    """A pack that is already well formed comes back unchanged."""
+    packed = {
+        "schema": 2,
+        "branch": "main",
+        "sha": "abc1234",
+        "targets": [{"path": "a.py", "lines": [1, 2], "intent": "do a"}],
+        "guards": {"tier": "client", "executor_mode": "on", "locked_paths": []},
+        "decisions": ["decision one"],
+        "verify": ["cmd"],
+    }
+    before = copy.deepcopy(packed)
+
+    assert context_pack.trim(packed, 1200) == before
+    assert packed == before
+
+
+# ── --stamp ──────────────────────────────────────────────────────────────────
+
+
+def test_cli_stamp_with_targets_writes_them_into_the_pack(tmp_path, capsys):
+    """--targets names the files directly, so no git diff is consulted."""
+    _fake_git(tmp_path)
+
+    code = context_pack.main(
+        ["--stamp", "--targets", "tools/a.py", "--root", str(tmp_path)]
+    )
+
+    assert code == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["schema"] == 2
+    assert printed["branch"] == "main"
+    assert [target["path"] for target in printed["targets"]] == ["tools/a.py"]
+    assert context_pack.read(root=tmp_path)["targets"] == printed["targets"]
+
+
+def test_cli_stamp_accepts_a_repeated_targets_flag(tmp_path, capsys):
+    """--targets repeats; each occurrence names one more file."""
+    _fake_git(tmp_path)
+
+    code = context_pack.main(
+        [
+            "--stamp",
+            "--targets",
+            "tools/a.py",
+            "--targets",
+            "tools/b.py",
+            "--root",
+            str(tmp_path),
+        ]
+    )
+
+    assert code == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert [target["path"] for target in printed["targets"]] == [
+        "tools/a.py",
+        "tools/b.py",
+    ]
+
+
+def test_cli_stamp_with_no_changes_leaves_the_checkpoint_byte_identical(
+    tmp_path, capsys
+):
+    """An empty change set is a no-op: no write, no output, the old bytes survive."""
+    _fake_git(tmp_path)
+    path = _checkpoint(tmp_path)
+    path.parent.mkdir(parents=True)
+    original = (
+        b'{"schema":2,"branch":"main","sha":"abc1234",'
+        b'"targets":[{"path":"tools/a.py"}]}\n'
+    )
+    path.write_bytes(original)
+
+    assert context_pack.main(["--stamp", "--root", str(tmp_path)]) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "nothing changed" in captured.err
+    assert path.read_bytes() == original
+
+
+def test_cli_stamp_refuses_without_git_state(tmp_path, capsys):
+    """No readable branch/sha means no pack, because _renderable would reject it."""
+    code = context_pack.main(
+        ["--stamp", "--targets", "tools/a.py", "--root", str(tmp_path)]
+    )
+
+    assert code == 1
+    assert "git" in capsys.readouterr().err
+    assert not _checkpoint(tmp_path).exists()
+
+
+def _real_git_repo(root) -> bool:
+    """Initialise a git repo with one commit; False when git cannot run."""
+    commands = (
+        ["git", "init", "-q"],
+        ["git", "add", "-A"],
+        [
+            "git",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    )
+    for command in commands:
+        try:
+            result = subprocess.run(
+                command, cwd=root, capture_output=True, text=True, check=False
+            )
+        except OSError:
+            return False
+        if result.returncode != 0:
+            return False
+    return True
+
+
+def test_changed_paths_unions_modified_and_untracked_and_caps_at_eight(tmp_path):
+    """Both git lists are read, the union is sorted, and only eight survive."""
+    (tmp_path / "tracked.txt").write_text("base", encoding="utf-8")
+    if not _real_git_repo(tmp_path):
+        pytest.skip("git is not available")
+
+    (tmp_path / "tracked.txt").write_text("changed", encoding="utf-8")
+    for index in range(3):
+        (tmp_path / f"new{index}.txt").write_text("x", encoding="utf-8")
+
+    assert context_pack._changed_paths(tmp_path) == [
+        "new0.txt",
+        "new1.txt",
+        "new2.txt",
+        "tracked.txt",
+    ]
+
+    for index in range(3, 9):
+        (tmp_path / f"new{index}.txt").write_text("x", encoding="utf-8")
+
+    capped = context_pack._changed_paths(tmp_path)
+    assert capped == sorted(capped)
+    assert capped == [f"new{index}.txt" for index in range(8)]
