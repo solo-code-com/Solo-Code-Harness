@@ -41,6 +41,10 @@ AGENT_MODES = {"primary", "subagent", "all"}
 # it from the roster, so shipping one green would be a silent regression.
 SKILL_NAME_MAX = 64
 SKILL_DESCRIPTION_MAX = 1024
+# A description is the routing trigger text, not a label: "does stuff" names no
+# subject for an engine to match on, so a near-empty one is as unreachable as a
+# missing one.
+SKILL_DESCRIPTION_MIN = 15
 # Agent Skills spec: lowercase alphanumerics joined by single hyphens.
 SKILL_NAME_PATTERN = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 
@@ -217,6 +221,10 @@ def validate_skill(file_path: Path) -> list[str]:
         errors.append(
             f"{file_path.name}: description is {len(description)} characters "
             f"(limit 1024)"
+        )
+    elif len(description) < SKILL_DESCRIPTION_MIN:
+        errors.append(
+            f"{file_path.name}: description is {len(description)} characters (floor 15)"
         )
     return errors
 

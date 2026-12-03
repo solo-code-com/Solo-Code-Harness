@@ -1,0 +1,978 @@
+{
+  "schema": 1,
+  "skills": [
+    {
+      "id": "agent-md-refactor",
+      "description": "Refactor bloated AGENTS.md, CLAUDE.md, or similar agent instruction files to follow progressive disclosure principles. Splits monolithic files into organized, linked documentation.",
+      "keywords": [
+        "md",
+        "agent",
+        "refactor",
+        "files",
+        "agents",
+        "bloated",
+        "claude",
+        "disclosure",
+        "documentation",
+        "refactors",
+        "file",
+        "claudes"
+      ],
+      "category": "development"
+    },
+    {
+      "id": "algorithmic-discipline",
+      "description": "Bắt buộc khai báo độ phức tạp Big-O và cấu trúc dữ liệu trước khi viết thuật toán.",
+      "keywords": [
+        "algorithmic",
+        "discipline",
+        "big",
+        "buộc",
+        "báo",
+        "bắt",
+        "cấu",
+        "dữ",
+        "khai",
+        "algorithmics",
+        "disciplines",
+        "khais"
+      ]
+    },
+    {
+      "id": "api-patterns",
+      "description": "Guides stable API and interface design. Use when designing APIs, module boundaries, or any public interface. Use when creating REST or GraphQL endpoints, defining type contracts between modules, or establishing boundaries between frontend and backend.",
+      "keywords": [
+        "api",
+        "between",
+        "boundaries",
+        "interface",
+        "patterns",
+        "contracts",
+        "creating",
+        "defining",
+        "designing",
+        "betweens",
+        "interfaces",
+        "pattern"
+      ]
+    },
+    {
+      "id": "block-no-verify",
+      "description": "Prevent commits that skip pre-commit hooks (--no-verify, -n). Auto-loads when git commit with bypass flags is attempted. Triggers: commit --no-verify, git commit -n, git push --no-verify.",
+      "keywords": [
+        "verify",
+        "commit",
+        "git",
+        "block",
+        "attempted",
+        "auto",
+        "bypass",
+        "commits",
+        "flags",
+        "blocks",
+        "autos",
+        "flag"
+      ]
+    },
+    {
+      "id": "brainstorming",
+      "description": "Explore ideas before implementation, design features, make architecture decisions, and validate approaches. Use when: brainstorm, explore options, design, what approach, how should we, ideas, before building.",
+      "keywords": [
+        "design",
+        "explore",
+        "ideas",
+        "brainstorming",
+        "approach",
+        "approaches",
+        "architecture",
+        "brainstorm",
+        "building",
+        "designs",
+        "explores",
+        "idea"
+      ]
+    },
+    {
+      "id": "browser-testing-with-devtools",
+      "description": "Tests in real browsers via Chrome DevTools MCP. Use when building or debugging anything that runs in a browser. Use when you need to inspect the DOM, capture console errors, analyze network requests, profile performance, or verify visual output with real runtime data. Requires the chrome-devtools MC",
+      "keywords": [
+        "browser",
+        "devtools",
+        "chrome",
+        "real",
+        "testing",
+        "building",
+        "console",
+        "debugging",
+        "errors",
+        "browsers",
+        "devtool",
+        "chromes"
+      ]
+    },
+    {
+      "id": "ci-cd-and-automation",
+      "description": "Automates CI/CD pipeline setup. Use when setting up or modifying build and deployment pipelines.",
+      "keywords": [
+        "ci",
+        "cd",
+        "automation",
+        "deployment",
+        "modifying",
+        "pipeline",
+        "pipelines",
+        "setting",
+        "automates",
+        "automations",
+        "deployments",
+        "modify"
+      ]
+    },
+    {
+      "id": "claude-api",
+      "description": "Reference for the Claude API / Anthropic SDK — model ids, pricing, params, streaming, tool use, MCP, agents, caching, token counting, model migration. TRIGGER — read BEFORE opening the target file; whenever: the prompt names Claude/Anthropic in any form (Claude, Anthropic, Fable, Opus, Sonnet, Haiku",
+      "keywords": [
+        "claude",
+        "anthropic",
+        "api",
+        "model",
+        "agents",
+        "caching",
+        "counting",
+        "fable",
+        "file",
+        "claudes",
+        "anthropics",
+        "models"
+      ]
+    },
+    {
+      "id": "code-review-expert",
+      "description": "Conducts multi-axis code review. Use before merging any change. Use when reviewing code written by yourself, another agent, or a human. Use when you need to assess code quality across multiple dimensions before it enters the main branch.",
+      "keywords": [
+        "code",
+        "review",
+        "expert",
+        "agent",
+        "change",
+        "merging",
+        "assess",
+        "axis",
+        "branch",
+        "codes",
+        "reviews",
+        "experts"
+      ]
+    },
+    {
+      "id": "codebase-design",
+      "description": "Shared vocabulary for designing deep modules. Use when: design a module interface, decide where a seam goes, make code more testable, reduce coupling, evaluate if a module is too shallow, or another skill needs the deep-module vocabulary.",
+      "keywords": [
+        "module",
+        "design",
+        "deep",
+        "vocabulary",
+        "codebase",
+        "code",
+        "coupling",
+        "decide",
+        "designing",
+        "modules",
+        "designs",
+        "deeps"
+      ]
+    },
+    {
+      "id": "context-engineering",
+      "description": "Optimizes agent context setup. Use when starting a new session, when agent output quality degrades, when switching between tasks, or when you need to configure rules files and context for a project.",
+      "keywords": [
+        "context",
+        "agent",
+        "engineering",
+        "new",
+        "project",
+        "between",
+        "output",
+        "quality",
+        "session",
+        "contexts",
+        "agents",
+        "engineer"
+      ]
+    },
+    {
+      "id": "custom-deploy-workflow",
+      "description": "Project inspection and deployment preparation workflow for staging/production. Use when: prepare deploy, deploy project, release version, check deploy.",
+      "keywords": [
+        "deploy",
+        "workflow",
+        "project",
+        "custom",
+        "check",
+        "deployment",
+        "inspection",
+        "preparation",
+        "prepare",
+        "deploys",
+        "workflows",
+        "projects"
+      ]
+    },
+    {
+      "id": "debugging-and-error-recovery",
+      "description": "Guides systematic root-cause debugging. Use when tests fail, builds break, behavior doesn't match expectations, or you encounter any unexpected error. Use when you need a systematic approach to finding and fixing the root cause rather than guessing.",
+      "keywords": [
+        "error",
+        "debugging",
+        "cause",
+        "root",
+        "systematic",
+        "recovery",
+        "behavior",
+        "expectations",
+        "fail",
+        "errors",
+        "debug",
+        "causes"
+      ]
+    },
+    {
+      "id": "deprecation-and-migration",
+      "description": "Manages deprecation and migration. Use when removing old systems, APIs, or features. Use when migrating users from one implementation to another. Use when deciding whether to maintain or sunset existing code.",
+      "keywords": [
+        "deprecation",
+        "migration",
+        "code",
+        "deciding",
+        "maintain",
+        "old",
+        "removing",
+        "apis",
+        "existing",
+        "deprecations",
+        "migrations",
+        "codes"
+      ]
+    },
+    {
+      "id": "documentation-and-adrs",
+      "description": "Records decisions and documentation. Use when making architectural decisions, changing public APIs, shipping features, or when you need to record context that future engineers and agents will need to understand the codebase.",
+      "keywords": [
+        "documentation",
+        "decisions",
+        "adrs",
+        "agents",
+        "architectural",
+        "changing",
+        "public",
+        "shipping",
+        "apis",
+        "documentations",
+        "decision",
+        "adr"
+      ]
+    },
+    {
+      "id": "domain-modeling",
+      "description": "Build and sharpen a project's shared language (glossary) in CONTEXT.md. Use when: terms are ambiguous, the same concept has multiple names, naming a new module/concept, onboarding to a fuzzy domain, or output is too verbose because no shared vocabulary exists.",
+      "keywords": [
+        "domain",
+        "concept",
+        "shared",
+        "modeling",
+        "ambiguous",
+        "because",
+        "build",
+        "context",
+        "fuzzy",
+        "domains",
+        "concepts",
+        "model"
+      ]
+    },
+    {
+      "id": "doubt-driven-development",
+      "description": "Subjects every non-trivial decision to a fresh-context adversarial review before it stands. Use when correctness matters more than speed, when working in unfamiliar code, when stakes are high (production, security-sensitive logic, irreversible operations), or any time a confident output would be che",
+      "keywords": [
+        "non",
+        "code",
+        "doubt",
+        "trivial",
+        "correctness",
+        "decision",
+        "development",
+        "driven",
+        "operations",
+        "codes",
+        "doubts",
+        "trivials"
+      ]
+    },
+    {
+      "id": "dynamic-workflow-orchestration",
+      "description": "Orchestrate broad, parallel, or adversarial tasks using the native Workflow tool. Use when: codebase audit, parallel research, adversarial verify, pipeline migration, fan-out subagents, structured output from many files.",
+      "keywords": [
+        "workflow",
+        "adversarial",
+        "parallel",
+        "dynamic",
+        "orchestration",
+        "files",
+        "structured",
+        "audit",
+        "broad",
+        "workflows",
+        "adversarials",
+        "parallels"
+      ]
+    },
+    {
+      "id": "file-editor-pro",
+      "description": "Edit files, modify source code, fix bugs, refactor, and apply precise code changes safely. Use when: edit file, fix this, modify, replace, update code, apply changes.",
+      "keywords": [
+        "code",
+        "file",
+        "apply",
+        "changes",
+        "edit",
+        "fix",
+        "modify",
+        "editor",
+        "pro",
+        "codes",
+        "files",
+        "change"
+      ]
+    },
+    {
+      "id": "frontend-ui-engineering",
+      "description": "Builds production-quality UIs. Use when building or modifying user-facing interfaces. Use when creating components, implementing layouts, managing state, or when the output needs to look and feel production-quality rather than AI-generated.",
+      "keywords": [
+        "production",
+        "quality",
+        "ui",
+        "engineering",
+        "frontend",
+        "building",
+        "components",
+        "facing",
+        "implementing",
+        "productions",
+        "engineer",
+        "frontends"
+      ]
+    },
+    {
+      "id": "gemini-delegation",
+      "description": "Routes read-heavy work, broad scoped changes, and independent review to Gemini through the Antigravity headless CLI, selecting gemini-4-hydrogen medium or high by task complexity. Use GUI inbox/outbox handoff only when a rendered UI needs human verification.",
+      "keywords": [
+        "gemini",
+        "delegation",
+        "antigravity",
+        "broad",
+        "changes",
+        "cli",
+        "complexity",
+        "gui",
+        "handoff",
+        "geminis",
+        "delegations",
+        "broads"
+      ]
+    },
+    {
+      "id": "git-workflow-master",
+      "description": "Structures git workflow practices. Use when making any code change. Use when committing, branching, resolving conflicts, or when you need to organize work across multiple parallel streams.",
+      "keywords": [
+        "git",
+        "workflow",
+        "master",
+        "change",
+        "code",
+        "branching",
+        "committing",
+        "conflicts",
+        "multiple",
+        "workflows",
+        "masters",
+        "changes"
+      ]
+    },
+    {
+      "id": "handoff",
+      "description": "Compact the current conversation into a handoff document so a fresh agent or next session can continue. Use when: hand off, end of session, context getting full, switch agents, pause work, write a handoff.",
+      "keywords": [
+        "handoff",
+        "session",
+        "agent",
+        "agents",
+        "compact",
+        "context",
+        "continue",
+        "conversation",
+        "current",
+        "handoffs",
+        "sessions",
+        "compacts"
+      ]
+    },
+    {
+      "id": "idea-refine",
+      "description": "Refines raw ideas into sharp, actionable concepts through structured divergent and convergent thinking. Use when an idea is still vague, when you need to stress-test assumptions before committing to a plan, or when you want to expand options before converging on one. Triggers on \\\"ideate\\\", \\\"refine",
+      "keywords": [
+        "idea",
+        "refine",
+        "actionable",
+        "assumptions",
+        "committing",
+        "concepts",
+        "convergent",
+        "converging",
+        "divergent",
+        "ideas",
+        "refines",
+        "actionables"
+      ]
+    },
+    {
+      "id": "improve-codebase-architecture",
+      "description": "Scan a codebase for deepening opportunities — refactors that turn shallow modules into deep ones — and present ranked candidates. Use when: architecture review, codebase feels like a ball of mud, too many small modules, hard to test, reduce coupling, improve maintainability.",
+      "keywords": [
+        "codebase",
+        "architecture",
+        "improve",
+        "modules",
+        "ball",
+        "candidates",
+        "coupling",
+        "deep",
+        "deepening",
+        "codebases",
+        "architectures",
+        "improves"
+      ]
+    },
+    {
+      "id": "incident-investigation",
+      "description": "Investigate a production incident, error spike, or log/data anomaly under time pressure -- find root cause before proposing a fix. Use when: production down, incident, outage, error spike, logs, investigate production, on-call, something broke in prod.",
+      "keywords": [
+        "incident",
+        "production",
+        "error",
+        "investigate",
+        "spike",
+        "investigation",
+        "call",
+        "data",
+        "find",
+        "incidents",
+        "productions",
+        "errors"
+      ]
+    },
+    {
+      "id": "incremental-implementation",
+      "description": "Delivers changes incrementally. Use when implementing any feature or change that touches more than one file. Use when you're about to write a large amount of code at once, or when a task feels too big to land in one step.",
+      "keywords": [
+        "file",
+        "implementation",
+        "incremental",
+        "change",
+        "changes",
+        "code",
+        "feature",
+        "implementing",
+        "re",
+        "files",
+        "implementations",
+        "incrementals"
+      ]
+    },
+    {
+      "id": "interview-me",
+      "description": "Extracts what the user actually wants instead of what they think they should want. Achieves this through one-question-at-a-time interview until ~95% confidence about the underlying intent. Use when an ask is underspecified (\\\"build me X\\\" without \\\"for whom\\\" or \\\"why now\\\"), when the user explicitl",
+      "keywords": [
+        "user",
+        "interview",
+        "ask",
+        "95",
+        "build",
+        "confidence",
+        "achieves",
+        "actually",
+        "explicitl",
+        "users",
+        "interviews",
+        "builds"
+      ]
+    },
+    {
+      "id": "mcp-builder",
+      "description": "Guide for creating high-quality MCP (Model Context Protocol) servers that enable LLMs to interact with external services through well-designed tools. Use when building MCP servers to integrate external APIs or services, whether in Python (FastMCP) or Node/TypeScript (MCP SDK).",
+      "keywords": [
+        "mcp",
+        "external",
+        "servers",
+        "services",
+        "builder",
+        "apis",
+        "building",
+        "context",
+        "creating",
+        "externals",
+        "server",
+        "service"
+      ]
+    },
+    {
+      "id": "mcp-integrator",
+      "description": "Dynamically enable, disable, and suggest MCP servers based on task needs. Use when: install MCP, add tool, enable browser, playwright, web search, database access, github MCP, suggest tools.",
+      "keywords": [
+        "mcp",
+        "enable",
+        "suggest",
+        "integrator",
+        "access",
+        "based",
+        "browser",
+        "database",
+        "disable",
+        "enables",
+        "suggests",
+        "integrators"
+      ]
+    },
+    {
+      "id": "observability-and-instrumentation",
+      "description": "Instruments code so production behavior is visible and diagnosable. Use when adding logging, metrics, tracing, or alerting. Use when shipping any feature that runs in production and you need evidence it works. Use when production issues are reported but you can't tell what happened from the availabl",
+      "keywords": [
+        "production",
+        "instrumentation",
+        "observability",
+        "skill",
+        "alerting",
+        "feature",
+        "happened",
+        "shipping",
+        "tell",
+        "productions",
+        "instrumentations",
+        "skills"
+      ]
+    },
+    {
+      "id": "performance-optimization",
+      "description": "Optimizes application performance. Use when performance requirements exist, when you suspect performance regressions, or when Core Web Vitals or load times need improvement. Use when profiling reveals bottlenecks that need fixing.",
+      "keywords": [
+        "performance",
+        "optimization",
+        "core",
+        "load",
+        "requirements",
+        "suspect",
+        "vitals",
+        "web",
+        "application",
+        "performances",
+        "optimizations",
+        "cores"
+      ]
+    },
+    {
+      "id": "permission-guard",
+      "description": "Guard destructive operations. Use when: delete, rm, remove, drop, truncate, credentials, config change, bulk edit.",
+      "keywords": [
+        "guard",
+        "permission",
+        "bulk",
+        "change",
+        "config",
+        "credentials",
+        "delete",
+        "destructive",
+        "drop",
+        "guards",
+        "permissions",
+        "bulks"
+      ]
+    },
+    {
+      "id": "plan",
+      "description": "Plan mode: write an actionable markdown plan to .kilo/plans/, no execution. Bite-sized tasks, exact paths, complete code.",
+      "keywords": [
+        "plan",
+        "actionable",
+        "bite",
+        "code",
+        "complete",
+        "exact",
+        "execution",
+        "kilo",
+        "markdown",
+        "plans",
+        "actionables",
+        "bites"
+      ]
+    },
+    {
+      "id": "planning-and-task-breakdown",
+      "description": "Breaks work into ordered tasks. Use when you have a spec or clear requirements and need to break work into implementable tasks.",
+      "keywords": [
+        "tasks",
+        "work",
+        "task",
+        "breakdown",
+        "planning",
+        "spec",
+        "break",
+        "implementable",
+        "breaks",
+        "works",
+        "breakdowns",
+        "plan"
+      ]
+    },
+    {
+      "id": "requesting-code-review",
+      "description": "Pre-commit review: security scan, quality gates, auto-fix.",
+      "keywords": [
+        "review",
+        "code",
+        "commit",
+        "requesting",
+        "fix",
+        "auto",
+        "gates",
+        "git",
+        "github",
+        "reviews",
+        "codes",
+        "commits"
+      ]
+    },
+    {
+      "id": "research",
+      "description": "Investigate a question against high-trust primary sources and capture the findings as a cited Markdown file. Use when the user wants a topic researched, docs or API facts gathered, or reading legwork delegated to a background sub-agent.",
+      "keywords": [
+        "research",
+        "investigate",
+        "agent",
+        "api",
+        "background",
+        "capture",
+        "cited",
+        "delegated",
+        "docs",
+        "investigates",
+        "agents",
+        "backgrounds"
+      ]
+    },
+    {
+      "id": "resolving-merge-conflicts",
+      "description": "Resolve in-progress git merge or rebase conflicts systematically. Use when you hit conflicts during merge, rebase, or cherry-pick.",
+      "keywords": [
+        "conflicts",
+        "merge",
+        "rebase",
+        "resolving",
+        "cherry",
+        "during",
+        "git",
+        "hit",
+        "pick",
+        "conflict",
+        "merges",
+        "rebases"
+      ]
+    },
+    {
+      "id": "security-and-hardening",
+      "description": "Hardens code against vulnerabilities. Use when handling user input, authentication, data storage, or external integrations. Use when building any feature that accepts untrusted data, manages user sessions, or interacts with third-party services.",
+      "keywords": [
+        "data",
+        "user",
+        "hardening",
+        "security",
+        "accepts",
+        "authentication",
+        "building",
+        "external",
+        "handling",
+        "datas",
+        "users",
+        "harden"
+      ]
+    },
+    {
+      "id": "shipping-and-launch",
+      "description": "Prepares production launches. Use when preparing to deploy to production.",
+      "keywords": [
+        "production",
+        "launch",
+        "shipping",
+        "deploy",
+        "launches",
+        "prepares",
+        "preparing",
+        "access",
+        "beta",
+        "productions",
+        "ship",
+        "deploys"
+      ]
+    },
+    {
+      "id": "simplify-code",
+      "description": "Simplifies code for clarity. Use when refactoring code for clarity without changing behavior. Use when code works but is harder to read, maintain, or extend than it should be. Use when reviewing code that has accumulated unnecessary complexity.",
+      "keywords": [
+        "code",
+        "simplify",
+        "clarity",
+        "complexity",
+        "refactoring",
+        "accumulated",
+        "behavior",
+        "changing",
+        "extend",
+        "codes",
+        "refactor",
+        "behaviors"
+      ]
+    },
+    {
+      "id": "solo-code-harness",
+      "description": "Deploy, configure, and maintain the Solo-Code multi-agent harness across OpenCode, Gemini, and Kilo. Use when: deploy harness, setup gemini, setup kilo, configure AI agents, install AI harness, solo-code setup, initialize project.",
+      "keywords": [
+        "harness",
+        "code",
+        "solo",
+        "setup",
+        "ai",
+        "configure",
+        "deploy",
+        "gemini",
+        "kilo",
+        "codes",
+        "solos",
+        "setups"
+      ]
+    },
+    {
+      "id": "source-driven-development",
+      "description": "Grounds every implementation decision in official documentation. Use when you want authoritative, source-cited code free from outdated patterns. Use when building with any framework or library where correctness matters.",
+      "keywords": [
+        "source",
+        "code",
+        "framework",
+        "development",
+        "driven",
+        "patterns",
+        "building",
+        "correctness",
+        "implementation",
+        "sources",
+        "codes",
+        "frameworks"
+      ]
+    },
+    {
+      "id": "spec-driven-development",
+      "description": "Creates specs before coding. Use when starting a new project, feature, or significant change and no specification exists yet.",
+      "keywords": [
+        "development",
+        "driven",
+        "spec",
+        "change",
+        "feature",
+        "new",
+        "project",
+        "starting",
+        "coding",
+        "developments",
+        "drivens",
+        "specs"
+      ]
+    },
+    {
+      "id": "spike",
+      "description": "Throwaway experiments to validate an idea before build.",
+      "keywords": [
+        "spike",
+        "build",
+        "experiments",
+        "idea",
+        "throwaway",
+        "validate",
+        "spikes",
+        "builds",
+        "experiment",
+        "ideas",
+        "throwaways",
+        "validates"
+      ]
+    },
+    {
+      "id": "steering-and-course-correction",
+      "description": "Correct an agent's direction mid-task without derailing progress -- when it scopes too broadly, misreads intent, or drifts from the actual goal. Use when: wrong direction, off track, not what I meant, too much, scope creep, redo, narrow down, that's not it.",
+      "keywords": [
+        "direction",
+        "too",
+        "correction",
+        "agent",
+        "course",
+        "steering",
+        "actual",
+        "creep",
+        "goal",
+        "directions",
+        "corrections",
+        "agents"
+      ]
+    },
+    {
+      "id": "subagent-driven-development",
+      "description": "Execute plans via task subagents (2-stage review).",
+      "keywords": [
+        "development",
+        "driven",
+        "review",
+        "subagent",
+        "subagents",
+        "task",
+        "execute",
+        "plans",
+        "stage",
+        "developments",
+        "drivens",
+        "reviews"
+      ]
+    },
+    {
+      "id": "systematic-debugging",
+      "description": "Diagnose bugs, test failures, unexpected behavior, and errors before proposing fixes. Use when: debug, bug, error, failure, unexpected, broken, not working, investigate, root cause.",
+      "keywords": [
+        "unexpected",
+        "debugging",
+        "systematic",
+        "behavior",
+        "broken",
+        "bug",
+        "bugs",
+        "cause",
+        "debug",
+        "systematics",
+        "behaviors",
+        "brokens"
+      ]
+    },
+    {
+      "id": "task-delegation",
+      "description": "Analyze tasks for parallel execution, spawn sub-agents via agent_manager, and merge results. Use when: parallel tasks, delegate work, spawn sub-agent, run tasks in background, split work, multi-agent.",
+      "keywords": [
+        "agent",
+        "tasks",
+        "parallel",
+        "spawn",
+        "sub",
+        "work",
+        "delegation",
+        "task",
+        "agents",
+        "parallels",
+        "spawns",
+        "works"
+      ]
+    },
+    {
+      "id": "testing-patterns",
+      "description": "Drives development with tests. Use when implementing any logic, fixing any bug, or changing any behavior. Use when you need to prove that code works, when a bug report arrives, or when you're about to modify existing functionality.",
+      "keywords": [
+        "bug",
+        "testing",
+        "behavior",
+        "existing",
+        "patterns",
+        "fixing",
+        "functionality",
+        "implementing",
+        "logic",
+        "test",
+        "behaviors",
+        "pattern"
+      ]
+    },
+    {
+      "id": "ui-mock-hunter",
+      "description": "Truy tìm và loại bỏ các dữ liệu fix cứng (hardcode) hoặc mock data trên giao diện UI để đảm bảo kết nối API thực.",
+      "keywords": [
+        "mock",
+        "ui",
+        "hunter",
+        "api",
+        "bảo",
+        "bỏ",
+        "các",
+        "cứng",
+        "data",
+        "mocks",
+        "hunters",
+        "datas"
+      ]
+    },
+    {
+      "id": "using-agent-skills",
+      "description": "Discovers and invokes agent skills. Use when starting a session or when you need to discover which skill applies to the current task. This is the meta-skill that governs how all other skills are discovered and invoked.",
+      "keywords": [
+        "skills",
+        "agent",
+        "skill",
+        "applies",
+        "current",
+        "discover",
+        "discovered",
+        "discovers",
+        "governs",
+        "agents",
+        "currents",
+        "govern"
+      ]
+    },
+    {
+      "id": "wayfinder",
+      "description": "Plan a huge chunk of work — more than one agent session can hold — as a shared map of investigation tickets. Chart the route through fog, resolve one ticket per session, until the way to the destination is clear.",
+      "keywords": [
+        "session",
+        "wayfinder",
+        "agent",
+        "chart",
+        "chunk",
+        "clear",
+        "destination",
+        "fog",
+        "hold",
+        "sessions",
+        "wayfinders",
+        "agents"
+      ]
+    },
+    {
+      "id": "writing-great-skills",
+      "description": "Reference for authoring and editing skills in this harness. Use when: create skill, edit skill, write SKILL.md, improve a skill, skill too long, skill not triggering, add a new capability to the harness.",
+      "keywords": [
+        "skill",
+        "skills",
+        "harness",
+        "great",
+        "writing",
+        "authoring",
+        "capability",
+        "create",
+        "edit",
+        "greats",
+        "writ",
+        "author"
+      ]
+    }
+  ]
+}

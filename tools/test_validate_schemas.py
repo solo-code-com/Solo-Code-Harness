@@ -168,10 +168,25 @@ def test_validate_skill_valid():
     with tempfile.NamedTemporaryFile(
         suffix=".md", mode="w", delete=False, encoding="utf-8"
     ) as f:
-        f.write("---\nname: my-skill\ndescription: does stuff\nslash: /my-skill\n---\n")
+        f.write(
+            "---\nname: my-skill\n"
+            "description: does stuff for a valid skill\nslash: /my-skill\n---\n"
+        )
         path = Path(f.name)
     errors = validate_skill(path)
     assert errors == []
+
+
+def test_validate_skill_rejects_a_description_below_the_floor():
+    """A 10-character description is the failure the 15-character floor exists for."""
+    with tempfile.NamedTemporaryFile(
+        suffix=".md", mode="w", delete=False, encoding="utf-8"
+    ) as f:
+        f.write("---\nname: my-skill\ndescription: does stuff\nslash: /my-skill\n---\n")
+        path = Path(f.name)
+    errors = validate_skill(path)
+    assert len(errors) == 1
+    assert "(floor 15)" in errors[0]
 
 
 def test_validate_skill_missing_name():

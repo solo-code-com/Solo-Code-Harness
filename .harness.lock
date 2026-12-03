@@ -11,9 +11,9 @@
 [harness]
 version = "4.3.1"
 source = "solo-code-io/solo-code-cli"
-generated_at = "2026-12-03T01:35:36Z"
+generated_at = "2026-12-03T04:12:48Z"
 mode = "root"
-content_fingerprint = "sha256:ec973e1932239faa72c748b742561ed2e99c88b68c9d9993e438742efb0aecfd"
+content_fingerprint = "sha256:eb160626285da00a4c7148d634ce87a5c6dae4bb7be7ad35982203b60623f0a0"
 # sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
 
 # --- ENGINE STATUS (v4.3.1) ---
@@ -82,6 +82,7 @@ paths = [
     "tools/antigravity_delegate.py",
     "tools/antigravity_probe.py",
     "tools/bench_garden.py",
+    "tools/bench_skill_router.py",
     "tools/benchmark_executors.py",
     "tools/check_bypass_claims.py",
     "tools/check_lint_budget.py",
@@ -149,7 +150,9 @@ paths = [
     "tools/session_registry.py",
     "tools/shared_state.py",
     "tools/shared_state_schema.sql",
+    "tools/skill_index.py",
     "tools/skill_proposal.py",
+    "tools/skill_router.py",
     "tools/skills_engine.py",
     "tools/task_receipt.py",
     "tools/test_adversarial_harness.py",
@@ -220,6 +223,7 @@ paths = [
     "tools/test_shared_state.py",
     "tools/test_single_shot_to_receipt.py",
     "tools/test_skill_proposal.py",
+    "tools/test_skill_router.py",
     "tools/test_stdlib_only.py",
     "tools/test_task_receipt.py",
     "tools/test_text_hygiene.py",

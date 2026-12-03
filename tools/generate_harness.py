@@ -73,6 +73,15 @@ def _load_mirror_manifest():
     return mirror_manifest
 
 
+def _load_skill_index():
+    """Import the sibling skill_index module (tools/ may not be on sys.path)."""
+    if str(TOOLS_DIR) not in sys.path:
+        sys.path.insert(0, str(TOOLS_DIR))
+    import skill_index
+
+    return skill_index
+
+
 def load_skip_list(skip_file: Path) -> set[str]:
     """Read skill names to skip (one per line). Returns empty set on error."""
     if not skip_file.is_file():
@@ -371,6 +380,12 @@ def _generate(
             kilo_root, root / ".opencode", root, skip_names=skip_names, owned=owned
         )
         rc = rc or oc_rc
+
+    # Committed, not a mirror: the router reads this index, so a SKILL.md edit
+    # that never regenerates it leaves the router scoring stale text.
+    print("\n--- Skill index (.kilo/skill-index.json) ---")
+    index_count = _load_skill_index().write(root)
+    print(f"Skill index written: {index_count} skills")
 
     # `.agents/skills/` is the vendor-neutral copy OpenCode reads; no single CLI
     # owns this path.

@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools import garden  # noqa: E402
+from tools import garden, skill_index  # noqa: E402
 
 
 def _write(path: Path, text: str) -> None:
@@ -1625,3 +1625,130 @@ def test_historical_doc_is_skipped_by_the_citation_check(tmp_path):
     fresh.write_text("Run `tools/codex_guard.py` now.\n", encoding="utf-8")
     issues = garden.check_doc_paths(root=tmp_path)
     assert any("fresh.md" in issue for issue in issues), issues
+
+
+# ─── check_skill_index (.kilo/skill-index.json vs .kilo/skill/) ─────────────
+
+
+def _skill_index_fixture(tmp_path: Path, skill_ids: tuple[str, ...]) -> Path:
+    """Temp harness root holding .kilo/skill/<id>/SKILL.md, with no index yet."""
+    for skill_id in skill_ids:
+        _write(
+            tmp_path / ".kilo" / "skill" / skill_id / "SKILL.md",
+            f"---\ndescription: {skill_id} skill.\n---\n# {skill_id}\n",
+        )
+    return tmp_path
+
+
+def _write_skill_index(
+    root: Path, skills: list[dict], *, schema: int = skill_index.SCHEMA
+) -> None:
+    """Write the index directly; write() would hide a one-field mismatch."""
+    _write(
+        root / ".kilo" / "skill-index.json",
+        json.dumps({"schema": schema, "skills": skills}, indent=2) + "\n",
+    )
+
+
+def test_check_skill_index_reports_a_missing_index(tmp_path):
+    _skill_index_fixture(tmp_path, ("alpha",))
+
+    issues = garden.check_skill_index(tmp_path)
+
+    assert len(issues) == 1, issues
+    assert ".kilo/skill-index.json" in issues[0]
+    assert "run python tools/skill_index.py" in issues[0]
+
+
+def test_check_skill_index_reports_unparseable_json(tmp_path):
+    _skill_index_fixture(tmp_path, ("alpha",))
+    _write(tmp_path / ".kilo" / "skill-index.json", "{not json")
+
+    issues = garden.check_skill_index(tmp_path)
+
+    assert len(issues) == 1, issues
+    assert "does not parse" in issues[0]
+
+
+def test_check_skill_index_reports_a_wrong_schema(tmp_path):
+    _skill_index_fixture(tmp_path, ("alpha",))
+    _write_skill_index(tmp_path, skill_index.build(tmp_path)["skills"], schema=99)
+
+    issues = garden.check_skill_index(tmp_path)
+
+    assert len(issues) == 1, issues
+    assert "records schema 99" in issues[0]
+    assert f"expected {skill_index.SCHEMA}" in issues[0]
+
+
+def test_check_skill_index_reports_a_missing_skill(tmp_path):
+    """A skill directory with no index entry is named by its id."""
+    _skill_index_fixture(tmp_path, ("alpha", "beta"))
+    entries = [e for e in skill_index.build(tmp_path)["skills"] if e["id"] != "beta"]
+    _write_skill_index(tmp_path, entries)
+
+    issues = garden.check_skill_index(tmp_path)
+
+    assert issues == ["missing skill: beta"], issues
+
+
+def test_check_skill_index_reports_a_stale_skill(tmp_path):
+    """An index entry with no skill directory on disk is named by its id."""
+    _skill_index_fixture(tmp_path, ("alpha",))
+    entries = skill_index.build(tmp_path)["skills"]
+    entries.append({"id": "ghost", "description": "gone.", "keywords": ["ghost"]})
+    _write_skill_index(tmp_path, entries)
+
+    issues = garden.check_skill_index(tmp_path)
+
+    assert issues == ["stale skill: ghost"], issues
+
+
+def test_check_skill_index_reports_a_changed_description(tmp_path):
+    _skill_index_fixture(tmp_path, ("alpha",))
+    entries = skill_index.build(tmp_path)["skills"]
+    entries[0]["description"] = "a different claim"
+    _write_skill_index(tmp_path, entries)
+
+    issues = garden.check_skill_index(tmp_path)
+
+    assert issues == ["changed skill: alpha"], issues
+
+
+def test_check_skill_index_reports_changed_keywords(tmp_path):
+    _skill_index_fixture(tmp_path, ("alpha",))
+    entries = skill_index.build(tmp_path)["skills"]
+    entries[0]["keywords"] = ["unrelated"]
+    _write_skill_index(tmp_path, entries)
+
+    issues = garden.check_skill_index(tmp_path)
+
+    assert issues == ["changed skill: alpha"], issues
+
+
+def test_check_skill_index_is_clean_when_it_matches(tmp_path):
+    _skill_index_fixture(tmp_path, ("alpha", "beta"))
+    _write_skill_index(tmp_path, skill_index.build(tmp_path)["skills"])
+
+    assert garden.check_skill_index(tmp_path) == []
+
+
+def test_main_counts_a_drifted_skill_index(tmp_path, monkeypatch, capsys):
+    """A drifted index reaches the summary total, not a silent pass.
+
+    An empty temp root is not a clean harness, so the three checks that report
+    their own missing engine trees and lock are stubbed out; the index drift
+    must still be the finding that fails the run.
+    """
+    monkeypatch.setattr(garden, "ROOT", tmp_path)
+    _skill_index_fixture(tmp_path, ("alpha",))
+    _write_skill_index(tmp_path, [])
+    for name in ("check_gemini", "check_opencode", "check_harness_fingerprint"):
+        monkeypatch.setattr(garden, name, lambda *args, **kwargs: [])
+
+    rc = garden.main([])
+
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "missing skill: alpha" in out
+    assert "Total drift issues: 0" not in out

@@ -1701,6 +1701,62 @@ def _key_from_env_file(env_file: Path) -> str:
     return ""
 
 
+def check_skill_index(root: Path = ROOT) -> list[str]:
+    """Verify the committed `.kilo/skill-index.json` matches `.kilo/skill/`.
+
+    The index is committed and derived, so it can go stale exactly like a
+    mirror: a skill added, renamed or re-described in `.kilo/skill/` leaves the
+    router scoring an index nobody rebuilt. Issues name the skill, never a JSON
+    fragment -- a drifted `keywords` list is not something to read in a gate
+    line, it is something to regenerate.
+    """
+    from tools import skill_index
+
+    rel = skill_index.INDEX_REL.as_posix()
+    rebuild = "run python tools/skill_index.py"
+    try:
+        raw = (root / skill_index.INDEX_REL).read_text(encoding="utf-8")
+    except OSError:
+        return [f"skill_index_stale: {rel} is missing - {rebuild}"]
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return [f"skill_index_stale: {rel} does not parse ({exc}) - {rebuild}"]
+    entries = data.get("skills") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return [
+            f"skill_index_stale: {rel} does not parse into a skill index "
+            f"(expected an object with a `skills` list) - {rebuild}"
+        ]
+
+    issues: list[str] = []
+    recorded = data.get("schema")
+    if recorded != skill_index.SCHEMA:
+        issues.append(
+            f"skill_index_stale: {rel} records schema {recorded!r}, "
+            f"expected {skill_index.SCHEMA} - {rebuild}"
+        )
+
+    built = {str(entry["id"]): entry for entry in skill_index.build(root)["skills"]}
+    committed = {
+        str(entry["id"]): entry
+        for entry in entries
+        if isinstance(entry, dict) and "id" in entry
+    }
+    for skill_id in sorted(built.keys() - committed.keys()):
+        issues.append(f"missing skill: {skill_id}")
+    for skill_id in sorted(committed.keys() - built.keys()):
+        issues.append(f"stale skill: {skill_id}")
+    for skill_id in sorted(built.keys() & committed.keys()):
+        fresh = built[skill_id]
+        old = committed[skill_id]
+        if fresh.get("description") != old.get("description") or fresh.get(
+            "keywords"
+        ) != old.get("keywords"):
+            issues.append(f"changed skill: {skill_id}")
+    return issues
+
+
 def check_skill_refs(root: Path = ROOT) -> list[str]:
     """Verify skill names cited as skills resolve to a real skill.
 
@@ -2138,6 +2194,18 @@ def main(argv: list[str] | None = None) -> int:
         all_issues.extend(launcher_issues)
     else:
         print("[OK] Launcher defaults")
+
+    # Skill index — is the committed .kilo/skill-index.json derived from
+    # .kilo/skill/ as it stands now?
+    print("\n=== Skill index (.kilo/skill-index.json) ===")
+    index_issues = check_skill_index(ROOT)
+    if index_issues:
+        print("[DRIFT] Skill index (.kilo/skill-index.json):")
+        for i in index_issues:
+            print(f"  {i}")
+        all_issues.extend(index_issues)
+    else:
+        print("[OK] Skill index (.kilo/skill-index.json)")
 
     # Skill references — does the router point at skills that exist?
     print("\n--- Skill References ---")
