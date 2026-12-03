@@ -11,9 +11,9 @@
 [harness]
 version = "4.3.1"
 source = "solo-code-io/solo-code-cli"
-generated_at = "2026-12-03T13:51:01Z"
+generated_at = "2026-12-03T16:25:24Z"
 mode = "root"
-content_fingerprint = "sha256:2fd96dc18dee14ea53bafbda5ef1575ef7c7d46ffb3aeeda5c6bd66dce5655d9"
+content_fingerprint = "sha256:b656e9ee8d485e1a6774567827f93112adaba6a67b9041499626a90f3c96c16e"
 # sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
 
 # --- ENGINE STATUS (v4.3.1) ---
@@ -118,6 +118,7 @@ paths = [
     "tools/free_delegate.py",
     "tools/garden.py",
     "tools/generate_harness.py",
+    "tools/gov_gate.py",
     "tools/guard_hook.py",
     "tools/guard_rules.py",
     "tools/gui/index.html",
@@ -183,6 +184,7 @@ paths = [
     "tools/test_free_delegate.py",
     "tools/test_garden.py",
     "tools/test_generate_harness.py",
+    "tools/test_gov_gate.py",
     "tools/test_guard.py",
     "tools/test_guard_rules.py",
     "tools/test_gui_server.py",
