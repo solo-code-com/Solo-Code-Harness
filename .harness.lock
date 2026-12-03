@@ -11,9 +11,9 @@
 [harness]
 version = "4.3.1"
 source = "solo-code-io/solo-code-cli"
-generated_at = "2026-12-03T04:57:22Z"
+generated_at = "2026-12-03T05:27:33Z"
 mode = "root"
-content_fingerprint = "sha256:e100a7ff43920edd4e02ace08c0fb1803465ccc6cee4da0457c314c355001740"
+content_fingerprint = "sha256:5690ac09681ecdd4a2321a0c1aef5c4b9c3c7be341f29d9d987e43dd3306152e"
 # sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
 
 # --- ENGINE STATUS (v4.3.1) ---
@@ -195,6 +195,7 @@ paths = [
     "tools/test_kilo_cli_delegate.py",
     "tools/test_kilo_executor_mode.py",
     "tools/test_kilo_server_manager.py",
+    "tools/test_kilo_skill_router.py",
     "tools/test_memory_manager_hook.py",
     "tools/test_mirror_manifest.py",
     "tools/test_model_api.py",
