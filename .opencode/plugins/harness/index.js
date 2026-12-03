@@ -24,6 +24,8 @@ import { execFileSync } from "node:child_process"
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
+import { hintFor, loadIndex } from "./skill-router.js"
+
 const STATE_DIR = ".solocode"
 
 function note(directory, line) {
@@ -238,6 +240,34 @@ export default {
         })
       } catch (error) {
         note(directory, `context hook unavailable: ${error}`)
+      }
+
+      // The skill router: name the one to three skills worth loading for this
+      // turn. Scored in-process because spawning Python for it costs more than
+      // this hook's whole budget. The body swallows every error - a missing or
+      // broken index must never break a session - and appends nothing when
+      // there is no hint to give.
+      try {
+        ctx.session.hook("context", (event) => {
+          try {
+            const messages = Array.isArray(event?.messages) ? event.messages : []
+            const prompts = messages.filter((entry) => entry?.role === "user")
+            const last = prompts[prompts.length - 1]
+            if (!last) return
+            const prompt = (Array.isArray(last.content) ? last.content : [])
+              .filter((part) => part?.type === "text")
+              .map((part) => part.text)
+              .join("")
+            const hint = hintFor(loadIndex(directory), prompt)
+            if (hint) {
+              event.system.push({ type: "text", text: `\n<skill_hint>\n${hint}\n</skill_hint>\n` })
+            }
+          } catch {
+            // a broken index must not break a session
+          }
+        })
+      } catch (error) {
+        note(directory, `skill router hook unavailable: ${error}`)
       }
 
       // Replaces the pre_compact hook: leave a checkpoint the next session can read.

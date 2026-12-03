@@ -11,9 +11,9 @@
 [harness]
 version = "4.3.1"
 source = "solo-code-io/solo-code-cli"
-generated_at = "2026-12-03T04:12:48Z"
+generated_at = "2026-12-03T04:57:22Z"
 mode = "root"
-content_fingerprint = "sha256:eb160626285da00a4c7148d634ce87a5c6dae4bb7be7ad35982203b60623f0a0"
+content_fingerprint = "sha256:e100a7ff43920edd4e02ace08c0fb1803465ccc6cee4da0457c314c355001740"
 # sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
 
 # --- ENGINE STATUS (v4.3.1) ---
@@ -224,6 +224,7 @@ paths = [
     "tools/test_single_shot_to_receipt.py",
     "tools/test_skill_proposal.py",
     "tools/test_skill_router.py",
+    "tools/test_skill_router_parity.py",
     "tools/test_stdlib_only.py",
     "tools/test_task_receipt.py",
     "tools/test_text_hygiene.py",
