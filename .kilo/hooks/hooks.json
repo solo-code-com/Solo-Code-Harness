@@ -118,6 +118,12 @@
         "description": "Bootstrap session state, detect package manager, load context"
       },
       {
+        "id": "session:handoff-inject",
+        "matcher": "*",
+        "hook": "node .kilo/hooks/session/handoff-inject.js",
+        "description": "Inject the fresh handoff block from .solocode/context-checkpoint.json"
+      },
+      {
         "id": "session:continual-learning",
         "matcher": "*",
         "hook": "node .kilo/hooks/learnings/learn.js sessionStart",

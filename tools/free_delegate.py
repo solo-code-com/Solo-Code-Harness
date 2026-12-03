@@ -485,6 +485,14 @@ def delegate(args: argparse.Namespace) -> int:
     if not prompt.strip():
         _stderr("free_delegate: empty prompt")
         return 2
+    if args.handoff is not None:
+        prefix = _load_sibling("context_pack").handoff_prefix(
+            args.handoff or None, root=ROOT
+        )
+        if prefix:
+            prompt = prefix + prompt
+        else:
+            _stderr("[handoff] no fresh checkpoint; using the prompt as given")
 
     child_env = dict(os.environ)
     anthropic = env.get("FREEMODE_BASE_URL_Anthropic", "https://cc.freemodel.dev")
@@ -733,6 +741,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "prompt", nargs="?", default="", help="Self-contained brief for the worker"
+    )
+    parser.add_argument(
+        "--handoff",
+        nargs="?",
+        const="",
+        default=None,
+        help="Prepend a fresh context handoff from PATH (default: the checkpoint)",
     )
     parser.add_argument("--prompt-file", help="Read the brief from a file instead")
     parser.add_argument("--platform", choices=["claude", "chatgpt"], required=True)

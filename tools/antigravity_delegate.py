@@ -27,7 +27,10 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools import workspace_snapshot  # noqa: E402
+from tools import (  # noqa: E402
+    context_pack,
+    workspace_snapshot,
+)
 from tools.shared_state import SharedState  # noqa: E402
 
 try:
@@ -544,6 +547,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("prompt", help="Self-contained task for the worker")
     parser.add_argument(
+        "--handoff",
+        nargs="?",
+        const="",
+        default=None,
+        help="Prepend a fresh context handoff from PATH (default: the checkpoint)",
+    )
+    parser.add_argument(
         "--model", default=DEFAULT_MODEL, help=f"Model ID (default: {DEFAULT_MODEL})"
     )
     parser.add_argument(
@@ -721,6 +731,16 @@ def main(argv: list[str] | None = None) -> int:
         _stderr("agy binary not found; provide --agy-bin or install Antigravity CLI")
         return 1
 
+    # The handoff prefixes the task itself: build_prompt() puts the guardrail and
+    # the mode line in front of whatever task text it is given, so prefixing here
+    # yields GUARDRAIL <handoff> task instead of burying the constraints.
+    brief_len = len(args.prompt)
+    if args.handoff is not None:
+        prefix = context_pack.handoff_prefix(args.handoff or None, root=ROOT)
+        if prefix:
+            args.prompt = prefix + args.prompt
+        else:
+            _stderr("[handoff] no fresh checkpoint; using the prompt as given")
     prompt = build_prompt(
         args.prompt,
         allow_dir=allowed_relative,
@@ -729,11 +749,15 @@ def main(argv: list[str] | None = None) -> int:
         allow_tools=args.allow_tools,
     )
     if len(prompt) > MAX_PROMPT_CHARS:
+        added = (
+            "the guardrail and handoff add"
+            if args.handoff is not None
+            else "the guardrail adds"
+        )
         _stderr(
             f"[guard] final prompt is {len(prompt)} characters; the limit is "
             f"{MAX_PROMPT_CHARS} because the command line accepts 32767. "
-            f"The brief is {len(args.prompt)} and the guardrail adds "
-            f"{len(prompt) - len(args.prompt)}."
+            f"The brief is {brief_len} and {added} {len(prompt) - brief_len}."
         )
         return 2
     before = (

@@ -40,7 +40,7 @@ import session_registry  # noqa: E402
 import tier_gate  # noqa: E402
 import worktree  # noqa: E402
 
-from tools import opencode_delegate  # noqa: E402
+from tools import context_pack, opencode_delegate  # noqa: E402
 
 #: Captured before any fixture replaces it, so one test can call the real arm.
 _REAL_RUN_KILO_FALLBACK = opencode_delegate._run_kilo_fallback
@@ -2977,3 +2977,71 @@ def test_cascade_budget_exhausted_skips_the_next_attempt(monkeypatch, tmp_path, 
     assert len(run_called) == 1
     err = capsys.readouterr().err
     assert "[cascade] budget exhausted before the next attempt" in err
+
+
+# ── --handoff ────────────────────────────────────────────────────────────────
+
+
+def _handoff_repo(root: Path, *, pack_sha: str = "abc1234") -> None:
+    """A fake .git at HEAD abc1234 plus a schema-2 pack carrying `pack_sha`."""
+    git = root / ".git" / "refs" / "heads"
+    git.mkdir(parents=True)
+    (root / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (git / "main").write_text("abc1234" + "0" * 33 + "\n", encoding="utf-8")
+    context_pack.write(
+        context_pack.pack(
+            branch="main",
+            sha=pack_sha,
+            targets=[{"path": "tools/a.py", "lines": [1, 2], "intent": "do a"}],
+            decisions=[],
+            verify=["cmd"],
+            tier="client",
+            executor_mode="on",
+            locked_paths=[],
+        ),
+        root=root,
+    )
+
+
+def _handoff_prompt(monkeypatch, tmp_path, *, pack_sha: str) -> str:
+    """The prompt main() hands to the worker for a run with --handoff."""
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    _handoff_repo(ws, pack_sha=pack_sha)
+    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
+    _reach_the_wrapper(monkeypatch, tmp_path)
+
+    seen: dict = {}
+
+    def fake_run(**kwargs):
+        seen.update(kwargs)
+        return _ok_result()
+
+    monkeypatch.setattr(opencode_delegate, "run_opencode_cli", fake_run)
+
+    # No --no-guardrail: the handoff has to sit behind the constraints, so this
+    # run keeps both. --handoff stays last so nargs="?" cannot swallow the brief.
+    argv = [
+        "do it",
+        "--cascade",
+        "off",
+        "--directory",
+        str(ws / "src"),
+        "--handoff",
+    ]
+    assert opencode_delegate.main(argv) == 0
+    return seen["prompt"]
+
+
+def test_handoff_flag_prefixes_the_prompt(monkeypatch, tmp_path):
+    prompt = _handoff_prompt(monkeypatch, tmp_path, pack_sha="abc1234")
+    assert prompt.startswith("STRICT OPERATING CONSTRAINTS")
+    assert "<handoff" in prompt
+    assert prompt.index("<handoff") > prompt.index("STRICT OPERATING CONSTRAINTS")
+
+
+def test_handoff_flag_with_a_stale_pack_leaves_the_prompt_alone(monkeypatch, tmp_path):
+    assert (
+        _handoff_prompt(monkeypatch, tmp_path, pack_sha="deadbee")
+        == opencode_delegate.GUARDRAIL + "do it"
+    )

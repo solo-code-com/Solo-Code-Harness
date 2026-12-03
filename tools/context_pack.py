@@ -33,6 +33,7 @@ Usage:
 
 from __future__ import annotations
 
+import argparse
 import copy
 import json
 import re
@@ -323,6 +324,11 @@ def _size(value: dict) -> int:
     return len(json.dumps(value, separators=(",", ":")))
 
 
+def _as_list(value: object) -> list:
+    """A JSON field as a list, or [] when it is not one (matches the JS Array.isArray)."""
+    return value if isinstance(value, list) else []
+
+
 def trim(pack: dict, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
     """Shrink a pack to `max_chars`, dropping the cheapest data first.
 
@@ -335,7 +341,7 @@ def trim(pack: dict, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
     if _size(result) <= max_chars:
         return result
 
-    decisions = result.get("decisions")
+    decisions = _as_list(result.get("decisions"))
     while decisions:
         decisions.pop()
         if not decisions:
@@ -343,8 +349,13 @@ def trim(pack: dict, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
         if _size(result) <= max_chars:
             return result
 
-    for target in result.get("targets", []):
+    targets = [t for t in _as_list(result.get("targets")) if isinstance(t, dict)]
+    for target in targets:
         target.pop("lines", None)
+    if isinstance(result.get("targets"), list):
+        result["targets"] = targets
+    else:
+        result.pop("targets", None)
     if _size(result) <= max_chars:
         return result
 
@@ -366,19 +377,33 @@ def _checkpoint_path(root: Path) -> Path:
     return Path(root) / ".solocode" / "context-checkpoint.json"
 
 
-def write(pack: dict, root: Path = ROOT) -> int:
-    """Trim, serialise compactly and write the checkpoint; return bytes written."""
+def _write_file(pack: dict, path: Path) -> int:
+    """Trim, serialise compactly and write `pack` to `path`; return bytes written."""
     trimmed = trim(pack)
     text = json.dumps(trimmed, separators=(",", ":")) + "\n"
-    path = _checkpoint_path(root)
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8", newline="\n")
     return len(text.encode("utf-8"))
 
 
+def write(pack: dict, root: Path = ROOT) -> int:
+    """Trim, serialise compactly and write the checkpoint; return bytes written."""
+    return _write_file(pack, _checkpoint_path(root))
+
+
+def read_path(path: Path) -> dict:
+    """Read a pack from any path, with the same fail-safe rules as `read`."""
+    return _read_file(Path(path))
+
+
 def read(root: Path = ROOT) -> dict:
     """Read the checkpoint, normalising the legacy v1 shape to schema 1."""
-    path = _checkpoint_path(root)
+    return _read_file(_checkpoint_path(root))
+
+
+def _read_file(path: Path) -> dict:
+    """Decode a checkpoint file, normalising the legacy v1 shape to schema 1."""
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
@@ -472,7 +497,7 @@ def staleness(pack: dict, root: Path = ROOT) -> str | None:
 
 def to_db_row(pack: dict) -> dict:
     """The session_log columns a handoff writes, as JSON strings."""
-    targets = [dict(target) for target in pack.get("targets", [])]
+    targets = [dict(t) for t in _as_list(pack.get("targets")) if isinstance(t, dict)]
     first = targets[0] if targets else {}
     path = str(first.get("path", ""))
     intent = str(first.get("intent", ""))
@@ -494,3 +519,172 @@ def to_db_row(pack: dict) -> dict:
         "commits": json.dumps([sha] if sha else []),
         "verification": json.dumps(pack.get("verify", [])),
     }
+
+
+def _flat(value: object) -> str:
+    """Flatten a value onto one line and remove its angle brackets.
+
+    Every whitespace run collapses to one space, then every `<` and `>` is
+    dropped, so a field can neither break a line nor emit a closing tag: the
+    block delimiters stay the only angle brackets in the rendered text.
+    """
+    text = " ".join(str(value).split())
+    return text.replace("<", "").replace(">", "")
+
+
+def _render_target(target: dict) -> str:
+    """One target as `path[:start-end][ intent]`, or "" for a non-dict entry."""
+    if not isinstance(target, dict):
+        return ""
+    text = _flat(target.get("path") or "")
+    lines = target.get("lines")
+    if isinstance(lines, list) and len(lines) == 2:
+        text += f":{lines[0]}-{lines[1]}"
+    intent = _flat(target.get("intent") or "")
+    if intent:
+        text += " " + intent
+    return text
+
+
+def render_handoff(pack: dict) -> str:
+    """Render a pack as the deterministic text block a model boundary reads.
+
+    Empty sections are omitted entirely, every field is flattened onto one
+    line, and there is no trailing newline, so a JS port can match it byte for
+    byte.
+    """
+    header = "<handoff"
+    for key in ("branch", "sha"):
+        value = _flat(pack.get(key) or "")
+        if value:
+            header += f" {key}={value}"
+    out = [header + ">"]
+
+    targets = [_render_target(target) for target in _as_list(pack.get("targets"))]
+    if targets:
+        out.append("targets: " + " ; ".join(targets))
+
+    guards = pack.get("guards")
+    if isinstance(guards, dict) and guards:
+        line = "guards: tier=" + _flat(guards.get("tier") or "")
+        line += " executor=" + _flat(guards.get("executor_mode") or "")
+        locked = [_flat(path) for path in _as_list(guards.get("locked_paths"))]
+        if locked:
+            line += " locked=" + ",".join(locked)
+        out.append(line)
+
+    decisions = [_flat(entry) for entry in _as_list(pack.get("decisions"))]
+    if decisions:
+        out.append("decisions: " + " | ".join(decisions))
+
+    verify = [_flat(entry) for entry in _as_list(pack.get("verify"))]
+    if verify:
+        out.append("verify: " + " ; ".join(verify))
+
+    out.append("</handoff>")
+    return "\n".join(out)
+
+
+def handoff_prefix(path: Path | None = None, root: Path = ROOT) -> str:
+    """The rendered handoff block plus a blank line, or "" when none is usable."""
+    try:
+        target = Path(path) if path else _checkpoint_path(root)
+        packed = read_path(target)
+        if not _renderable(packed, root):
+            return ""
+        return render_handoff(packed) + "\n\n"
+    except Exception:  # noqa: BLE001 — a handoff must never break a delegation
+        return ""
+
+
+def _renderable(pack: dict, root: Path) -> bool:
+    """True only when the pack is schema-tagged, complete, and provably fresh.
+
+    Unreadable git state fails closed: `staleness` reports None both for a pack
+    that matches and for a tree git cannot describe, so the state is checked
+    here before it is trusted.
+    """
+    if not pack or "schema" not in pack or not pack.get("targets"):
+        return False
+    if not pack.get("branch") or not pack.get("sha"):
+        return False
+    current_branch, current_sha = _git_state(root)
+    if current_branch is None or current_sha is None:
+        return False
+    return staleness(pack, root) is None
+
+
+def _cli_parser() -> argparse.ArgumentParser:
+    """The argument parser for the render/read/write CLI."""
+    parser = argparse.ArgumentParser(
+        prog="context_pack",
+        description="Render, read or write a context handoff pack.",
+    )
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
+        "--render", action="store_true", help="print the text block for a fresh pack"
+    )
+    mode.add_argument("--read", action="store_true", help="print the pack as JSON")
+    mode.add_argument(
+        "--write", action="store_true", help="write a pack built from --spec"
+    )
+    parser.add_argument(
+        "path", nargs="?", default=None, help="input path (default: the checkpoint)"
+    )
+    parser.add_argument(
+        "--root", default=str(ROOT), help="repo root used for git state"
+    )
+    parser.add_argument("--spec", default=None, help="JSON spec for --write")
+    parser.add_argument("--path", dest="out_path", default=None, help="output path")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the CLI; a handoff render never raises and never breaks a session."""
+    args = _cli_parser().parse_args(argv)
+    root = Path(args.root)
+    if args.render:
+        path = Path(args.path) if args.path else _checkpoint_path(root)
+        try:
+            loaded = read_path(path)
+            if not _renderable(loaded, root):
+                return 0
+            print(render_handoff(loaded))
+        except Exception:  # noqa: BLE001 — a handoff must never break a session
+            return 0
+        return 0
+    if args.read:
+        path = Path(args.path) if args.path else _checkpoint_path(root)
+        print(json.dumps(read_path(path)))
+        return 0
+    if not args.spec:
+        print("--write needs --spec FILE", file=sys.stderr)
+        return 1
+    try:
+        spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        print(f"cannot read spec: {args.spec}", file=sys.stderr)
+        return 1
+    if not isinstance(spec, dict) or not isinstance(spec.get("targets"), list):
+        print("spec must be a JSON object with a targets list", file=sys.stderr)
+        return 1
+    branch, sha = _git_state(root)
+    out = Path(args.out_path) if args.out_path else _checkpoint_path(root)
+    try:
+        built = pack(
+            branch=spec.get("branch") or branch,
+            sha=spec.get("sha") or sha,
+            targets=spec["targets"],
+            decisions=spec.get("decisions"),
+            verify=spec.get("verify"),
+        )
+        written = _write_file(built, out)
+    except (OSError, TypeError, ValueError):
+        print("cannot write pack", file=sys.stderr)
+        return 1
+    print(written)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

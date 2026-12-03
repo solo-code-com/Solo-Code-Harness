@@ -56,6 +56,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 try:
+    import context_pack
     import control_paths
     import guard_rules
     import protected_state
@@ -63,6 +64,7 @@ try:
     import worktree
 except ImportError:  # pragma: no cover - script-dir import path
     from tools import (  # noqa: E402
+        context_pack,
         control_paths,
         guard_rules,
         protected_state,
@@ -606,6 +608,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Self-contained task prompt (inline all needed context)",
     )
     parser.add_argument(
+        "--handoff",
+        nargs="?",
+        const="",
+        default=None,
+        help="Prepend a fresh context handoff from PATH (default: the checkpoint)",
+    )
+    parser.add_argument(
         "--server",
         default=DEFAULT_SERVER,
         help=f"Kilo server URL for --attach (default: {DEFAULT_SERVER})",
@@ -791,15 +800,28 @@ def main(argv: list[str] | None = None) -> int:
 
     _stderr(f"Using Kilo binary: {kilo_binary}")
 
-    # ── Prepend guardrail unless disabled ──
+    # ── Prepend the handoff, then the guardrail ──
+    # The constraints come first and the state block second, so the handoff data
+    # never buries the rules that govern it.
     prompt = args.prompt
+    if args.handoff is not None:
+        prefix = context_pack.handoff_prefix(args.handoff or None, root=ROOT)
+        if prefix:
+            prompt = prefix + prompt
+        else:
+            _stderr("[handoff] no fresh checkpoint; using the prompt as given")
     if not args.no_guardrail:
         prompt = GUARDRAIL + prompt
     if len(prompt) > MAX_PROMPT_CHARS:
+        added = (
+            "the guardrail and handoff add"
+            if args.handoff is not None
+            else "the guardrail adds"
+        )
         _stderr(
             f"[guard] final prompt is {len(prompt)} characters; the limit is "
             f"{MAX_PROMPT_CHARS} because the command line accepts 32767. "
-            f"The brief is {len(args.prompt)} and the guardrail adds "
+            f"The brief is {len(args.prompt)} and {added} "
             f"{len(prompt) - len(args.prompt)}."
         )
         return 2

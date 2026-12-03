@@ -33,7 +33,7 @@ import post_run_checks  # noqa: E402
 import session_registry  # noqa: E402
 import worktree  # noqa: E402
 
-from tools import kilo_cli_delegate  # noqa: E402
+from tools import context_pack, kilo_cli_delegate  # noqa: E402
 
 
 def _registry():
@@ -1479,3 +1479,63 @@ def test_control_path_violation_exits_three(monkeypatch, tmp_path, capsys):
     err = capsys.readouterr().err
     assert "[control-path] worker changed harness control paths:" in err
     assert "tools/guard_rules.py" in err
+
+
+# ── context handoff prefix ───────────────────────────────────────────────────
+
+
+def _handoff_repo(root: Path, *, pack_sha: str = "abc1234") -> None:
+    """A fake `.git` at HEAD abc1234 plus a schema-2 pack naming `pack_sha`."""
+    git = root / ".git"
+    (git / "refs" / "heads").mkdir(parents=True)
+    (git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (git / "refs" / "heads" / "main").write_text(
+        "abc1234" + "0" * 33 + "\n", encoding="utf-8"
+    )
+    context_pack.write(
+        context_pack.pack(
+            branch="main",
+            sha=pack_sha,
+            targets=[{"path": "tools/a.py", "lines": [1, 2], "intent": "do a"}],
+            decisions=[],
+            verify=["cmd"],
+            tier="client",
+            executor_mode="on",
+            locked_paths=[],
+        ),
+        root=root,
+    )
+
+
+def _handoff_prompt(monkeypatch, tmp_path, *, pack_sha: str) -> str:
+    """The prompt main() hands to the runner for a `--handoff` run."""
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    _handoff_repo(ws, pack_sha=pack_sha)
+    monkeypatch.setattr(kilo_cli_delegate, "ROOT", ws)
+    _reach_the_runner(monkeypatch)
+    monkeypatch.setattr(kilo_cli_delegate, "_server_healthy", lambda _url: True)
+    monkeypatch.setattr(kilo_cli_delegate, "USAGE_LOG", tmp_path / "kilo-usage.jsonl")
+
+    seen: dict[str, object] = {}
+    monkeypatch.setattr(
+        kilo_cli_delegate, "run_kilo_cli", lambda **kw: seen.update(kw) or _ok_result()
+    )
+
+    kilo_cli_delegate.main(["do it", "--directory", str(ws / "src"), "--handoff"])
+    return str(seen["prompt"])
+
+
+def test_handoff_prefixes_between_guardrail_and_task(monkeypatch, tmp_path):
+    p = _handoff_prompt(monkeypatch, tmp_path, pack_sha="abc1234")
+
+    assert p.startswith("STRICT OPERATING CONSTRAINTS")
+    assert "<handoff" in p
+    assert p.index("<handoff") > p.index("STRICT OPERATING CONSTRAINTS")
+    assert p.index("<handoff") < p.index("do it")
+
+
+def test_handoff_with_a_stale_pack_leaves_a_bare_guardrail(monkeypatch, tmp_path):
+    p = _handoff_prompt(monkeypatch, tmp_path, pack_sha="deadbee")
+
+    assert p == kilo_cli_delegate.GUARDRAIL + "do it"

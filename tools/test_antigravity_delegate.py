@@ -19,6 +19,7 @@ for _entry in (str(ROOT), str(TOOLS)):
 
 from tools import (  # noqa: E402
     antigravity_delegate,
+    context_pack,
     control_paths,  # noqa: E402
     post_run_checks,  # noqa: E402
     protected_state,  # noqa: E402
@@ -1486,3 +1487,87 @@ def test_unavailable_protected_fingerprint_exits_three(monkeypatch, tmp_path, ca
     assert code == 3
     err = capsys.readouterr().err
     assert "[control-path] could not fingerprint protected state before the run" in err
+
+
+def _handoff_repo(ws, *, pack_sha="abc1234"):
+    """A fake git tree at abc1234 plus one handoff pack carrying `pack_sha`."""
+    git_dir = ws / ".git"
+    (git_dir / "refs" / "heads").mkdir(parents=True, exist_ok=True)
+    (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (git_dir / "refs" / "heads" / "main").write_text(
+        "abc1234" + "0" * 33, encoding="utf-8"
+    )
+    context_pack.write(
+        context_pack.pack(
+            branch="main",
+            sha=pack_sha,
+            targets=[{"path": "tools/a.py", "lines": [1, 2], "intent": "do a"}],
+            decisions=[],
+            verify=["cmd"],
+            tier="client",
+            executor_mode="on",
+            locked_paths=[],
+        ),
+        root=ws,
+    )
+
+
+def test_handoff_prefixes_the_task_with_a_fresh_checkpoint(monkeypatch, tmp_path):
+    ws, _ = _wire_main(monkeypatch, tmp_path)
+    monkeypatch.setattr(antigravity_delegate, "ROOT", ws)
+    _handoff_repo(ws, pack_sha="abc1234")
+    seen: dict = {}
+    monkeypatch.setattr(
+        antigravity_delegate,
+        "run_agy_cli",
+        lambda **kwargs: seen.update(kwargs) or ({"text": "done", "error": None}, 0),
+    )
+
+    code = antigravity_delegate.main(
+        [
+            "task",
+            "--target-dir",
+            str(ws),
+            "--allow-dir",
+            "src",
+            "--auto-approve",
+            "--handoff",
+        ]
+    )
+
+    assert code == 0
+    prompt = seen["prompt"]
+    assert "STRICT OPERATING CONSTRAINTS" in prompt
+    assert "<handoff" in prompt
+    assert prompt.index("<handoff") > prompt.index("STRICT OPERATING CONSTRAINTS")
+    # The handoff is part of the task text, so it lands right after the marker
+    # and before the brief itself.
+    assert prompt.index("Task:\n") < prompt.index("<handoff")
+    assert prompt.index("<handoff") < prompt.rindex("task")
+
+
+def test_handoff_is_dropped_when_the_checkpoint_is_stale(monkeypatch, tmp_path):
+    ws, _ = _wire_main(monkeypatch, tmp_path)
+    monkeypatch.setattr(antigravity_delegate, "ROOT", ws)
+    _handoff_repo(ws, pack_sha="deadbee")
+    seen: dict = {}
+    monkeypatch.setattr(
+        antigravity_delegate,
+        "run_agy_cli",
+        lambda **kwargs: seen.update(kwargs) or ({"text": "done", "error": None}, 0),
+    )
+
+    code = antigravity_delegate.main(
+        [
+            "task",
+            "--target-dir",
+            str(ws),
+            "--allow-dir",
+            "src",
+            "--auto-approve",
+            "--handoff",
+        ]
+    )
+
+    assert code == 0
+    assert "<handoff" not in seen["prompt"]

@@ -594,3 +594,73 @@ def test_two_runs_do_not_share_a_scratch_path(tmp_path, monkeypatch):
 
     assert len(captured) == 2
     assert captured[0] != captured[1]
+
+
+def _handoff_workspace(tmp_path, monkeypatch, sha):
+    """A tmp workspace whose checkpoint names `sha`, wired into fd.delegate."""
+    import context_pack
+
+    workspace = tmp_path / "ws"
+    refs = workspace / ".git" / "refs" / "heads"
+    refs.mkdir(parents=True)
+    (workspace / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (refs / "main").write_text("abc1234" + "0" * 33, encoding="utf-8")
+    context_pack.write(
+        context_pack.pack(
+            branch="main",
+            sha=sha,
+            targets=[{"path": "tools/a.py", "lines": [1, 2], "intent": "do a"}],
+            decisions=[],
+            verify=["cmd"],
+            tier="client",
+            executor_mode="on",
+            locked_paths=[],
+        ),
+        root=workspace,
+    )
+    env_file = tmp_path / ".env"
+    env_file.write_text("FREEMODEL_API=fe_test\n", encoding="utf-8")
+    monkeypatch.chdir(workspace)
+    monkeypatch.setattr(fd, "ROOT", workspace)
+    monkeypatch.setattr(fd, "find_env_file", lambda start: env_file)
+    monkeypatch.setattr(fd, "read_env", lambda path: {"FREEMODEL_API": "fe_test"})
+    monkeypatch.setattr(fd, "resolve_binary", lambda *a, **k: [sys.executable])
+    monkeypatch.setattr(fd, "snapshot_root", lambda: None)
+    monkeypatch.setattr(fd, "log_session", lambda *a, **k: None)
+    monkeypatch.setattr(fd, "log_run", lambda *a, **k: None)
+
+
+def _captured_argv(monkeypatch):
+    captured = []
+
+    def recording_run(argv, _cwd, _timeout, _env):
+        captured.append(argv)
+        return 0, "ok", ""
+
+    monkeypatch.setattr(fd, "run_argv", recording_run)
+    return captured
+
+
+def _handoff_args():
+    return fd.build_parser().parse_args(
+        ["brief", "--platform", "chatgpt", "--model", "m", "--handoff"]
+    )
+
+
+def test_handoff_fresh_pack_is_prepended(tmp_path, monkeypatch):
+    """--handoff puts the rendered block in front of the brief Codex receives."""
+    _handoff_workspace(tmp_path, monkeypatch, sha="abc1234")
+    captured = _captured_argv(monkeypatch)
+
+    assert fd.delegate(_handoff_args()) == 0
+    assert any(a.startswith("<handoff") for a in captured[0]) is True
+
+
+def test_handoff_stale_pack_keeps_the_bare_brief(tmp_path, monkeypatch):
+    """A pack from another commit is dropped, not injected as current tree state."""
+    _handoff_workspace(tmp_path, monkeypatch, sha="deadbee")
+    captured = _captured_argv(monkeypatch)
+
+    assert fd.delegate(_handoff_args()) == 0
+    assert not any(a.startswith("<handoff") for a in captured[0])
+    assert "brief" in captured[0]

@@ -24,6 +24,7 @@ import { execFileSync } from "node:child_process"
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
+import { compactionPlan, readPack } from "./handoff-reader.js"
 import { hintFor, loadIndex } from "./skill-router.js"
 
 const STATE_DIR = ".solocode"
@@ -274,14 +275,23 @@ export default {
       try {
         ctx.session.hook("compaction", (event) => {
           try {
-            const checkpoint = {
-              at: new Date().toISOString(),
-              branch: git(directory, ["rev-parse", "--abbrev-ref", "HEAD"]),
-              sha: git(directory, ["rev-parse", "--short", "HEAD"]),
-              messages: Array.isArray(event?.messages) ? event.messages.length : null,
+            const branch = git(directory, ["rev-parse", "--abbrev-ref", "HEAD"])
+            const sha = git(directory, ["rev-parse", "--short", "HEAD"])
+            const pack = readPack(join(directory, STATE_DIR, "context-checkpoint.json"))
+            const plan = compactionPlan(pack, branch, sha)
+            if (plan.inject && Array.isArray(event?.system)) {
+              event.system.push({ type: "text", text: plan.inject })
             }
-            writeFileSync(join(directory, STATE_DIR, "context-checkpoint.json"), JSON.stringify(checkpoint, null, 2))
-            note(directory, "compaction checkpoint written")
+            if (plan.writeFallback) {
+              const checkpoint = {
+                at: new Date().toISOString(),
+                branch,
+                sha,
+                messages: Array.isArray(event?.messages) ? event.messages.length : null,
+              }
+              writeFileSync(join(directory, STATE_DIR, "context-checkpoint.json"), JSON.stringify(checkpoint, null, 2))
+              note(directory, "compaction checkpoint written")
+            }
           } catch (error) {
             note(directory, `checkpoint failed: ${error}`)
           }

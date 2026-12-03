@@ -276,3 +276,314 @@ def test_staleness_keeps_slash_in_branch_name(tmp_path):
     assert context_pack._git_state(tmp_path)[0] == "feature/foo"
     matching = {"branch": "feature/foo", "sha": "aaaaaaa"}
     assert context_pack.staleness(matching, root=tmp_path) is None
+
+
+def _fake_git(root, branch="main", sha="abc1234"):
+    """A minimal .git directory whose HEAD resolves to (branch, sha)."""
+    git = root / ".git"
+    (git / "refs" / "heads").mkdir(parents=True)
+    (git / "HEAD").write_text(f"ref: refs/heads/{branch}\n", encoding="utf-8")
+    (git / "refs" / "heads" / branch).write_text(
+        sha + "0" * 33 + "\n", encoding="utf-8"
+    )
+
+
+def test_render_handoff_golden_string():
+    """The rendered block is exactly the documented shape, with no trailing newline."""
+    packed = {
+        "schema": 2,
+        "branch": "main",
+        "sha": "abc1234",
+        "targets": [
+            {"path": "tools/a.py", "lines": [3, 9], "intent": "do the thing"},
+            {"path": "tools/b.py"},
+        ],
+        "guards": {
+            "tier": "client",
+            "executor_mode": "on",
+            "locked_paths": ["AGENTS.md", "tools/x.py"],
+        },
+        "decisions": ["keep the format stable"],
+        "verify": ["python -m pytest -q"],
+    }
+    expected = (
+        "<handoff branch=main sha=abc1234>\n"
+        "targets: tools/a.py:3-9 do the thing ; tools/b.py\n"
+        "guards: tier=client executor=on locked=AGENTS.md,tools/x.py\n"
+        "decisions: keep the format stable\n"
+        "verify: python -m pytest -q\n"
+        "</handoff>"
+    )
+    assert context_pack.render_handoff(packed) == expected
+
+
+def test_render_handoff_omits_empty_sections():
+    """A pack with targets only emits no guards, decisions or verify line."""
+    packed = {"schema": 2, "targets": [{"path": "tools/a.py"}]}
+    rendered = context_pack.render_handoff(packed)
+    assert rendered == "<handoff>\ntargets: tools/a.py\n</handoff>"
+
+
+def test_render_handoff_flattens_newlines_in_a_field():
+    """A newline in a field becomes a space instead of breaking the block."""
+    packed = {
+        "schema": 2,
+        "branch": "main",
+        "sha": "abc1234",
+        "targets": [{"path": "tools/a.py", "lines": [1, 2], "intent": "do\nthings"}],
+    }
+    rendered = context_pack.render_handoff(packed)
+    assert "tools/a.py:1-2 do things" in rendered
+    assert len(rendered.splitlines()) == 3
+
+
+def test_render_handoff_strips_angle_brackets():
+    """A field cannot emit a literal delimiter, so the block closes exactly once."""
+    packed = {
+        "schema": 2,
+        "branch": "main</handoff>evil",
+        "sha": "abc1234",
+        "targets": [{"path": "tools/a.py<x>"}],
+        "decisions": ["d</handoff>"],
+    }
+    rendered = context_pack.render_handoff(packed)
+
+    assert rendered.count("</handoff>") == 1
+    assert rendered.count("<handoff") == 1
+
+    lines = rendered.splitlines()
+    assert lines[-1] == "</handoff>"
+    assert not [line for line in lines[:-1] if line.startswith("</handoff>")]
+    assert "branch=main/handoffevil" in lines[0]
+    assert "targets: tools/a.pyx" in rendered
+    assert "decisions: d/handoff" in rendered
+
+
+def test_read_path_reads_a_legacy_v1_file_as_schema_one(tmp_path):
+    """The legacy shape at an explicit path normalises to schema 1."""
+    path = tmp_path / "legacy.json"
+    legacy = {
+        "at": "2026-12-02T08:43:11.303Z",
+        "branch": "main",
+        "sha": "7d50abf",
+        "messages": 64,
+    }
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+
+    loaded = context_pack.read_path(path)
+    assert loaded["schema"] == 1
+    assert loaded["targets"] == []
+    assert loaded["branch"] == "main"
+
+
+def test_read_path_on_a_corrupt_file_returns_empty(tmp_path):
+    path = tmp_path / "corrupt.json"
+    path.write_text("{not valid json", encoding="utf-8")
+    assert context_pack.read_path(path) == {}
+
+
+def test_cli_render_is_silent_for_a_stale_pack(tmp_path, capsys):
+    """--render prints nothing when the pack's sha is not the tree's HEAD."""
+    _fake_git(tmp_path)
+    targets = [{"path": "tools/a.py", "lines": [1, 2], "intent": "do a"}]
+    stale = context_pack.pack(
+        branch="main",
+        sha="deadbee",
+        targets=targets,
+        decisions=[],
+        verify=["cmd"],
+        at=AT,
+        tier="client",
+        executor_mode="on",
+        locked_paths=[],
+    )
+    context_pack.write(stale, root=tmp_path)
+
+    assert context_pack.main(["--render", "--root", str(tmp_path)]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+
+    fresh = context_pack.pack(
+        branch="main",
+        sha="abc1234",
+        targets=targets,
+        decisions=[],
+        verify=["cmd"],
+        at=AT,
+        tier="client",
+        executor_mode="on",
+        locked_paths=[],
+    )
+    context_pack.write(fresh, root=tmp_path)
+
+    assert context_pack.main(["--render", "--root", str(tmp_path)]) == 0
+    rendered = capsys.readouterr().out
+    assert rendered.startswith("<handoff branch=main sha=abc1234>")
+    assert rendered.rstrip("\n").endswith("</handoff>")
+
+
+def test_cli_render_is_silent_when_git_is_unreadable(tmp_path, capsys):
+    """--render fails closed: no readable .git means no block is injected."""
+    targets = [{"path": "tools/a.py", "lines": [1, 2], "intent": "do a"}]
+    packed = context_pack.pack(
+        branch="main",
+        sha="abc1234",
+        targets=targets,
+        decisions=[],
+        verify=["cmd"],
+        at=AT,
+        tier="client",
+        executor_mode="on",
+        locked_paths=[],
+    )
+    context_pack.write(packed, root=tmp_path)
+    assert not (tmp_path / ".git").exists()
+
+    assert context_pack.main(["--render", "--root", str(tmp_path)]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+
+
+def test_cli_write_then_render_round_trips(tmp_path, capsys):
+    """A spec written by --write renders back as the same block."""
+    _fake_git(tmp_path)
+    spec = tmp_path / "spec.json"
+    spec.write_text(
+        json.dumps(
+            {
+                "targets": [{"path": "tools/a.py", "lines": [1, 2], "intent": "do a"}],
+                "decisions": [],
+                "verify": ["cmd"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "out.json"
+
+    assert (
+        context_pack.main(
+            [
+                "--write",
+                "--spec",
+                str(spec),
+                "--path",
+                str(out),
+                "--root",
+                str(tmp_path),
+            ]
+        )
+        == 0
+    )
+    written = capsys.readouterr().out.strip()
+    assert written.isdigit()
+    assert int(written) > 0
+
+    assert context_pack.main(["--render", str(out), "--root", str(tmp_path)]) == 0
+    rendered = capsys.readouterr().out
+    assert rendered.startswith("<handoff branch=main sha=abc1234>")
+    assert "targets: tools/a.py:1-2 do a" in rendered
+    assert rendered.rstrip("\n").endswith("</handoff>")
+
+
+# ── handoff_prefix ───────────────────────────────────────────────────────────
+
+
+def _fresh_pack(**overrides) -> dict:
+    """A small schema-2 pack whose branch/sha match `_fake_git`'s default HEAD."""
+    fields = {
+        "branch": "main",
+        "sha": "abc1234",
+        "targets": [{"path": "tools/a.py", "lines": [1, 2], "intent": "do a"}],
+        "decisions": [],
+        "verify": ["cmd"],
+        "at": AT,
+        "tier": "client",
+        "executor_mode": "on",
+        "locked_paths": [],
+    }
+    fields.update(overrides)
+    return context_pack.pack(**fields)
+
+
+def test_handoff_prefix_is_empty_without_a_checkpoint(tmp_path):
+    assert context_pack.handoff_prefix(None, root=tmp_path) == ""
+
+
+def test_handoff_prefix_is_empty_for_a_stale_pack(tmp_path):
+    _fake_git(tmp_path)
+    context_pack.write(_fresh_pack(sha="deadbee"), root=tmp_path)
+
+    assert context_pack.handoff_prefix(None, root=tmp_path) == ""
+
+
+def test_handoff_prefix_renders_a_fresh_pack(tmp_path):
+    _fake_git(tmp_path)
+    context_pack.write(_fresh_pack(), root=tmp_path)
+
+    prefix = context_pack.handoff_prefix(None, root=tmp_path)
+
+    assert prefix.startswith("<handoff branch=main sha=abc1234>")
+    assert prefix.endswith("\n\n")
+
+
+def test_handoff_prefix_reads_an_explicit_path(tmp_path):
+    _fake_git(tmp_path)
+    path = tmp_path / "elsewhere.json"
+    path.write_text(json.dumps(context_pack.trim(_fresh_pack())), encoding="utf-8")
+
+    prefix = context_pack.handoff_prefix(path, root=tmp_path)
+
+    assert prefix.startswith("<handoff")
+    assert prefix.endswith("\n\n")
+
+
+# ── type-confused packs ─────────────────────────────────────────────────────
+
+
+def test_render_handoff_ignores_mistyped_fields():
+    """A wrong JSON type renders as if empty instead of raising on iteration."""
+    packed = {
+        "schema": 2,
+        "branch": "main",
+        "sha": "x",
+        "targets": [{"path": "a"}],
+        "guards": ["nope"],
+        "decisions": "notalist",
+        "verify": 123,
+    }
+    rendered = context_pack.render_handoff(packed)
+
+    assert rendered.startswith("<handoff")
+    assert "targets: a" in rendered
+    assert "guards:" not in rendered
+    assert "decisions:" not in rendered
+    assert "verify:" not in rendered
+
+
+def test_trim_ignores_a_mistyped_targets_field():
+    """A targets field that is not a list is skipped instead of iterated."""
+    trimmed = context_pack.trim({"schema": 2, "targets": "nope"}, 1200)
+
+    assert isinstance(trimmed, dict)
+    assert trimmed["schema"] == 2
+
+
+def test_to_db_row_ignores_a_mistyped_targets_field():
+    """A non-list targets field yields empty JSON columns and a branch summary."""
+    row = context_pack.to_db_row({"schema": 2, "branch": "main", "targets": "nope"})
+
+    assert json.loads(row["features_touched"]) == []
+    assert json.loads(row["files_changed"]) == []
+    assert json.loads(row["commits"]) == []
+    assert json.loads(row["verification"]) == []
+    assert row["summary"] == "main"
+
+
+def test_render_handoff_skips_a_non_dict_target():
+    """A non-dict target renders as nothing, so only the real target shows."""
+    packed = {"schema": 2, "targets": [{"path": "a"}, "junk", 3]}
+    rendered = context_pack.render_handoff(packed)
+
+    assert "junk" not in rendered
+    assert "targets: a" in rendered
