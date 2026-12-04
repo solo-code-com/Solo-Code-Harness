@@ -275,7 +275,7 @@ function bm25(documents, query) {
 
 // True when the skill id appears as a word, not inside a longer word.
 function idInPrompt(skillId, promptLower) {
-  const escaped = skillId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const escaped = skillId.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
   return new RegExp(`(?<![0-9a-z-])${escaped}(?![0-9a-z-])`).test(promptLower)
 }
 

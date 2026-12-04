@@ -174,3 +174,48 @@ def test_the_none_hint_names_only_close_matches():
 
     assert "Closest:" not in hint  # nothing scored above zero
     assert "Skill hint:" in hint
+
+
+def test_mixed_case_skill_id_matches_case_insensitively():
+    index = {"skills": [{"id": "My-Skill", "description": "desc", "keywords": []}]}
+    result = skill_router.route("use My-Skill", index)
+    assert result["mode"] == "top1"
+    assert result["skills"][0]["id"] == "My-Skill"
+
+
+def test_top3_reason_does_not_claim_false_margin_below_top1_score():
+    # Single skill with 1.0 <= s1 < 2.0 and margin == 1.00 (no runner-up)
+    index = {
+        "skills": [
+            {
+                "id": "alpha",
+                "description": "alpha beta gamma delta",
+                "keywords": ["alpha", "beta"],
+            },
+            {
+                "id": "unrelated1",
+                "description": "zzz yyy xxx",
+                "keywords": ["zzz"],
+            },
+            {
+                "id": "unrelated2",
+                "description": "www vvv uuu",
+                "keywords": ["www"],
+            },
+            {
+                "id": "unrelated3",
+                "description": "ttt sss rrr",
+                "keywords": ["ttt"],
+            },
+            {
+                "id": "unrelated4",
+                "description": "qqq ppp ooo",
+                "keywords": ["qqq"],
+            },
+        ]
+    }
+    result = skill_router.route("beta", index)
+    assert result["mode"] == "top3"
+    assert 1.0 <= result["skills"][0]["score"] < 2.0
+    assert "< 0.25" not in result["reason"]
+    assert str(skill_router.TOP1_MIN_SCORE) in result["reason"]

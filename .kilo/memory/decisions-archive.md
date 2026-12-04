@@ -1561,3 +1561,12 @@ Moved verbatim out of `MEMORY.md`; the tooling these bullets name no longer exis
   is unverified. Resume order: pytest tools (full), coverage_gate.py, deploy.py --root-lock,
   garden.py, security_scan.py --strict, checklist.py 9/9, review_receipt.py record, rewrite the
   schema-2 commit message in commitB-msg.txt, then commit through the 13 hooks.
+- 2026-12-02: Engine mirrors are NOT tracked; supersedes the 2026-12-01 entry below. Measured on a
+  real `git clone`: the 8 generated subtrees are empty, one `python tools/generate_harness.py --harness all`
+  rebuilds all 288 owned files in 6.1 s, garden reports 0 drift and the full suite is green
+  (2545 passed / 17 skipped). The earlier "152 of 357" measurement was wrong: 357 counted 69 hand-written
+  files the generator does not own, so nothing was ever missing. `.kilo/` is now the only tracked source,
+  and `GENERATED_MIRROR_IGNORES` in `mirror_manifest.py` is the one list read by `.gitignore`, `deploy.py`
+  and `bench_garden.py`. A target project has no generator, so `deploy.py` strips that block from the
+  `.gitignore` it writes and regenerates before copying. A clone is non-functional until `make setup`,
+  and CI generates before Garden and before Prose Budget.

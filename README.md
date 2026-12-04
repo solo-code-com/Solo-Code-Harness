@@ -197,8 +197,8 @@ created it.
 
 | Directory | Contents |
 |---|---|
-| `.kilo/` | **Generation root.** 16 agents, 53 skills, 15 commands, 10 instruction docs, 23 hooks, memory. Every other engine is generated from here. |
-| `.gemini/antigravity/` | Generated: 16 agents, 53 skills, 14 commands, 10 instruction docs. Checked by `garden.py`. |
+| `.kilo/` | **Generation root.** 16 agents, 54 skills, 15 commands, 10 instruction docs, 23 hooks, memory. Every other engine is generated from here. |
+| `.gemini/antigravity/` | Generated: 16 agents, 54 skills, 14 commands, 10 instruction docs. Checked by `garden.py`. |
 | `.opencode/` | Generated agents plus the three-file harness plugin. |
 | `.agents/skills/` | Vendor-neutral skill location, loaded by OpenCode. |
 | `tools/` | 153 Python files: generator, gates, delegates, state, 84 test modules. |
@@ -226,7 +226,7 @@ python tools/deploy.py
 
 ### Governance only — for a client-data project
 
-A finance or accounting repo needs the gate, not 53 skills and three engine mirrors.
+A finance or accounting repo needs the gate, not 54 skills and three engine mirrors.
 
 ```bash
 python tools/deploy.py deploy /path/to/finance-project --profile governance-only

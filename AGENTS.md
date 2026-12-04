@@ -51,7 +51,7 @@ This project is powered by **Solo-Code Harness** — an AI agent discipline laye
 ## Self-Verification Handshake
 
 When asked "Is Solo-Code Harness active?" or "What rules apply here?", answer:
-`Solo-Code Harness active: behavior rules, anti-hallucination rules, security rules, prose quality rules, 53 skills, 16 agents, hooks enabled (Kilo) and the OpenCode plugin. Use /verify to validate.`
+`Solo-Code Harness active: behavior rules, anti-hallucination rules, security rules, prose quality rules, 54 skills, 16 agents, hooks enabled (Kilo) and the OpenCode plugin. Use /verify to validate.`
 
 ## Escape Hatch (Meta-Principle)
 
@@ -258,7 +258,7 @@ time, so check this table before editing `tools/config/model-roles.json` or
 | Model | Lane | Wrapper | Vendor |
 |---|---|---|---|
 | DeepSeek | OpenCode CLI | `tools/opencode_delegate.py` | `opencode-go` |
-| Gemini | Antigravity CLI — retired 2026-12-03 | `tools/review_pack.py --single-shot` writes the review prompt; no CLI wrapper | Google Antigravity (an IDE; GUI handoff only) |
+| Gemini | Antigravity CLI | `tools/antigravity_delegate.py` | Google Antigravity |
 | ChatGPT | Codex CLI | `tools/free_delegate.py --platform chatgpt` | FreeModel |
 | Claude | Claude Code CLI | `tools/free_delegate.py --platform claude` | FreeModel |
 
@@ -273,7 +273,7 @@ time, so check this table before editing `tools/config/model-roles.json` or
 Claude and ChatGPT share one FreeModel quota: `$132/week` covers both, and
 `$20 per 5h` applies to the pair.
 
-**Independent review is a manual round.** `python tools/review_pack.py --out <dir> --single-shot` writes a reviewer prompt; the operator pastes it into Gemini by hand, brings the answer back, and seals it with `python tools/review_receipt.py record --reviewer ... --model ... --findings ...`. No CLI wrapper drives Gemini any more — `tools/antigravity_delegate.py` was removed on 2026-12-03. The automated second lane is `tools/free_delegate.py` (Claude/ChatGPT), which refuses a `tier=client` project unless `--allow-client-data` is passed.
+**Independent review:** `tools/antigravity_delegate.py` and `tools/free_delegate.py` (Claude/ChatGPT; refuses a `tier=client` project unless `--allow-client-data` is passed) provide automated second-opinion lanes, while `python tools/review_pack.py --out <dir> --single-shot` writes a single-shot prompt for manual rounds sealed with `python tools/review_receipt.py record --reviewer ... --model ... --findings ...`.
 
 ### Which work goes to which lane
 

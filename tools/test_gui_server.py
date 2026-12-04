@@ -121,7 +121,7 @@ def test_build_argv_rejects_unknown_worker():
 
 def test_validate_run_accepts_and_rejects():
     mod = _load()
-    for worker in ("opencode", "kilo", "dsh"):
+    for worker in ("opencode", "kilo", "dsh", "gemini"):
         mod.validate_run(worker, "x", None, set())
     mod.validate_run("opencode", "x", "prov/key", {"prov/key"})
     for args in (
@@ -132,6 +132,36 @@ def test_validate_run_accepts_and_rejects():
     ):
         with pytest.raises(ValueError):
             mod.validate_run(*args)
+
+
+def test_build_argv_gemini_is_read_only_and_forwards_the_model():
+    """The Gemini worker runs the Antigravity wrapper, never a write flag.
+
+    The browser console can start a worker, so the argv it builds is the fence:
+    a `--auto-approve` here would let a UI click edit the tree.
+    """
+    mod = _load()
+    argv = mod.build_argv(
+        "gemini", "brief", "gemini-4-hydrogen-high", {"allow_tools": True}
+    )
+    assert argv == [
+        sys.executable,
+        "tools/antigravity_delegate.py",
+        "brief",
+        "--model",
+        "gemini-4-hydrogen-high",
+        "--allow-tools",
+    ]
+    assert "--auto-approve" not in argv
+
+
+def test_validate_run_rejects_a_non_gemini_model_for_the_gemini_worker():
+    """A model from another family must not reach the Antigravity CLI."""
+    mod = _load()
+    with pytest.raises(ValueError, match="not a Gemini model"):
+        mod.validate_run("gemini", "x", "opencode-go/deepseek-v4.1-flash", set())
+    with pytest.raises(ValueError, match="bad model string"):
+        mod.validate_run("gemini", "x", "bad model with spaces", set())
 
 
 # ── HTTP surface ─────────────────────────────────────────────────────────────

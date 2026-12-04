@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import queue
+import re
 import secrets
 import shutil
 import subprocess  # noqa: S404 — fixed argv, allowlisted worker + model
@@ -48,6 +49,13 @@ MAX_BRIEF = 20_000
 
 # (id, label, cli, wrapper, note). `wrapper` is relative to the repo root.
 _WORKER_SPEC: list[tuple[str, str, str, str, str | None]] = [
+    (
+        "gemini",
+        "Gemini (Antigravity CLI)",
+        "agy",
+        "tools/antigravity_delegate.py",
+        None,
+    ),
     ("opencode", "OpenCode / DeepSeek", "opencode", "tools/opencode_delegate.py", None),
     ("kilo", "Kilo CLI", "kilo", "tools/kilo_cli_delegate.py", None),
     ("dsh", "DeepSeek Harness (dsh)", "dsh", "tools/dsh_delegate.py", None),
@@ -124,6 +132,13 @@ def build_argv(
 ) -> list[str]:
     """Build the delegate argv. Pure — the security-relevant part, so it is tested."""
     py = sys.executable
+    if worker == "gemini":
+        argv = [py, "tools/antigravity_delegate.py", brief]
+        if model:
+            argv += ["--model", model]
+        if flags.get("allow_tools"):
+            argv.append("--allow-tools")
+        return argv
     if worker == "opencode":
         argv = [py, "tools/opencode_delegate.py", brief]
         if model:
@@ -165,7 +180,12 @@ def validate_run(
         raise ValueError("brief is empty")
     if len(brief) > MAX_BRIEF:
         raise ValueError(f"brief longer than {MAX_BRIEF} chars")
-    if model and model not in allowed_refs:
+    if worker == "gemini":
+        if model and not re.fullmatch(r"[A-Za-z0-9._/-]+", model):
+            raise ValueError("bad model string")
+        if model and not model.startswith("gemini-"):
+            raise ValueError(f"model {model!r} is not a Gemini model")
+    elif model and model not in allowed_refs:
         raise ValueError(f"model {model!r} is not in the catalog")
 
 
@@ -229,6 +249,7 @@ _ASCII_WHITESPACE = " \t\r\n"
 # wrapper refuses writes without an explicit flag; "unfenced" means the delegate
 # wrapper enforces no write boundary of its own.
 _SANDBOX = {
+    "gemini": "read-only (writes need --allow-dir + --auto-approve)",
     "opencode": "unfenced (wrapper can write)",
     "kilo": "unfenced (wrapper can write)",
     "dsh": "profile-defined",

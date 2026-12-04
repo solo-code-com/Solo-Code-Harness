@@ -145,3 +145,43 @@ def test_js_router_matches_python(node_results, case_index):
         f"  python: {hint!r}\n"
         f"  js    : {actual['hint']!r}"
     )
+
+
+def test_js_router_matches_python_mixed_case_id(tmp_path):
+    """Mixed-case skill ids must match case-insensitively in both Python and JS."""
+    index = {
+        "schema": 1,
+        "skills": [{"id": "My-Skill", "description": "desc", "keywords": []}],
+    }
+    prompt = "use My-Skill"
+    py_result = skill_router.route(prompt, index)
+    py_chosen = [entry["id"] for entry in py_result["skills"][:1]]
+
+    script = (
+        'import { pathToFileURL } from "node:url"\n'
+        "const [modPath, idxJson, prompt] = process.argv.slice(2)\n"
+        "const router = await import(pathToFileURL(modPath).href)\n"
+        "const idx = JSON.parse(idxJson)\n"
+        "const dec = router.decide(router.scoreAll(idx, prompt))\n"
+        "process.stdout.write(JSON.stringify({mode: dec.mode, chosen: dec.chosen, hint: router.hintFor(idx, prompt)}))\n"
+    )
+    driver = tmp_path / "mixed_case_driver.mjs"
+    driver.write_text(script, encoding="utf-8")
+    proc = subprocess.run(
+        [
+            str(NODE),
+            str(driver),
+            str(ROOT / PLUGIN),
+            json.dumps(index),
+            prompt,
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed: {proc.stderr.strip()}"
+    actual = json.loads(proc.stdout)
+    assert actual["mode"] == py_result["mode"] == "top1"
+    assert actual["chosen"] == py_chosen == ["My-Skill"]
+    assert actual["hint"] == py_result["hint"]

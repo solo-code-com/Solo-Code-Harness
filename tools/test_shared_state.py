@@ -552,3 +552,29 @@ def test_legacy_tables_are_removed_on_open(tmp_path):
             assert legacy not in tables
         assert "session_log" in tables
         assert "active_locks" in tables
+
+
+def test_the_conftest_fixture_isolates_every_module_object(tmp_path):
+    """The autouse fixture must patch every module object, not just one.
+
+    tools/ is on sys.path in several entry points, so `tools/shared_state` and a
+    bare `shared_state` can be two objects with two DB_PATH globals. The fixture
+    patched only the name it imported, so the other kept pointing at the
+    operator's real database: a suite run beside a live delegation then failed on
+    the lane limit and wrote rows into that database. Measured with a live
+    holder: the wrappers' own tests still passed, because they mock SharedState
+    and never reach the gate.
+    """
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from tools import shared_state as packaged
+
+    assert packaged.DB_PATH.parent == tmp_path
+    try:
+        import shared_state as bare  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover - single-object layout
+        return
+    if bare is packaged:  # pragma: no cover - single-object layout
+        return
+    assert bare.DB_PATH.parent == tmp_path

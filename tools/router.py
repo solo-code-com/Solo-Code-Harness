@@ -116,18 +116,21 @@ DEFAULT_TASK_TYPE = "simple_edit"
 #: every decision comes from the rule table.
 #:
 #: The worker and the role must name the SAME lane, or the plan asks one CLI to
-#: run another lane's model. Measured 2026-11-29, `survey` paired a worker with
-#: the `fast-broad` role, which resolves to a DeepSeek id, and the route printed
-#: `model: opencode-go/deepseek-v4.1-flash` for a worker that could not run it.
+#: run another lane's model. `survey` used to pair `cli:antigravity` with the
+#: `fast-broad` role, which resolves to a DeepSeek id: measured 2026-11-29,
+#: `python tools/router.py "survey the codebase"` printed
+#: `worker: cli:antigravity, model: opencode-go/deepseek-v4.1-flash`. DeepSeek
+#: never travels through Antigravity, which serves Gemini only.
 #:
-#: So `survey` now pairs `cli:opencode` with `fast-broad`: both name the
-#: opencode-go DeepSeek lane, so the worker and the model agree.
+#: So a survey names no role at all: the Antigravity wrapper takes the Gemini id
+#: from its own default (`gemini-4-hydrogen-medium`), the same way
+#: `antigravity_delegate.py --model` expects a hydrogen id and nothing else.
 _ROUTES: dict[str, tuple[str, str, str | None]] = {
     "question": ("rules", "none", None),
     "simple_edit": ("rules", "cli:opencode", "default-executor"),
     "complex": ("rules", "cli:opencode", "default-executor"),
     "review": ("rules", "subagent:code-reviewer", "independent-review"),
-    "survey": ("rules", "cli:opencode", "fast-broad"),
+    "survey": ("rules", "cli:antigravity", None),
     "destructive": ("rules", "none", None),
 }
 
@@ -148,7 +151,7 @@ EVIDENCE_UNREADABLE = "model-roles:unreadable"
 #: Workers that answer the same kind of question, so a split between them is not
 #: uncertainty. Order matters only within a group and is not otherwise significant.
 _WORKER_GROUPS: tuple[tuple[str, ...], ...] = (
-    ("subagent:explore",),
+    ("cli:antigravity", "subagent:explore"),
     ("cli:opencode", "cli:kilo", "in_process:solo-code-engineer"),
     ("subagent:code-reviewer",),
     ("none",),

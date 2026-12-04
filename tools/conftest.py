@@ -62,10 +62,24 @@ def _isolate_shared_state(tmp_path, monkeypatch):
     run beside a live delegation fails on the lane limit and writes rows into
     the operator's database.
     """
+    db = tmp_path / "shared-state.db"
+    # Two module objects can exist for this one file: `tools.shared_state` and a
+    # bare `shared_state` imported when tools/ is on sys.path itself. They are
+    # distinct objects with distinct DB_PATH globals, so patching only the one
+    # this fixture happens to import leaves the other pointing at the operator's
+    # real database. Measured: `shared_state is tools.shared_state` is False.
+    modules: list[object] = []
     try:
-        from tools import shared_state
+        from tools import shared_state as packaged  # type: ignore[import-not-found]
+
+        modules.append(packaged)
     except ImportError:  # pragma: no cover - script-dir import path
-        import shared_state  # type: ignore[no-redef]
-    monkeypatch.setattr(
-        shared_state, "DB_PATH", tmp_path / "shared-state.db", raising=False
-    )
+        pass
+    try:
+        import shared_state as bare  # type: ignore[import-not-found]
+
+        modules.append(bare)
+    except ImportError:  # pragma: no cover - script-dir import path
+        pass
+    for module in modules:
+        monkeypatch.setattr(module, "DB_PATH", db, raising=False)

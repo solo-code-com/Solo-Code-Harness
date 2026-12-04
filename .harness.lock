@@ -11,9 +11,9 @@
 [harness]
 version = "4.3.1"
 source = "solo-code-io/solo-code-cli"
-generated_at = "2026-12-04T11:24:07Z"
+generated_at = "2026-12-04T16:12:29Z"
 mode = "root"
-content_fingerprint = "sha256:e237f4a23c365c1d8e2b4fcd916369f0383bc3cfab017e8ddbe9d9448c5adc63"
+content_fingerprint = "sha256:0068dd6cb84d25f1666cada00ae04553b1caba90d260e4ea0dd4d461c83b18c9"
 # sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
 
 # --- ENGINE STATUS (v4.3.1) ---
@@ -79,6 +79,8 @@ paths = [
     "tools/__init__.py",
     "tools/affected_tests.py",
     "tools/agent_scope.py",
+    "tools/antigravity_delegate.py",
+    "tools/antigravity_probe.py",
     "tools/bench_context_pack.py",
     "tools/bench_garden.py",
     "tools/bench_skill_router.py",
@@ -159,6 +161,8 @@ paths = [
     "tools/test_adversarial_harness.py",
     "tools/test_affected_tests.py",
     "tools/test_agent_scope.py",
+    "tools/test_antigravity_delegate.py",
+    "tools/test_antigravity_probe.py",
     "tools/test_benchmark_executors.py",
     "tools/test_boundary_audit.py",
     "tools/test_bypass_claims.py",

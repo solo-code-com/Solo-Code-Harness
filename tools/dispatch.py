@@ -38,6 +38,7 @@ PROBE = ROOT / ".solocode" / "free_arm" / "models.json"
 LAST_WRITE = ROOT / ".solocode" / "last-write.json"
 TOOL_FOR = {
     "deepseek": "tools/opencode_delegate.py",
+    "gemini": "tools/antigravity_delegate.py",
 }
 
 
@@ -78,6 +79,8 @@ def enabled_arms(spec, project, env, fleet) -> list:
     arms = []
     if (ROOT / "tools" / "opencode_delegate.py").exists():
         arms.append("deepseek")
+    if (ROOT / "tools" / "antigravity_delegate.py").exists():
+        arms.append("gemini")
     if env.get("FREEMODEL_API"):
         arms += [
             f

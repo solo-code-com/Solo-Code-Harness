@@ -83,7 +83,9 @@
       "tools/validate_schemas.py": 67.47,
       "tools/win_sandbox.py": 40.42,
       "tools/worker_preflight.py": 82.29,
-      "tools/workspace_snapshot.py": 90.91
+      "tools/workspace_snapshot.py": 90.91,
+      "tools/antigravity_delegate.py": 92.7,
+      "tools/antigravity_probe.py": 43.8
     },
     "win32": {
       ".github/scripts/__init__.py": 100.0,
@@ -225,7 +227,9 @@
       "tools/win_sandbox.py": 83.33,
       "tools/worker_preflight.py": 99.21,
       "tools/workspace_snapshot.py": 98.61,
-      "tools/worktree.py": 58.49
+      "tools/worktree.py": 58.49,
+      "tools/antigravity_delegate.py": 93.3,
+      "tools/antigravity_probe.py": 43.8
     }
   },
   "test_counts": {
@@ -271,7 +275,8 @@
       "tools/test_stdlib_only.py": 12,
       "tools/test_text_hygiene.py": 10,
       "tools/test_validate_schemas.py": 21,
-      "tools/test_win_sandbox.py": 40
+      "tools/test_win_sandbox.py": 40,
+      "tools/test_antigravity_delegate.py": 101
     },
     "win32": {
       "tools/test_adversarial_harness.py": 58,
@@ -346,7 +351,8 @@
       "tools/test_win_sandbox.py": 40,
       "tools/test_worker_preflight.py": 27,
       "tools/test_workspace_snapshot.py": 21,
-      "tools/test_worktree.py": 11
+      "tools/test_worktree.py": 11,
+      "tools/test_antigravity_delegate.py": 98
     }
   }
 }

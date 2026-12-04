@@ -40,6 +40,7 @@ High-signal context for session start. History belongs in `decisions-archive.md`
   Python. Piping through a PowerShell stream mangles non-ASCII first; do not use stdin.
 
 ## Decisions
+- **Gemini lane restored with full write (2026-12-04):** `tools/antigravity_delegate.py` is back, read-only by default (`--allow-tools`) and writing with `--auto-approve --allow-dir`. Chosen because the paid Antigravity subscription's quota follows the account, so a run costs nothing against a token-billed API key. `--allow-control-paths` is refused together with `--auto-approve`: a writing run must not switch off the control-path gate. A brief for this lane is NOT read-only unless it says so; read the operator's decision, not the previous brief.
 - **pytest warning filters (2026-12-04):** `filterwarnings = ["error::DeprecationWarning", "error::FutureWarning"]` and `tmp_path_retention_policy = "failed"` are on. Measured first: 2760 passed under both. ResourceWarnings stay excluded; 52 of 84 test files spawn subprocesses, so that noise is environmental.
 - **pytest-xdist rejected (2026-12-04):** `-n auto` measured 400 s -> 103 s, but fails 2-3 tests under the full suite plus coverage (`test_hook_runner.py::test_the_runner_starts_when_python_runs_it_as_a_script`, two `test_opencode_delegate.py` fallback tests, `test_deploy.py::test_root_lock_is_reproducible_from_the_generator`). Each passes alone, so the fault is parallel-plus-coverage. Kept out of `addopts` and out of `coverage_gate.py`'s own argv; the package stays installed, unused.
 - **Admission leases (2026-12-04):** writes are limited per quota lane (`freemodel`, `opencode`, ...) by `shared_state.admission_leases`. Counting `session_log` rows first failed: those rows appear when a run finishes, so a burst of starts all counted zero. A lease is taken in one `BEGIN IMMEDIATE` transaction and reclaimed when its PID is dead or its TTL expires. `free-claude` and `free-chatgpt` share the `freemodel` lane; they share one quota.
@@ -53,15 +54,6 @@ High-signal context for session start. History belongs in `decisions-archive.md`
   deploy never ships it, and the guard test was rewritten to assert "never deployed" instead of
   "never present". Independent review is a manual `review_pack.py --single-shot` round, sealed
   with `review_receipt.py record`.
-- 2026-12-02: Engine mirrors are NOT tracked; supersedes the 2026-12-01 entry below. Measured on a
-  real `git clone`: the 8 generated subtrees are empty, one `python tools/generate_harness.py --harness all`
-  rebuilds all 288 owned files in 6.1 s, garden reports 0 drift and the full suite is green
-  (2545 passed / 17 skipped). The earlier "152 of 357" measurement was wrong: 357 counted 69 hand-written
-  files the generator does not own, so nothing was ever missing. `.kilo/` is now the only tracked source,
-  and `GENERATED_MIRROR_IGNORES` in `mirror_manifest.py` is the one list read by `.gitignore`, `deploy.py`
-  and `bench_garden.py`. A target project has no generator, so `deploy.py` strips that block from the
-  `.gitignore` it writes and regenerates before copying. A clone is non-functional until `make setup`,
-  and CI generates before Garden and before Prose Budget.
 - 2026-12-01: The manifest lists only what the generator owns, so a repair names an unknown file and never
   records it, and exits 1 when it could not restore something -- writing `collect()` after a run adopts the
   damage the tool exists to find.

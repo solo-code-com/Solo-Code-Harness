@@ -130,10 +130,14 @@ def test_the_shipped_dataset_loads_and_runs(capsys):
     assert "accuracy" in out.splitlines()[-1]
 
 
-def test_no_row_expects_a_retired_worker():
+def test_every_row_expects_a_declared_worker():
     rows = run_routing_eval.load_dataset(run_routing_eval.DEFAULT_DATASET)
 
-    retired = [row["id"] for row in rows if row["expected_worker"] == "cli:antigravity"]
+    antigravity_types = {
+        row["expected_task_type"]
+        for row in rows
+        if row["expected_worker"] == "cli:antigravity"
+    }
 
-    assert retired == []
+    assert antigravity_types <= {"survey"}
     assert {row["expected_worker"] for row in rows} <= run_routing_eval.DECLARED_WORKERS

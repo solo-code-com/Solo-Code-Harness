@@ -111,7 +111,7 @@ def _bm25(documents: list[list[str]], query: list[str]) -> list[float]:
 
 def _id_in_prompt(skill_id: str, prompt_lower: str) -> bool:
     """True when the skill id appears as a word, not inside a longer word."""
-    pattern = r"(?<![0-9a-z-])" + re.escape(skill_id) + r"(?![0-9a-z-])"
+    pattern = r"(?<![0-9a-z-])" + re.escape(skill_id.lower()) + r"(?![0-9a-z-])"
     return re.search(pattern, prompt_lower) is not None
 
 
@@ -254,10 +254,16 @@ def route(prompt: str, index: dict | None = None, top: int = 3) -> dict:
         hint = _hint_for_ranking(ranked_skills, ids) if ids else _hint_for_none(ranked)
     elif mode == "top3":
         ids = [skill["id"] for skill in ranked_skills]
-        reason = (
-            f"top3: best score {s1:.2f} >= {TOP3_MIN_SCORE} but margin "
-            f"{margin:.2f} < {TOP1_MIN_MARGIN} (no single skill dominates)"
-        )
+        if s1 < TOP1_MIN_SCORE:
+            reason = (
+                f"top3: best score {s1:.2f} >= {TOP3_MIN_SCORE} but below "
+                f"top1 threshold {TOP1_MIN_SCORE}"
+            )
+        else:
+            reason = (
+                f"top3: best score {s1:.2f} >= {TOP3_MIN_SCORE} but margin "
+                f"{margin:.2f} < {TOP1_MIN_MARGIN} (no single skill dominates)"
+            )
         hint = _hint_for_ranking(ranked_skills, ids) if ids else _hint_for_none(ranked)
     else:
         ids = []
