@@ -649,8 +649,14 @@ _OPENROUTER_MODELS: dict[str, dict[str, Any]] = {
 }
 
 # Command Code provider (https://commandcode.ai). OpenAI-compatible multi-model
-# gateway fed by COMMANDCODE_API_KEY + COMMANDCODE_BASE_URL from .env.
+# gateway. The OpenCode config uses the public base-URL constant below; the
+# direct-API tools (env_file.py, check_model_catalog.py) still read
+# COMMANDCODE_BASE_URL from .env.
 # Primary default executor is DeepSeek V4.1 Flash, with frontier and decision models.
+
+# Command Code's endpoint is a fixed public constant, so it is written here
+# rather than read from .env; only the key is secret.
+_COMMANDCODE_BASE_URL = "https://api.commandcode.ai/provider/v1"
 _COMMANDCODE_MODELS: dict[str, dict[str, Any]] = {
     "deepseek-v4.1-flash": {
         "modelID": "deepseek/deepseek-v4.1-flash",
@@ -1280,11 +1286,11 @@ def generate_opencode_json(
             },
             "commandcode": {
                 "name": "Command Code",
-                # OpenAI-compatible multi-model gateway. Base URL and API key come from .env
-                # via opencode-env.ps1 (template ships https://api.commandcode.ai/provider/v1).
+                # OpenAI-compatible multi-model gateway. Only the key is secret,
+                # so the endpoint is the public constant above.
                 "env": ["COMMANDCODE_API_KEY"],
                 "package": "@opencode/ai/providers/openai-compatible",
-                "settings": {"baseURL": "${COMMANDCODE_BASE_URL}"},
+                "settings": {"baseURL": _COMMANDCODE_BASE_URL},
                 "models": _COMMANDCODE_MODELS,
             },
             "silkcompute": {

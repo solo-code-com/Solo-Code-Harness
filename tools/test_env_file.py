@@ -74,8 +74,21 @@ def test_model_override_reads_the_env_name(monkeypatch: pytest.MonkeyPatch) -> N
 
 def test_normalisation_matches_how_the_config_uses_each_variable() -> None:
     """The drift guard: strip `/v1` exactly where the config appends it, nowhere else."""
+    data = json.loads(CONFIG.read_text(encoding="utf-8"))
+    bases = [
+        ((provider or {}).get("settings") or {}).get("baseURL") or ""
+        for provider in (data.get("providers") or {}).values()
+    ]
+    assert bases, "expected the generated config to declare at least one provider"
+    for base in bases:
+        assert base.startswith("http") or base.startswith("${"), (
+            f"a baseURL must be a literal http(s) URL or a ${{VAR}} template: {base!r}"
+        )
+    assert all("${" not in base for base in bases if base.startswith("http")), (
+        "a literal baseURL must not embed a template"
+    )
+
     templates = _templates()
-    assert templates, "expected at least one templated baseURL in the generated config"
     appends = {
         var
         for template, var in templates
@@ -89,6 +102,14 @@ def test_normalisation_matches_how_the_config_uses_each_variable() -> None:
     assert not (set(env_file.NORMALIZE_BASE_URLS) & verbatim), (
         "a variable used verbatim must never be normalised (this was today's bug)"
     )
+
+
+def test_commandcode_base_url_is_a_literal() -> None:
+    """The endpoint is a public constant, so the generated config must not need .env."""
+    data = json.loads(CONFIG.read_text(encoding="utf-8"))
+    base = data["providers"]["commandcode"]["settings"]["baseURL"]
+    assert base == "https://api.commandcode.ai/provider/v1"
+    assert "${" not in base
 
 
 def test_launcher_covers_the_aliases_env_file_derives() -> None:
