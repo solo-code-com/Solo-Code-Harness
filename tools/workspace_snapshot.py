@@ -60,18 +60,18 @@ def _is_reparse_point_win32(path: Path) -> bool:
     attribute itself. A reparse point covers both a junction and a symlinked
     directory, which is exactly the set that must not be walked.
     """
-    try:
+    try:  # pragma: no cover - Win32 only, never reached on a POSIX runner
         import ctypes
 
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.GetFileAttributesW.argtypes = [ctypes.c_wchar_p]
         kernel32.GetFileAttributesW.restype = ctypes.c_uint32
         attributes = kernel32.GetFileAttributesW(str(path))
-    except (OSError, AttributeError, ValueError):
+    except (OSError, AttributeError, ValueError):  # pragma: no cover
         return False
-    if attributes == INVALID_FILE_ATTRIBUTES:
+    if attributes == INVALID_FILE_ATTRIBUTES:  # pragma: no cover
         return False
-    return bool(attributes & FILE_ATTRIBUTE_REPARSE_POINT)
+    return bool(attributes & FILE_ATTRIBUTE_REPARSE_POINT)  # pragma: no cover
 
 
 def is_reparse_point(path: Path) -> bool:
@@ -87,7 +87,7 @@ def is_reparse_point(path: Path) -> bool:
     checker = getattr(path, "is_junction", None)
     if checker is not None:
         return bool(checker())
-    if sys.platform == "win32":
+    if sys.platform == "win32":  # pragma: no cover - the POSIX arm is below
         return _is_reparse_point_win32(path)
     return False
 
