@@ -220,6 +220,40 @@ def test_the_agent_layer_ignores_plain_code(gate, tmp_path):
     assert gate.scan_agent_file(code) == []
 
 
+def test_the_agent_pass_reads_only_files_it_can_judge(gate, tmp_path, monkeypatch):
+    """Classify from the path first: a non-agent file must never be opened.
+
+    The bug this pins: `scan_agent_file` read every file in the tree and only then
+    asked whether it was an agent config, an instruction or an MCP catalogue - all
+    three decided from the path. Strict mode therefore read each file twice.
+    """
+    read: list[Path] = []
+    original = Path.read_text
+
+    def spy(self, *args, **kwargs):
+        read.append(self)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", spy)
+    notes = tmp_path / "notes.txt"
+    notes.write_text("ordinary prose\n", encoding="utf-8")
+    manifest = tmp_path / "mcp.json"
+    manifest.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+
+    assert gate.scan_agent_file(notes) == []
+    assert notes not in read, "a .txt file is not an agent file and must not be read"
+    gate.scan_agent_file(manifest)
+    assert manifest in read, "a JSON manifest is still parsed"
+
+
+def test_a_compressed_container_is_skipped_but_an_executable_is_not(gate, tmp_path):
+    """A zip's deflate stream is not text; a `.dll` still carries ASCII strings."""
+    for name in ("book.xlsx", "report.pdf", "bundle.zip", "archive.tar.gz", "app.jar"):
+        assert gate.should_skip(tmp_path / name) is True, name
+    for name in ("tool.dll", "program.exe", "app.py", "notes.txt", "config.json"):
+        assert gate.should_skip(tmp_path / name) is False, name
+
+
 def test_flag_value_reads_both_forms(gate):
     assert gate._flag_value(["--baseline", "b.json"], "--baseline") == Path("b.json")
     assert gate._flag_value(["--baseline=b.json"], "--baseline") == Path("b.json")

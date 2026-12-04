@@ -170,6 +170,32 @@ SKIP_EXTENSIONS = {
     ".min.js",
     ".min.css",
     ".pyc",
+    # Compressed containers and office documents. Their bytes are the container's
+    # own framing, not text: the secret patterns find nothing in a zip's deflate
+    # stream, and reading one costs its full size. Executables stay out of this set
+    # on purpose - a hardcoded key in a `.dll` is still ASCII, so the patterns can
+    # see it.
+    ".xlsx",
+    ".xlsm",
+    ".xls",
+    ".docx",
+    ".doc",
+    ".pptx",
+    ".ppt",
+    ".odt",
+    ".ods",
+    ".odp",
+    ".pdf",
+    ".zip",
+    ".gz",
+    ".tgz",
+    ".7z",
+    ".rar",
+    ".jar",
+    ".whl",
+    ".pyz",
+    ".apk",
+    ".epub",
 }
 
 # Only code can contain this class of construction. A JSON snapshot that happens to quote an HTML
@@ -413,8 +439,31 @@ def _mcp_findings(file_path: Path, text: str, servers: dict) -> list["Finding"]:
     return findings
 
 
+def _may_be_agent_file(file_path: Path) -> bool:
+    """Whether `scan_agent_file` has anything to look for, from the path alone.
+
+    The classifiers it feeds are all path-based, so this check is exact for them.
+    The JSON suffix is the one content-independent allowance: an MCP manifest is
+    JSON whatever it is called (`mcpServers` in `config.json`, `servers` in
+    `.vscode/mcp.json`), so a root-level `mcp-config.json` must still be parsed.
+    `_is_mcp_catalogue` is deliberately absent: a catalogue only suppresses findings,
+    so a file that is neither a config nor an instruction returns `[]` either way.
+
+    Reading first and classifying second meant `--strict` read every file in the
+    tree twice - a 40 MB spreadsheet included - and the second read could not
+    produce a finding for a file that is not an agent config or instruction.
+    """
+    return (
+        file_path.suffix.lower() in {".json", ".jsonc"}
+        or _is_agent_config(file_path)
+        or _is_agent_instruction(file_path)
+    )
+
+
 def scan_agent_file(file_path: Path) -> list["Finding"]:
     """Rules for the files that grant an agent its power. Called under --strict."""
+    if not _may_be_agent_file(file_path):
+        return []
     try:
         text = file_path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
