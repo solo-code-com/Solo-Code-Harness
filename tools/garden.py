@@ -534,7 +534,7 @@ def _issue_matches_skip(issue: str, skip_set: set[str]) -> bool:
     # "Missing skill: .opencode/skill/block-no-verify/"
     # "Stale skill (no source): .opencode/skill/block-no-verify/"
     for name in skip_set:
-        if f"/skill/{name}/" in issue or f"/skill/{name}" in issue.rstrip("/"):
+        if f"/skill/{name}/" in issue or issue.rstrip("/").endswith(f"/skill/{name}"):
             return True
     return False
 

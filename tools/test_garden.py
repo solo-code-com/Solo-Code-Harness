@@ -1752,3 +1752,32 @@ def test_main_counts_a_drifted_skill_index(tmp_path, monkeypatch, capsys):
     assert rc == 1
     assert "missing skill: alpha" in out
     assert "Total drift issues: 0" not in out
+
+
+# --- _issue_matches_skip ----------------------------------------------------
+
+
+def test_a_skipped_skill_matches_with_or_without_a_trailing_slash():
+    """`rstrip("/")` covers the non-trailing form; dropping it silently unskips."""
+    for issue in (
+        "Missing skill: .opencode/skill/block-no-verify/",
+        "Missing skill: .opencode/skill/block-no-verify",
+        "Stale skill (no source): .opencode/skill/block-no-verify/",
+    ):
+        assert garden._issue_matches_skip(issue, {"block-no-verify"}), issue
+
+
+def test_a_longer_skill_name_is_not_swallowed_by_a_shorter_skip():
+    """`plan` prefixes `planning-and-task-breakdown` in this repo, so a substring
+    match would skip a skill nobody listed."""
+    for issue in (
+        "Missing skill: .opencode/skill/block-no-verify-extra/",
+        "Missing skill: .opencode/skill/block-no-verify-extra",
+    ):
+        assert not garden._issue_matches_skip(issue, {"block-no-verify"}), issue
+
+
+def test_an_unrelated_issue_does_not_match():
+    assert not garden._issue_matches_skip(
+        "Stale skill (no source): .opencode/skill/foo/", {"bar"}
+    )

@@ -293,6 +293,38 @@ def test_build_graph_records_reverse_edges(tree):
     assert "test_garden" in reverse["garden"]
 
 
+def test_a_backslash_path_is_normalised_before_the_mapping_test():
+    """Windows callers hand in a backslash path; a raw compare calls it unmapped.
+
+    Deleting the backslash normalisation leaves every other test green, because no
+    other test passes a backslash. On Windows that forces the full suite for every
+    change.
+    """
+    assert affected_tests._unmapped_paths([r"tools\garden.py"]) == []
+    assert affected_tests._unmapped_paths([r".kilo\memory\MEMORY.md"]) == []
+
+
+def test_every_mapping_rule_answers_for_its_own_prefix():
+    """A path one rule maps must not be reported as unaccounted."""
+    mapped = [
+        _p("garden.py"),
+        ".kilo/memory/MEMORY.md",
+        ".solocode/state.json",
+        "docs/notes.md",
+        ".kilo/skill/foo/SKILL.md",
+        ".opencode/agent/x.md",
+        ".harness.lock",
+    ]
+    for path in mapped:
+        assert affected_tests._unmapped_paths([path]) == [], path
+
+
+def test_an_unaccounted_path_is_reported():
+    """`select` forces the full suite only if the path reaches it."""
+    for path in (".ruff.toml", "pyproject.toml", "README.md", _p("notes.txt")):
+        assert affected_tests._unmapped_paths([path]) == [path], path
+
+
 # --- drift guard ------------------------------------------------------------
 
 
