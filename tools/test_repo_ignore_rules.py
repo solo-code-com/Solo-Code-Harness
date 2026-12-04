@@ -25,6 +25,36 @@ requires_git = pytest.mark.skipif(
 )
 
 
+def is_harness_source_repo(root: Path = ROOT) -> bool:
+    """True only in the harness source checkout.
+
+    The mirror-ignore rules guarded below describe how this repository builds its
+    mirrors: `.kilo/` is the tracked source and every other engine tree is generated
+    output. A deployed target ships those trees as tracked files, so the same rules are
+    wrong there and the three tests that assert them would fail a correct install.
+
+    Three facts together, because any one alone is either spoofable or survives a bad
+    install: the lock says `mode = "root"`, and the source-only artifacts `SPEC.md` and
+    `tools/deploy.py` are present. A `git pull` install keeps all three until it is
+    migrated to a `deploy.py` target; that migration is `deploy.py`'s job, not a test's.
+    """
+    from tools.harness_fingerprint import lock_value
+
+    lock = root / ".harness.lock"
+    if not lock.is_file():
+        return False
+    text = lock.read_text(encoding="utf-8", errors="replace")
+    if lock_value(text, "harness", "mode") != "root":
+        return False
+    return (root / "SPEC.md").is_file() and (root / "tools" / "deploy.py").is_file()
+
+
+source_repo_only = pytest.mark.skipif(
+    not is_harness_source_repo(),
+    reason="mirror-ignore invariant of the harness source repo; a target tracks its mirrors",
+)
+
+
 def _git(*args: str) -> subprocess.CompletedProcess[str]:
     """Run git in this repository and return the process, exit code included."""
     return subprocess.run(
@@ -79,6 +109,7 @@ def test_no_directory_exclusion_shadows_the_solocode_negations() -> None:
     )
 
 
+@source_repo_only
 @requires_git
 @pytest.mark.parametrize(
     "rule",
@@ -100,6 +131,7 @@ def test_generated_mirrors_are_ignored(rule: str) -> None:
     assert ".gitignore" in result.stdout
 
 
+@source_repo_only
 @requires_git
 def test_no_generated_mirror_is_tracked() -> None:
     """A tracked mirror would make the ignore rules a lie and the clone stale."""
@@ -116,6 +148,7 @@ def test_no_generated_mirror_is_tracked() -> None:
     assert tracked == [], f"still tracked: {tracked[:5]}"
 
 
+@source_repo_only
 @requires_git
 def test_the_ignore_block_matches_the_constant_deploy_uses() -> None:
     """The rules exist twice: as text in .gitignore, as a tuple in code.
@@ -139,3 +172,54 @@ def test_the_ignore_block_matches_the_constant_deploy_uses() -> None:
         f"only in .gitignore: {sorted(block - set(GENERATED_MIRROR_IGNORES))}; "
         f"only in the constant: {sorted(set(GENERATED_MIRROR_IGNORES) - block)}"
     )
+
+
+def test_this_checkout_is_the_harness_source_repo() -> None:
+    assert is_harness_source_repo() is True
+
+
+def test_a_tree_without_a_lock_is_not_the_source_repo(tmp_path) -> None:
+    assert is_harness_source_repo(tmp_path) is False
+
+
+def test_a_target_lock_is_not_the_source_repo(tmp_path) -> None:
+    """`mode = "target"` alone disqualifies a tree, even with both artifacts."""
+    (tmp_path / ".harness.lock").write_text(
+        '[harness]\nmode = "target"\n', encoding="utf-8"
+    )
+    (tmp_path / "SPEC.md").write_text("x\n", encoding="utf-8")
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "deploy.py").write_text("", encoding="utf-8")
+
+    assert is_harness_source_repo(tmp_path) is False
+
+
+def test_a_root_lock_without_the_source_artifacts_is_not_the_source_repo(
+    tmp_path,
+) -> None:
+    (tmp_path / ".harness.lock").write_text(
+        '[harness]\nmode = "root"\n', encoding="utf-8"
+    )
+    assert is_harness_source_repo(tmp_path) is False
+
+
+def test_a_root_lock_with_the_artifacts_is_the_source_repo(tmp_path) -> None:
+    (tmp_path / ".harness.lock").write_text(
+        '[harness]\nmode = "root"\n', encoding="utf-8"
+    )
+    (tmp_path / "SPEC.md").write_text("x\n", encoding="utf-8")
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "deploy.py").write_text("", encoding="utf-8")
+
+    assert is_harness_source_repo(tmp_path) is True
+
+
+def test_a_root_lock_with_deploy_but_no_spec_is_not_the_source_repo(tmp_path) -> None:
+    """`deploy.py` alone is not enough: a migrated target can keep it."""
+    (tmp_path / ".harness.lock").write_text(
+        '[harness]\nmode = "root"\n', encoding="utf-8"
+    )
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "deploy.py").write_text("", encoding="utf-8")
+
+    assert is_harness_source_repo(tmp_path) is False
