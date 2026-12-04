@@ -19,6 +19,10 @@ Budget lives in `tools/config/lint-budget.json`.
 Usage:
     python tools/check_lint_budget.py            # enforce the budget
     python tools/check_lint_budget.py --list     # show current findings
+    python tools/check_lint_budget.py --scope all # force the whole tree
+
+`--scope auto` (the default) checks the whole tree in the harness repo and only
+the declared harness files in a deployed target.
 """
 
 from __future__ import annotations
@@ -30,6 +34,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BUDGET_FILE = ROOT / "tools" / "config" / "lint-budget.json"
+
+sys.path.insert(0, str(ROOT))
+
+from tools.harness_fingerprint import lock_shared_paths, lock_value  # noqa: E402
 
 # Rule families deliberately absent from `.ruff.toml`'s `select`, so `ruff
 # check .` cannot see them. S101 (assert) is excluded because pytest asserts
@@ -54,8 +62,14 @@ def load_budget(budget_file: Path = BUDGET_FILE) -> int:
     return value
 
 
-def count_findings(root: Path = ROOT) -> tuple[int, str]:
+def count_findings(
+    root: Path = ROOT, targets: list[Path] | None = None
+) -> tuple[int, str]:
     """Return (finding count, raw ruff output).
+
+    `targets` is the scope: ``None`` checks `root` as a whole, a list checks exactly
+    those paths. An empty list is a legitimate target scope - a lock that declares
+    no Python - and reports zero without invoking ruff.
 
     ruff exits 1 when it finds violations, which is the expected case here --
     only a hard failure (exit >1, e.g. bad config) is an error worth raising.
@@ -63,22 +77,30 @@ def count_findings(root: Path = ROOT) -> tuple[int, str]:
     `concise` output is one line per finding. The default `full` format adds
     source-context lines, which counted 381 for the same 38 findings.
     """
-    proc = subprocess.run(  # noqa: S603,S607 — fixed argv, no shell
-        [
-            "ruff",
-            "check",
-            "--config",
-            str(ROOT / ".ruff.toml"),
-            "--select",  # noqa: S607 -- partial path
-            EXTRA_SELECT,
-            "--ignore",
-            EXTRA_IGNORE,
-            "--output-format",
-            "concise",
-            "--quiet",
-            "--no-cache",
-            str(root),
-        ],
+    if targets is not None and not targets:
+        return 0, ""
+    argv = [
+        "check",
+        "--config",
+        str(ROOT / ".ruff.toml"),
+        "--select",
+        EXTRA_SELECT,
+        "--ignore",
+        EXTRA_IGNORE,
+        "--output-format",
+        "concise",
+        "--quiet",
+        "--no-cache",
+    ]
+    if targets is None:
+        argv.append(str(root))
+    else:
+        argv.extend(str(path) for path in targets)
+    # The executable stays a literal at the call site on purpose: ruff's S607
+    # (partial executable path) is one of the findings the budget counts, and
+    # folding "ruff" into `argv` would hide it and drop the shipped 22 to 21.
+    proc = subprocess.run(  # noqa: S603 -- fixed argv, no shell
+        ["ruff", *argv],
         capture_output=True,
         text=True,
         timeout=300,
@@ -90,13 +112,66 @@ def count_findings(root: Path = ROOT) -> tuple[int, str]:
     return len(lines), proc.stdout
 
 
+SCOPE_CHOICES = ("auto", "harness", "all")
+
+
+def scope_mode(argv: list[str]) -> str:
+    """`--scope auto|harness|all`, default `auto`. A bad value stops the run."""
+    for index, item in enumerate(argv):
+        if item == "--scope":
+            value = argv[index + 1] if index + 1 < len(argv) else ""
+        elif item.startswith("--scope="):
+            value = item.split("=", 1)[1]
+        else:
+            continue
+        if value not in SCOPE_CHOICES:
+            raise SystemExit(f"--scope must be one of {', '.join(SCOPE_CHOICES)}")
+        return value
+    return "auto"
+
+
+def harness_scope(root: Path = ROOT, *, force: bool = False) -> list[Path] | None:
+    """``None`` checks the whole tree; a list checks exactly those files.
+
+    The budget ratchets the harness's own S/BLE findings, so it has to count the
+    harness's files and nothing else. In the harness repo (`mode = "root"`) the
+    whole tree is the harness, and scanning it is what keeps 22/22 meaningful. A
+    deployed target (`mode = "target"`) has its own code in the same tree, so the
+    scope becomes the Python files `[shared_files] paths` declares: the exact set
+    the fingerprint covers, and the set deploy shipped.
+
+    Boundary dirs are deliberately not added. `.gemini/antigravity/skills/` is a
+    generated, gitignored mirror, and passing it to ruff explicitly overrides the
+    `.gitignore` that a whole-tree walk honours - which lifted the count from 22 to
+    25. A lock that cannot be read falls back to the whole tree, the same way garden
+    fails closed toward more checking.
+    """
+    try:
+        text = (root / ".harness.lock").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    if not force and lock_value(text, "harness", "mode") != "target":
+        return None
+    paths = lock_shared_paths(text)
+    if paths is None:
+        return None
+    return [
+        root / path
+        for path in paths
+        if path.endswith((".py", ".pyi")) and (root / path).is_file()
+    ]
+
+
 def main() -> int:
     if "--help" in sys.argv or "-h" in sys.argv:
         print(__doc__.strip())
         return 0
 
+    mode = scope_mode(sys.argv)
+    targets = None if mode == "all" else harness_scope(ROOT, force=mode == "harness")
+
     if "--list" in sys.argv:
-        _, raw = count_findings()
+        _, raw = count_findings(ROOT, targets)
         print(raw or "(no findings)")
         return 0
 
@@ -113,12 +188,14 @@ def main() -> int:
         return 1
 
     try:
-        actual, _ = count_findings()
+        actual, _ = count_findings(ROOT, targets)
     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
         print(f"[FAIL] lint budget: {exc}")
         return 1
 
+    scope_label = "whole tree" if targets is None else f"{len(targets)} harness file(s)"
     print(f"Extra rule families : {EXTRA_SELECT} (ignoring {EXTRA_IGNORE})")
+    print(f"Scope               : {scope_label}")
     print(f"Findings            : {actual}")
     print(f"Budget              : {budget}")
 
@@ -131,10 +208,13 @@ def main() -> int:
         return 1
 
     if actual < budget:
-        print(
-            f"\n[OK] Under budget. Lower maxFindings to {actual} in "
-            f"{BUDGET_FILE.name} so the gain cannot be silently lost."
-        )
+        if targets is None:
+            print(
+                f"\n[OK] Under budget. Lower maxFindings to {actual} in "
+                f"{BUDGET_FILE.name} so the gain cannot be silently lost."
+            )
+        else:
+            print(f"\n[OK] Under budget: {actual} of {budget} in the harness files.")
         return 0
 
     print("\n[OK] At budget.")

@@ -145,7 +145,8 @@ def test_count_findings_raises_when_ruff_itself_fails(monkeypatch):
 
 
 def _patch(monkeypatch, actual, budget_value):
-    monkeypatch.setattr(budget, "count_findings", lambda root=None: (actual, ""))
+    monkeypatch.setattr(budget, "count_findings", lambda *a, **k: (actual, ""))
+    monkeypatch.setattr(budget, "harness_scope", lambda *a, **k: None)
     monkeypatch.setattr(budget, "load_budget", lambda *a, **k: budget_value)
     monkeypatch.setattr(sys, "argv", ["check_lint_budget.py"])
 
@@ -217,8 +218,9 @@ def test_main_list_prints_the_findings(monkeypatch, capsys):
     """--list is the remediation the failure message points at, so it must show
     the findings ruff actually produced."""
     monkeypatch.setattr(
-        budget, "count_findings", lambda root=None: (1, "m.py:1:1: S603 subprocess")
+        budget, "count_findings", lambda *a, **k: (1, "m.py:1:1: S603 subprocess")
     )
+    monkeypatch.setattr(budget, "harness_scope", lambda *a, **k: None)
     monkeypatch.setattr(sys, "argv", ["check_lint_budget.py", "--list"])
 
     assert budget.main() == 0
@@ -226,7 +228,8 @@ def test_main_list_prints_the_findings(monkeypatch, capsys):
 
 
 def test_main_list_says_so_when_there_is_nothing_to_show(monkeypatch, capsys):
-    monkeypatch.setattr(budget, "count_findings", lambda root=None: (0, ""))
+    monkeypatch.setattr(budget, "count_findings", lambda *a, **k: (0, ""))
+    monkeypatch.setattr(budget, "harness_scope", lambda *a, **k: None)
     monkeypatch.setattr(sys, "argv", ["check_lint_budget.py", "--list"])
 
     assert budget.main() == 0
@@ -271,6 +274,170 @@ def test_module_entry_point_exits_with_the_main_status(monkeypatch, capsys):
 
     assert excinfo.value.code == 0
     assert "Lint Budget" in capsys.readouterr().out
+
+
+# --- scope -------------------------------------------------------------------
+
+
+def _lock(tmp_path, mode, paths=()):
+    body = "".join(f'    "{p}",\n' for p in paths)
+    (tmp_path / ".harness.lock").write_text(
+        f'[harness]\nmode = "{mode}"\n\n[shared_files]\npaths = [\n{body}]\n',
+        encoding="utf-8",
+    )
+
+
+def test_a_root_lock_keeps_the_whole_tree_in_scope(tmp_path):
+    _lock(tmp_path, "root", ["tools/a.py"])
+    assert budget.harness_scope(tmp_path) is None
+
+
+def test_a_missing_lock_falls_back_to_the_whole_tree(tmp_path):
+    assert budget.harness_scope(tmp_path) is None
+
+
+def test_a_malformed_paths_block_falls_back_to_the_whole_tree(tmp_path):
+    (tmp_path / ".harness.lock").write_text(
+        '[harness]\nmode = "target"\n[shared_files]\npaths = "oops"\n',
+        encoding="utf-8",
+    )
+    assert budget.harness_scope(tmp_path) is None
+
+
+def test_a_target_scope_is_the_declared_python_that_exists(tmp_path):
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "tools" / "notes.md").write_text("x\n", encoding="utf-8")
+    _lock(tmp_path, "target", ["tools/a.py", "tools/notes.md", "tools/missing.py"])
+
+    assert budget.harness_scope(tmp_path) == [tmp_path / "tools" / "a.py"]
+
+
+def test_force_returns_the_declared_set_in_root_mode(tmp_path):
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _lock(tmp_path, "root", ["tools/a.py"])
+
+    assert budget.harness_scope(tmp_path) is None
+    assert budget.harness_scope(tmp_path, force=True) == [tmp_path / "tools" / "a.py"]
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        ([], "auto"),
+        (["--list", "--scope", "all"], "all"),
+        (["--scope=harness"], "harness"),
+    ],
+)
+def test_scope_mode_reads_both_forms(argv, expected):
+    assert budget.scope_mode(argv) == expected
+
+
+@pytest.mark.parametrize("argv", [["--scope", "everything"], ["--scope="], ["--scope"]])
+def test_scope_mode_rejects_an_unknown_or_missing_value(argv):
+    with pytest.raises(SystemExit, match="--scope must be one of"):
+        budget.scope_mode(argv)
+
+
+def test_count_findings_with_an_empty_scope_never_runs_ruff(tmp_path, monkeypatch):
+    def boom(*_a, **_k):
+        raise AssertionError("ruff must not run for an empty scope")
+
+    monkeypatch.setattr(budget.subprocess, "run", boom)
+    assert budget.count_findings(tmp_path, []) == (0, "")
+
+
+def test_count_findings_passes_the_scope_instead_of_the_root(tmp_path, monkeypatch):
+    captured = {}
+
+    def fake_run(argv, **_kwargs):
+        captured["argv"] = argv
+        return subprocess.CompletedProcess(
+            args=argv, returncode=0, stdout="", stderr=""
+        )
+
+    monkeypatch.setattr(budget.subprocess, "run", fake_run)
+    first, second = tmp_path / "a.py", tmp_path / "b.py"
+
+    budget.count_findings(tmp_path, [first, second])
+
+    assert captured["argv"][-2:] == [str(first), str(second)]
+    assert str(tmp_path) not in captured["argv"]
+
+
+def test_count_findings_without_a_scope_checks_the_root(tmp_path, monkeypatch):
+    captured = {}
+
+    def fake_run(argv, **_kwargs):
+        captured["argv"] = argv
+        return subprocess.CompletedProcess(
+            args=argv, returncode=0, stdout="", stderr=""
+        )
+
+    monkeypatch.setattr(budget.subprocess, "run", fake_run)
+
+    budget.count_findings(tmp_path)
+
+    assert captured["argv"][-1] == str(tmp_path)
+
+
+def test_a_target_scope_ignores_the_project_own_code(tmp_path):
+    """The defect: a project's blind except used to fail the harness budget."""
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "project.py").write_text(
+        "def f():\n    try:\n        pass\n    except Exception:\n        return 1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "clean.py").write_text("x = 1\n", encoding="utf-8")
+    _lock(tmp_path, "target", ["tools/clean.py"])
+
+    scoped = budget.harness_scope(tmp_path)
+    assert budget.count_findings(tmp_path, scoped)[0] == 0
+    assert budget.count_findings(tmp_path)[0] == 1
+
+
+def test_main_scope_all_checks_the_whole_tree(monkeypatch, capsys):
+    def never(*_a, **_k):
+        raise AssertionError("harness_scope must not be called for --scope all")
+
+    monkeypatch.setattr(budget, "harness_scope", never)
+    monkeypatch.setattr(budget, "count_findings", lambda *a, **k: (22, ""))
+    monkeypatch.setattr(budget, "load_budget", lambda *a, **k: 22)
+    monkeypatch.setattr(sys, "argv", ["check_lint_budget.py", "--scope", "all"])
+
+    assert budget.main() == 0
+    assert "whole tree" in capsys.readouterr().out
+
+
+def test_main_scope_harness_forces_the_declared_set(monkeypatch, capsys):
+    seen = {}
+
+    def fake_scope(root, *, force=False):
+        seen["force"] = force
+        return [root / "a.py"]
+
+    monkeypatch.setattr(budget, "harness_scope", fake_scope)
+    monkeypatch.setattr(budget, "count_findings", lambda *a, **k: (19, ""))
+    monkeypatch.setattr(budget, "load_budget", lambda *a, **k: 22)
+    monkeypatch.setattr(sys, "argv", ["check_lint_budget.py", "--scope", "harness"])
+
+    assert budget.main() == 0
+    assert seen["force"] is True
+    assert "in the harness files" in capsys.readouterr().out
+
+
+def test_main_does_not_ask_a_target_to_lower_the_budget(monkeypatch, capsys):
+    monkeypatch.setattr(budget, "count_findings", lambda *a, **k: (19, ""))
+    monkeypatch.setattr(budget, "load_budget", lambda *a, **k: 22)
+    monkeypatch.setattr(budget, "harness_scope", lambda *a, **k: [ROOT / "a.py"])
+    monkeypatch.setattr(sys, "argv", ["check_lint_budget.py"])
+
+    assert budget.main() == 0
+    out = capsys.readouterr().out
+    assert "in the harness files" in out
+    assert "Lower maxFindings" not in out
 
 
 # --- the shipped budget ------------------------------------------------------
