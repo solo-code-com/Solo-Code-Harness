@@ -248,6 +248,9 @@ def test_a_lock_refusal_returns_the_admission_slot(tmp_path, monkeypatch):
     (tmp_path / "work").mkdir()
     released = []
     monkeypatch.setattr(fd, "find_env_file", lambda _start: env_file)
+    # resolve_binary runs before the lock is tried, so a machine without the
+    # `claude` CLI would exit 2 here and never reach the path under test.
+    monkeypatch.setattr(fd, "resolve_binary", lambda *a, **k: [sys.executable])
     monkeypatch.setattr(fd, "acquire_admission", lambda: 41)
     monkeypatch.setattr(fd, "acquire_lock", lambda *_a, **_k: False)
     monkeypatch.setattr(fd, "release_admission", released.append)
