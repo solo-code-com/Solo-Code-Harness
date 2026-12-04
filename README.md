@@ -184,7 +184,7 @@ in the worker's own summary. That is why the gate re-runs the command instead of
 
 | Store | Bound | Enforced at |
 |---|---|---|
-| `session_log` | 1000 rows | every `add_session_entry` |
+| `session_log` | 1000 rows | every `add_session_entry` (audit trail, not read at startup) |
 | `restore/` | 50 snapshots | every snapshot capture |
 | session records | `MAX_SETTLED_RECORDS` | `record_start` |
 
@@ -487,7 +487,7 @@ review_check.py ──▶ review_receipt.py record ──▶ .solocode/reviews/<
 
 | Kho | Trần | Ép ở đâu |
 |---|---|---|
-| `session_log` | 1000 dòng | mỗi `add_session_entry` |
+| `session_log` | 1000 dòng | mỗi `add_session_entry` (nhật ký audit, không đọc lúc khởi động) |
 | `restore/` | 50 snapshot | mỗi lần capture |
 | session record | `MAX_SETTLED_RECORDS` | `record_start` |
 

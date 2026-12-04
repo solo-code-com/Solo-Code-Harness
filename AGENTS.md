@@ -192,9 +192,13 @@ gotchas and decisions in `.kilo/memory/MEMORY.md`.
 
 ### Wrap-Up (before ending session)
 
-1. Log the session: `state.add_session_entry(engine=..., model=..., summary="...")` -
-   the newest entries are read first next session. Each engine calls
-   `tools/shared_state.py` itself.
+1. Log the session: `state.add_session_entry(engine=..., model=..., summary="...")`.
+   This is an audit trail, not memory. Nothing reads it at session start, so the
+   newest entries do not reach the next session by themselves; read them on demand
+   with `python tools/shared_state.py sessions`. The structured columns
+   (`files_changed`, `commits`, `verification`) stay even though a caller may leave
+   them empty: empty means that writer did not record them, not that nothing
+   happened. Each engine calls `tools/shared_state.py` itself.
 2. Record settled decisions in `.kilo/memory/MEMORY.md`'s `## Decisions` section.
 
 ### Context Compaction Continuity (CRITICAL)
