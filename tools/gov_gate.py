@@ -75,6 +75,10 @@ def _emit(payload: dict[str, object], as_json: bool) -> int:
 #: Windows compares paths case-insensitively, so the protected check must too.
 _CASE_INSENSITIVE = os.name == "nt"
 
+#: Gated in every spelling: on a case-insensitive checkout `.HARNESS-TIER` IS
+#: `.harness-tier`, so a run on Linux could plant the marker for everyone else.
+_ALWAYS_GATED = frozenset({".harness-tier"})
+
 
 def _normalise(path: str, root: Path | None = None) -> str | None:
     """Resolve `path` to a repo-relative slash path, or None when it escapes.
@@ -148,7 +152,10 @@ def check_write(paths: list[str], root: Path) -> dict[str, object]:
     protected: list[str] = []
     for candidate in resolved:
         key = candidate.lower() if _CASE_INSENSITIVE else candidate
-        if key in gated_keys and candidate not in protected:
+        lowered = candidate.lower()
+        if (
+            key in gated_keys or lowered in _ALWAYS_GATED
+        ) and candidate not in protected:
             protected.append(candidate)
     if protected:
         return _envelope(

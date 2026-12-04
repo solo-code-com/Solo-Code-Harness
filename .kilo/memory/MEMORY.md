@@ -40,6 +40,9 @@ High-signal context for session start. History belongs in `decisions-archive.md`
   Python. Piping through a PowerShell stream mangles non-ASCII first; do not use stdin.
 
 ## Decisions
+- **pytest warning filters (2026-12-04):** `filterwarnings = ["error::DeprecationWarning", "error::FutureWarning"]` and `tmp_path_retention_policy = "failed"` are on. Measured first: 2760 passed under both. ResourceWarnings stay excluded; 52 of 84 test files spawn subprocesses, so that noise is environmental.
+- **pytest-xdist rejected (2026-12-04):** `-n auto` measured 400 s -> 103 s, but fails 2-3 tests under the full suite plus coverage (`test_hook_runner.py::test_the_runner_starts_when_python_runs_it_as_a_script`, two `test_opencode_delegate.py` fallback tests, `test_deploy.py::test_root_lock_is_reproducible_from_the_generator`). Each passes alone, so the fault is parallel-plus-coverage. Kept out of `addopts` and out of `coverage_gate.py`'s own argv; the package stays installed, unused.
+- **Admission leases (2026-12-04):** writes are limited per quota lane (`freemodel`, `opencode`, ...) by `shared_state.admission_leases`. Counting `session_log` rows first failed: those rows appear when a run finishes, so a burst of starts all counted zero. A lease is taken in one `BEGIN IMMEDIATE` transaction and reclaimed when its PID is dead or its TTL expires. `free-claude` and `free-chatgpt` share the `freemodel` lane; they share one quota.
 - 2026-12-03: The Antigravity CLI lane is retired and this repo declares `.harness-tier = public`.
   `tools/antigravity_delegate.py`, `antigravity_probe.py` and their tests are deleted; dispatch,
   router, gui_server and the orchestrator docs route through OpenCode instead, and the survey
@@ -79,13 +82,3 @@ High-signal context for session start. History belongs in `decisions-archive.md`
   instead of falling back to the rule table: measured, the cases the model doubted were exactly the ones
   whose right answer was `none`. Real cost from a top-up: 0.48 dong per call, about 1:34 against a paid
   delegation. The free-tier keys work but are not used (one prepaid key, no rotation).
-- 2026-12-01: Mirror manifest B1 unresolved when the review/commit speedup started. Round-5
-  review found 4 defects, all reproduced by command: F1 deleting a .kilo source left unpruned
-  mirror files (permanent "unexpected:" exit 1), F2 deleting a .gemini mirror dir was silent and
-  erased manifest entries (exit 0), F3 a junction was written through (files landed outside the
-  repo) and crashed rmtree, F4 no lock around ensure(). F1-F3 patched in skills_engine.py,
-  opencode_engine.py and generate_harness.py; F4 deferred because --if-stale is not wired into
-  any runtime yet. NOT committed: the full suite has not been rerun since the patch, so the tree
-  is unverified. Resume order: pytest tools (full), coverage_gate.py, deploy.py --root-lock,
-  garden.py, security_scan.py --strict, checklist.py 9/9, review_receipt.py record, rewrite the
-  schema-2 commit message in commitB-msg.txt, then commit through the 13 hooks.

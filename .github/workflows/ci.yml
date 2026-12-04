@@ -70,12 +70,15 @@ jobs:
       - name: Harness Tests (auto-discovers all tools/test_*.py)
         run: |
           set +e
-          python -m pytest tools/ -v --tb=short > pytest.log 2>&1
+          # The log goes outside the checkout: tools/post_run_checks.py and
+          # test_security_scan_rules.py scan the tree, so a fixture secret echoed into a
+          # root-level log fails both of them.
+          python -m pytest tools/ -v --tb=short > "$RUNNER_TEMP/pytest.log" 2>&1
           rc=$?
-          grep -E "^(FAILED|ERROR)" pytest.log | head -40 | while IFS= read -r line; do
+          grep -E "^(FAILED|ERROR)" "$RUNNER_TEMP/pytest.log" | head -40 | while IFS= read -r line; do
             echo "::error::$line"
           done
-          tail -40 pytest.log
+          tail -40 "$RUNNER_TEMP/pytest.log"
           exit $rc
         shell: bash
 
@@ -111,12 +114,12 @@ jobs:
       - name: Coverage Ratchet
         run: |
           set +e
-          python tools/coverage_gate.py > coverage.log 2>&1
+          python tools/coverage_gate.py > "$RUNNER_TEMP/coverage.log" 2>&1
           rc=$?
-          grep -E "^\s+[A-Za-z0-9_.\\\\/-]+: |^\[FAIL\]|^\[OK\]" coverage.log | head -40 | while IFS= read -r line; do
+          grep -E "^\s+[A-Za-z0-9_.\\\\/-]+: |^\[FAIL\]|^\[OK\]" "$RUNNER_TEMP/coverage.log" | head -40 | while IFS= read -r line; do
             echo "::error::$line"
           done
-          tail -25 coverage.log
+          tail -25 "$RUNNER_TEMP/coverage.log"
           exit $rc
         shell: bash
 

@@ -260,24 +260,41 @@ def test_parse_json_events_skips_non_object_lines_before_valid_events():
 
 
 class _FakeProc:
-    """A Popen stand-in: the delegate keeps the pid and later talks to communicate()."""
+    """A complete subprocess.Popen stand-in.
+
+    Patching subprocess.Popen is process-wide, and admission reclaim reaches
+    subprocess.run through session_registry._is_zombie on POSIX, so the double
+    must satisfy run()'s protocol, not only the delegate's communicate() call.
+    """
 
     def __init__(
         self,
-        stdout: str = "",
-        stderr: str = "",
-        returncode: int = 0,
-        pid: int = 4242,
-        timeout: bool = False,
-    ) -> None:
+        *args,
+        stdout="",
+        stderr="",
+        returncode=0,
+        pid=4242,
+        timeout=False,
+        **_kwargs,
+    ):
+        # run() reads process.args when it builds its CompletedProcess.
+        self.args = args[0] if args else []
         self.pid = pid
         self.returncode = None
         self._stdout = stdout
         self._stderr = stderr
         self._returncode = returncode
         self._timeout = timeout
+        self._child_created = True
+        self.killed = False
 
-    def communicate(self, timeout: int | None = None):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def communicate(self, input=None, timeout: int | None = None):
         if self._timeout:
             # One-shot: in a real run the timeout path kills the tree, so the next
             # communicate() returns instead of raising again.
@@ -285,6 +302,29 @@ class _FakeProc:
             raise subprocess.TimeoutExpired(cmd="opencode", timeout=timeout or 0)
         self.returncode = self._returncode
         return self._stdout, self._stderr
+
+    def poll(self):
+        return self._returncode
+
+    def wait(self, timeout=None):
+        return self._returncode
+
+    def kill(self):
+        self.killed = True
+
+
+def test_the_process_double_satisfies_subprocess_run(monkeypatch):
+    """subprocess.run drives Popen through __enter__, communicate, kill and wait.
+
+    Admission reclaim reaches run() via session_registry._is_zombie on POSIX, so
+    the double has to be complete even though the delegate itself only calls
+    communicate().
+    """
+    monkeypatch.setattr(subprocess, "Popen", _FakeProc)
+    proc = subprocess.run(
+        ["ps", "-o", "stat=", "-p", "1"], capture_output=True, text=True
+    )
+    assert proc.returncode == 0
 
 
 def test_run_opencode_cli_passes_agent_and_session(monkeypatch, tmp_path):
@@ -1118,6 +1158,9 @@ def test_sandbox_auto_resolves_to_win_when_wsl_absent(monkeypatch, tmp_path):
     assert seen["sandbox"] == "win"
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="the WSL sandbox only exists on Windows"
+)
 def test_sandbox_auto_resolves_to_wsl_when_ready(monkeypatch, tmp_path):
     seen: dict = {}
     _reach_the_wrapper(monkeypatch, tmp_path)
@@ -1140,6 +1183,28 @@ def test_sandbox_auto_resolves_to_wsl_when_ready(monkeypatch, tmp_path):
     assert opencode_delegate.main(["x", "--no-guardrail"]) == 0
     assert seen["sandbox"] == "wsl"
     assert seen["model"] == opencode_delegate.WSL_DEFAULT_MODEL
+
+
+def test_sandbox_auto_resolves_to_win_on_posix(monkeypatch, tmp_path):
+    """On a POSIX host auto must pick the native arm; there is no WSL to pick."""
+    if sys.platform == "win32":
+        pytest.skip(
+            "the Windows arm is covered by test_sandbox_auto_resolves_to_wsl_when_ready"
+        )
+    seen: dict = {}
+    _reach_the_wrapper(monkeypatch, tmp_path)
+    monkeypatch.setattr(opencode_delegate, "_wsl_ready", lambda: True)
+    monkeypatch.setattr(
+        opencode_delegate, "resolve_model", lambda **kw: opencode_delegate.DEFAULT_MODEL
+    )
+
+    def fake_run(**kwargs):
+        seen.update(kwargs)
+        return _ok_result()
+
+    monkeypatch.setattr(opencode_delegate, "run_opencode_cli", fake_run)
+    assert opencode_delegate.main(["x", "--no-guardrail"]) == 0
+    assert seen["sandbox"] == "win"
 
 
 def test_sandbox_wsl_refuses_the_orchestrator_agent(capsys):

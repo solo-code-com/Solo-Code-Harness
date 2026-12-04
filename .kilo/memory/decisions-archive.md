@@ -1551,3 +1551,13 @@ Moved verbatim out of `MEMORY.md`; the tooling these bullets name no longer exis
   Code/Copilot guards and `kilo.json`, and kilo.jsonc had an "orchestrator" agent key
   matching no file. Fix at the `.kilo/` source, regenerate, then hand-fix the `.gemini`
   skill frontmatter - the generator syncs bodies only.
+- 2026-12-01: Mirror manifest B1 unresolved when the review/commit speedup started. Round-5
+  review found 4 defects, all reproduced by command: F1 deleting a .kilo source left unpruned
+  mirror files (permanent "unexpected:" exit 1), F2 deleting a .gemini mirror dir was silent and
+  erased manifest entries (exit 0), F3 a junction was written through (files landed outside the
+  repo) and crashed rmtree, F4 no lock around ensure(). F1-F3 patched in skills_engine.py,
+  opencode_engine.py and generate_harness.py; F4 deferred because --if-stale is not wired into
+  any runtime yet. NOT committed: the full suite has not been rerun since the patch, so the tree
+  is unverified. Resume order: pytest tools (full), coverage_gate.py, deploy.py --root-lock,
+  garden.py, security_scan.py --strict, checklist.py 9/9, review_receipt.py record, rewrite the
+  schema-2 commit message in commitB-msg.txt, then commit through the 13 hooks.

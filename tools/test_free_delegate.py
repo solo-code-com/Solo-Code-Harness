@@ -169,6 +169,12 @@ def test_enforce_scope_fails_closed_without_snapshot(monkeypatch, tmp_path, caps
     (tmp_path / ".env").write_text("FREEMODEL_API=fe_test\n", encoding="utf-8")
     monkeypatch.setattr(fd, "ROOT", tmp_path)
     monkeypatch.setattr(fd, "snapshot_root", lambda: None)
+    monkeypatch.setattr(fd, "resolve_binary", lambda *a, **k: [sys.executable])
+    monkeypatch.setattr(
+        fd,
+        "run_argv",
+        lambda *_a, **_k: pytest.fail("the gate must refuse before spawning"),
+    )
     rc = fd.main(
         [
             "brief",
@@ -377,6 +383,12 @@ def test_ignored_fence_is_refused(tmp_path, monkeypatch, capsys):
     ignored.mkdir(parents=True)
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".env").write_text("FREEMODEL_API=fe_test\n", encoding="utf-8")
+    monkeypatch.setattr(fd, "resolve_binary", lambda *a, **k: [sys.executable])
+    monkeypatch.setattr(
+        fd,
+        "run_argv",
+        lambda *_a, **_k: pytest.fail("the gate must refuse before spawning"),
+    )
     rc = fd.main(
         [
             "brief",

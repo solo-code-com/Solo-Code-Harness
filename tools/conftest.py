@@ -22,6 +22,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -49,3 +51,21 @@ def pytest_sessionstart(session) -> None:  # noqa: ARG001 - pytest's hook signat
     if _collect_only(sys.argv):
         return
     _materialise()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_shared_state(tmp_path, monkeypatch):
+    """Point every SharedState at a per-test database.
+
+    SharedState defaults to .solocode/shared-state.db, and the delegation
+    wrappers take an admission lease there on every run. Without this, a suite
+    run beside a live delegation fails on the lane limit and writes rows into
+    the operator's database.
+    """
+    try:
+        from tools import shared_state
+    except ImportError:  # pragma: no cover - script-dir import path
+        import shared_state  # type: ignore[no-redef]
+    monkeypatch.setattr(
+        shared_state, "DB_PATH", tmp_path / "shared-state.db", raising=False
+    )
