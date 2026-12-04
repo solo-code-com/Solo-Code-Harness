@@ -93,6 +93,11 @@ HARNESS_KNOWN_SUBDIRS = {
     "build",  # Build output
     ".venv",  # Virtual environment
     "venv",  # Virtual environment
+    # Runtime state, written wherever a session opens: executor-mode, the plugin
+    # log, the context checkpoint and the shared-state DB. A delegation that sets
+    # its working directory to tools/ writes tools/.solocode/, and that is not
+    # project code leaking into a harness dir.
+    ".solocode",
 }
 
 

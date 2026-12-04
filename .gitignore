@@ -29,7 +29,7 @@ node_modules/
 !.env.template
 
 # Harness per-project config
-.solocode/*
+**/.solocode/*
 # Exclude each entry rather than the directory itself: a trailing-slash pattern
 # makes git skip the whole directory, which kills every negation below it.
 # The deploy template must ship with a clone; deploy.py reads it as the source

@@ -214,6 +214,18 @@ def test_a_lock_file_is_allowed(audit, tmp_path):
     assert audit.should_report(f, tmp_path) == (False, "lock file")
 
 
+def test_a_runtime_state_file_under_solocode_is_not_reported(audit, tmp_path):
+    """A plugin log in a nested .solocode/ is runtime state, not project code."""
+    f = tmp_path / "tools" / ".solocode" / "harness-plugin.log"
+    f.parent.mkdir(parents=True)
+    f.write_text("2026-12-04T17:05:02.874Z setup ok\n", encoding="utf-8")
+
+    report, reason = audit.should_report(f, tmp_path)
+
+    assert report is False
+    assert "solocode" in reason
+
+
 def test_a_python_file_with_web_framework_imports_is_app_code(audit, tmp_path):
     body = b"from django.db import models\n" + b"# padding\n" * 200
     f = _write(tmp_path, ".kilo/app.py", body)
