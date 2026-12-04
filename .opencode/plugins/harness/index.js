@@ -216,6 +216,12 @@ export function applyExecutorMode(ctx) {
   })
 }
 
+// Session ids whose handoff block has already been served, so it is injected
+// once per session instead of on every model call. Capped: when it exceeds 200
+// entries it is cleared, and a re-injection after a clear is harmless because by
+// then the pack is stale anyway.
+const injected = new Set()
+
 export default {
   id: "harness",
   setup(ctx) {
@@ -241,6 +247,34 @@ export default {
         })
       } catch (error) {
         note(directory, `context hook unavailable: ${error}`)
+      }
+
+      // Once per session, inject the same rendered handoff Kilo emits at session
+      // start. Restricted to the operator's agent so a subagent or a delegated
+      // worker does not inherit it, and staleness needs no new code: a pack whose
+      // sha is not HEAD makes compactionPlan return an empty inject. The id is
+      // recorded before injection so one bad pack cannot make this retry forever.
+      try {
+        ctx.session.hook("context", (event) => {
+          try {
+            if (typeof event?.sessionID !== "string" || !event.sessionID) return
+            if (event.agent !== GATED_AGENT) return
+            if (injected.has(event.sessionID)) return
+            if (injected.size > 200) injected.clear()
+            injected.add(event.sessionID)
+            const branch = git(directory, ["rev-parse", "--abbrev-ref", "HEAD"])
+            const sha = git(directory, ["rev-parse", "--short", "HEAD"])
+            const pack = readPack(join(directory, STATE_DIR, "context-checkpoint.json"))
+            const plan = compactionPlan(pack, branch, sha)
+            if (plan.inject && Array.isArray(event?.system)) {
+              event.system.push({ type: "text", text: plan.inject })
+            }
+          } catch (error) {
+            note(directory, "handoff hook unavailable: " + error)
+          }
+        })
+      } catch (error) {
+        note(directory, `handoff hook unavailable: ${error}`)
       }
 
       // The skill router: name the one to three skills worth loading for this

@@ -69,8 +69,4 @@ High-signal context for session start. History belongs in `decisions-archive.md`
   run_id/elapsed_s to `free_arm/runs.jsonl`; `portfolio.py` indexes that shared log once,
   the arm coming from the entry (an unlabelled entry is skipped). A missing lock module
   allows the run; a module that raises denies it - fail-open only for "no service".
-- 2026-11-26: Routing adviser: `gemini-decision-1` primary, Jev backup, both advisory only.
-  A low-confidence answer, an undeclared worker or a safety `noul` above 0.85 stops at `worker=none`
-  instead of falling back to the rule table: measured, the cases the model doubted were exactly the ones
-  whose right answer was `none`. Real cost from a top-up: 0.48 dong per call, about 1:34 against a paid
-  delegation. The free-tier keys work but are not used (one prepaid key, no rotation).
+- **OpenCode handoff injection (2026-12-05):** the OpenCode plugin now injects the same `<handoff>` block Kilo injects at session start, read in-process from `.solocode/context-checkpoint.json` through `handoff-reader.js`. Option A: once per session, keyed by `event.sessionID` on the `context` hook, never per model call, and only when `event.agent` is `solocode-orchestrator`, so a subagent or a delegated worker does not inherit the operator's handoff. `compactionPlan` is reused unchanged, so staleness is one rule in both engines: a pack whose `sha` is not HEAD injects nothing. The full `MEMORY.md` is never injected; the pack carries at most a few decisions.

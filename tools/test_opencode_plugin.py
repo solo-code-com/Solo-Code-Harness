@@ -100,6 +100,35 @@ function readLog(dir) {
 }
 """
 
+# Captures every context hook the plugin registers and runs ALL of them, in
+# registration order, for each {sessionID, agent} input. A map keyed by hook name
+# would keep only the skill router's (the last registered), so the handoff hook
+# would never run and every handoff assertion would pass vacuously. The leading
+# newline compactionPlan adds is trimmed before matching.
+HANDOFF_JS = """
+import { pathToFileURL } from "node:url"
+
+const [directory, indexJs, callsJson] = process.argv.slice(2)
+const plugin = (await import(pathToFileURL(indexJs).href)).default
+
+const hooks = {}
+const ctx = {
+  location: { directory },
+  app: { version: "test" },
+  agent: { transform: () => {}, reload: () => {} },
+  session: { hook: (name, cb) => { (hooks[name] ||= []).push(cb) } },
+}
+plugin.setup(ctx)
+
+const results = []
+for (const { sessionID, agent } of JSON.parse(callsJson)) {
+  const event = { sessionID, agent, system: [], messages: [], options: {}, tools: {} }
+  for (const cb of hooks.context || []) cb(event)
+  results.push(event.system.map((part) => part.text).filter((text) => text.trim().startsWith("<handoff")))
+}
+process.stdout.write(JSON.stringify({ results }))
+"""
+
 # Loads the plugin and calls setup with a bare context: no location, no agent,
 # no session. The loader treats a throw here as a broken plugin.
 SETUP_JS = """
@@ -232,6 +261,91 @@ def _configured_small_edit_paths() -> list[str]:
     block = re.search(r"const SMALL_EDIT_PATHS = \[(.*?)\]", text, re.DOTALL)
     assert block is not None, "SMALL_EDIT_PATHS not found"
     return re.findall(r'"([^"]*)"', block.group(1))
+
+
+def _git(directory: Path, *args: str) -> str:
+    return subprocess.run(  # noqa: S603 — fixed argv, git on PATH, no shell
+        ["git", "-C", str(directory), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def _init_repo(directory: Path) -> tuple[str, str]:
+    """Make a real repository and return its branch and short sha.
+
+    The <harness state> context hook shells out to git on every call, so a plain
+    temporary directory would make it report "-" and the handoff hook would never
+    see a matching pack.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    subprocess.run(  # noqa: S603 — fixed argv, git on PATH, no shell
+        ["git", "init", "-q", str(directory)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    (directory / "seed.txt").write_text("seed\n", encoding="utf-8")
+    subprocess.run(  # noqa: S603 — fixed argv, git on PATH, no shell
+        ["git", "-C", str(directory), "add", "seed.txt"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    subprocess.run(  # noqa: S603 — fixed argv, git on PATH, no shell
+        [
+            "git",
+            "-C",
+            str(directory),
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "seed",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    branch = _git(directory, "rev-parse", "--abbrev-ref", "HEAD")
+    sha = _git(directory, "rev-parse", "--short", "HEAD")
+    return branch, sha
+
+
+def _write_pack(directory: Path, branch: str, sha: str) -> None:
+    (directory / ".solocode").mkdir(parents=True, exist_ok=True)
+    pack = {
+        "schema": 2,
+        "branch": branch,
+        "sha": sha,
+        "targets": [{"path": "tools/context_pack.py"}],
+        "guards": {},
+        "decisions": ["keep the pack small"],
+        "verify": [],
+    }
+    (directory / ".solocode" / "context-checkpoint.json").write_text(
+        json.dumps(pack), encoding="utf-8"
+    )
+
+
+def _run_handoff(directory: Path, calls: list[dict]) -> list[list[str]]:
+    """Run every context hook per call; return the <handoff blocks each produced."""
+    _require_node()
+    script = directory / "handoff.mjs"
+    script.write_text(HANDOFF_JS, encoding="utf-8")
+    proc = subprocess.run(  # noqa: S603 — fixed argv, node on PATH, no shell
+        ["node", str(script), str(directory), str(PLUGIN), json.dumps(calls)],
+        capture_output=True,
+        text=True,
+        cwd=str(directory),
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)["results"]
 
 
 # ── Static guards ────────────────────────────────────────────────────────
@@ -468,3 +582,56 @@ def test_setup_never_throws(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout)["type"] == "function"
+
+
+# ── Handoff injection: once per operator session ──────────────────────────
+
+
+def test_handoff_is_injected_once_per_session(tmp_path):
+    branch, sha = _init_repo(tmp_path)
+    _write_pack(tmp_path, branch, sha)
+    blocks = _run_handoff(
+        tmp_path,
+        [
+            {"sessionID": "ses_a", "agent": GATED_AGENT},
+            {"sessionID": "ses_a", "agent": GATED_AGENT},
+            {"sessionID": "ses_b", "agent": GATED_AGENT},
+        ],
+    )
+    assert [len(block) for block in blocks] == [1, 0, 1]
+
+
+def test_handoff_is_not_injected_for_a_worker_agent(tmp_path):
+    branch, sha = _init_repo(tmp_path)
+    _write_pack(tmp_path, branch, sha)
+    blocks = _run_handoff(
+        tmp_path, [{"sessionID": "ses_w", "agent": "solo-code-engineer"}]
+    )
+    assert blocks == [[]]
+
+
+def test_stale_handoff_is_not_injected(tmp_path):
+    branch, _sha = _init_repo(tmp_path)
+    _write_pack(tmp_path, branch, "deadbee")
+    blocks = _run_handoff(tmp_path, [{"sessionID": "ses_s", "agent": GATED_AGENT}])
+    assert blocks == [[]]
+
+
+def test_missing_or_corrupt_checkpoint_injects_nothing(tmp_path):
+    for name, content in (("missing", None), ("corrupt", "{not json")):
+        directory = tmp_path / name
+        _init_repo(directory)
+        if content is not None:
+            (directory / ".solocode").mkdir(parents=True, exist_ok=True)
+            (directory / ".solocode" / "context-checkpoint.json").write_text(
+                content, encoding="utf-8"
+            )
+        blocks = _run_handoff(directory, [{"sessionID": "ses_c", "agent": GATED_AGENT}])
+        assert blocks == [[]], (name, blocks)
+
+
+def test_context_hook_without_a_session_id_injects_nothing(tmp_path):
+    branch, sha = _init_repo(tmp_path)
+    _write_pack(tmp_path, branch, sha)
+    blocks = _run_handoff(tmp_path, [{"agent": GATED_AGENT}])
+    assert blocks == [[]]

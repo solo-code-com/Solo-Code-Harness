@@ -1570,3 +1570,11 @@ Moved verbatim out of `MEMORY.md`; the tooling these bullets name no longer exis
   and `bench_garden.py`. A target project has no generator, so `deploy.py` strips that block from the
   `.gitignore` it writes and regenerates before copying. A clone is non-functional until `make setup`,
   and CI generates before Garden and before Prose Budget.
+
+## Pruned 2026-12-05 (mem cap)
+
+- 2026-11-26: Routing adviser: `gemini-decision-1` primary, Jev backup, both advisory only.
+  A low-confidence answer, an undeclared worker or a safety `noul` above 0.85 stops at `worker=none`
+  instead of falling back to the rule table: measured, the cases the model doubted were exactly the ones
+  whose right answer was `none`. Real cost from a top-up: 0.48 dong per call, about 1:34 against a paid
+  delegation. The free-tier keys work but are not used (one prepaid key, no rotation).
