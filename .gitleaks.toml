@@ -30,4 +30,9 @@ paths = [
     '''\.pytest_cache''',
     '''\.solocode''',
     '''integrations/dsh-solo-plugins/packages/solo-policy/test/''',
+    # The mirror manifest stores one sha256 of each generated file as its
+    # integrity check. The default generic-api-key rule reads any 64-character
+    # hex string as a credential; measured, all 24 hits are those hashes, and
+    # every one equals sha256 of the file it names.
+    '''\.kilo/mirror-manifest\.json''',
 ]
