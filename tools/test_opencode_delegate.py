@@ -40,7 +40,7 @@ import session_registry  # noqa: E402
 import tier_gate  # noqa: E402
 import worktree  # noqa: E402
 
-from tools import context_pack, opencode_delegate  # noqa: E402
+from tools import context_pack, opencode_delegate, shared_state  # noqa: E402
 
 #: Captured before any fixture replaces it, so one test can call the real arm.
 _REAL_RUN_KILO_FALLBACK = opencode_delegate._run_kilo_fallback
@@ -445,6 +445,35 @@ def test_one_invocation_writes_a_start_then_finish_row(monkeypatch, tmp_path):
     assert finish["phase"] == "finish"
     assert start["run_id"] == finish["run_id"]
     assert start["elapsed_s"] == 0
+
+
+def test_three_calls_in_one_process_release_each_lease(monkeypatch, tmp_path):
+    """Three calls must not exhaust a lane that admits two concurrent runs."""
+    log = tmp_path / "opencode-usage.jsonl"
+    monkeypatch.setattr(opencode_delegate, "USAGE_LOG", log)
+    monkeypatch.setattr(shared_state, "DB_PATH", tmp_path / "state.db")
+    monkeypatch.setattr(opencode_delegate, "find_opencode_binary", lambda: "opencode")
+    monkeypatch.setattr(opencode_delegate, "_load_project_env", lambda: None)
+    monkeypatch.setattr(
+        opencode_delegate,
+        "resolve_model",
+        lambda **kw: "opencode-go/deepseek-v4.1-flash",
+    )
+    monkeypatch.setattr(
+        opencode_delegate,
+        "run_opencode_cli",
+        lambda **kw: {
+            "text": "PONG",
+            "events": [],
+            "session_id": None,
+            "tokens": None,
+            "cost": None,
+            "error": None,
+        },
+    )
+
+    for _ in range(3):
+        assert opencode_delegate.main(["x", "--no-guardrail"]) == 0
 
 
 def test_start_row_exists_before_the_worker_is_spawned(monkeypatch, tmp_path):

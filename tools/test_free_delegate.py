@@ -215,6 +215,42 @@ def test_acquire_lock_refuses_a_second_writer(tmp_path, monkeypatch):
     assert fd.acquire_lock(tmp_path / "work", "chatgpt", "m", "s2") is True
 
 
+def test_admission_refusal_stops_write_before_spawn(tmp_path, monkeypatch, capsys):
+    env_file = tmp_path / ".env"
+    env_file.write_text("FREEMODEL_API=fe_test\n", encoding="utf-8")
+    (tmp_path / "work").mkdir()
+    monkeypatch.setattr(fd, "find_env_file", lambda _start: env_file)
+    monkeypatch.setattr(fd, "resolve_binary", lambda *a, **k: [sys.executable])
+    monkeypatch.setattr(fd, "acquire_admission", lambda: None)
+    monkeypatch.setattr(
+        fd,
+        "run_argv",
+        lambda *_a, **_k: pytest.fail("admission refusal must not spawn"),
+    )
+
+    args = _delegate_args(write=True, directory=str(tmp_path / "work"))
+    assert fd.delegate(args) == fd.ADMISSION_EXIT_CODE
+    assert (
+        "free-claude: admission limit reached (2 concurrent freemodel runs); retry when one finishes"
+        in capsys.readouterr().err
+    )
+
+
+def test_a_lock_refusal_returns_the_admission_slot(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("FREEMODEL_API=fe_test\n", encoding="utf-8")
+    (tmp_path / "work").mkdir()
+    released = []
+    monkeypatch.setattr(fd, "find_env_file", lambda _start: env_file)
+    monkeypatch.setattr(fd, "acquire_admission", lambda: 41)
+    monkeypatch.setattr(fd, "acquire_lock", lambda *_a, **_k: False)
+    monkeypatch.setattr(fd, "release_admission", released.append)
+
+    args = _delegate_args(write=True, directory=str(tmp_path / "work"))
+    assert fd.delegate(args) == fd.LOCK_EXIT_CODE
+    assert released == [41]
+
+
 def test_same_arm_second_session_is_refused(tmp_path, monkeypatch):
     """Without a distinct session_id, one Claude run overwrote another's lock.
 

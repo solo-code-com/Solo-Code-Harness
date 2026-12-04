@@ -23,6 +23,77 @@ def test_empty_state():
             assert state.get_active_locks() == []
 
 
+def test_admission_burst_admits_only_the_limit():
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        SharedState(Path(tmpdir) / "shared-state.db") as state,
+    ):
+        results = [
+            state.acquire_admission(lane="freemodel", max_concurrent=2)
+            for _ in range(5)
+        ]
+        assert sum(isinstance(token, int) for token in results) == 2
+        assert results.count(None) == 3
+
+
+def test_release_admission_frees_a_slot():
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        SharedState(Path(tmpdir) / "shared-state.db") as state,
+    ):
+        first = state.acquire_admission(lane="freemodel", max_concurrent=2)
+        second = state.acquire_admission(lane="freemodel", max_concurrent=2)
+        assert first is not None and second is not None
+        state.release_admission(first, lane="freemodel")
+        third = state.acquire_admission(lane="freemodel", max_concurrent=2)
+        assert third is not None and third != first
+
+
+def test_admission_reclaims_a_dead_pid():
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        SharedState(Path(tmpdir) / "shared-state.db") as state,
+    ):
+        state._conn.execute(
+            "INSERT INTO admission_leases (lane, pid, started_at, expires_at) VALUES (?, ?, ?, ?)",
+            ("freemodel", 0, "2000-01-01T00:00:00+00:00", "2999-01-01T00:00:00+00:00"),
+        )
+        assert state.acquire_admission(lane="freemodel", max_concurrent=1) is not None
+
+
+def test_admission_reclaims_an_expired_lease():
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        SharedState(Path(tmpdir) / "shared-state.db") as state,
+    ):
+        state._conn.execute(
+            "INSERT INTO admission_leases (lane, pid, started_at, expires_at) VALUES (?, ?, ?, ?)",
+            ("freemodel", 1, "2000-01-01T00:00:00+00:00", "2000-01-01T00:00:00+00:00"),
+        )
+        assert state.acquire_admission(lane="freemodel", max_concurrent=1) is not None
+
+
+def test_acquire_admission_validates_lane_and_limit():
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        SharedState(Path(tmpdir) / "shared-state.db") as state,
+    ):
+        with pytest.raises(ValueError):
+            state.acquire_admission(lane="invalid")
+        assert state.acquire_admission(lane="opencode", max_concurrent=0) is None
+
+
+def test_release_admission_ignores_a_foreign_lane():
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        SharedState(Path(tmpdir) / "shared-state.db") as state,
+    ):
+        lease = state.acquire_admission(lane="freemodel", max_concurrent=1)
+        assert lease is not None
+        state.release_admission(lease, lane="opencode")
+        assert state.acquire_admission(lane="freemodel", max_concurrent=1) is None
+
+
 def test_acquire_lock():
     """Acquiring a lock marks the file as locked."""
     with tempfile.TemporaryDirectory() as tmpdir:

@@ -56,6 +56,7 @@ _CREATE_NO_WINDOW = (
 )
 SCOPE_ERROR_EXIT_CODE = 4
 WORKTREE_ERROR_EXIT_CODE = 7
+ADMISSION_EXIT_CODE = 8
 #: The command line is the transport, and Windows caps it at 32767 characters.
 MAX_PROMPT_CHARS = 30_000
 REPORT_DIR = Path(".solocode") / "reports"
@@ -65,6 +66,20 @@ PREVIEW_CHARS = 2_000
 # `edit: deny`, so the deny only holds once the flag is gone (measured 2026-10-16:
 # a write landed with the orchestrator agent selected and --auto in play).
 ORCHESTRATOR_AGENT = "solocode-orchestrator"
+
+
+def _release_admission_lease(lease_id: int) -> None:
+    """Free the slot when the call returns; a failure here must not change the exit code."""
+    try:
+        shared_state = _load_sibling("shared_state")
+        with shared_state.SharedState() as state:
+            state.release_admission(lease_id, lane="opencode")
+    except Exception as exc:  # noqa: BLE001 - must never mask the run result
+        _stderr(
+            f"opencode: could not release the admission lease ({type(exc).__name__})"
+        )
+
+
 # The free tier must be a model that answers: `opencode/mimo-v2.6-flash-free`
 # returned "Error: Unknown error" on 2026-10-24 while `opencode-go/beam-free`
 # answered the same prompt in 9.1s at cost 0.0000 in the usage log, and the
@@ -1211,6 +1226,23 @@ def _run_kilo_fallback(
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run one delegation and always give its admission lease back.
+
+    The exit hook held every lease until the interpreter exited, so a process
+    that calls :func:`main` more than once reached the lane limit with no
+    run in flight. The lease now ends with the call; a killed process is
+    still bounded by the lease TTL.
+    """
+    lease_box: dict[str, int] = {}
+    try:
+        return _run(argv, lease_box)
+    finally:
+        lease_id = lease_box.get("lease")
+        if lease_id is not None:
+            _release_admission_lease(lease_id)
+
+
+def _run(argv: list[str] | None = None, lease_box: dict[str, int] | None = None) -> int:
     _make_streams_encoding_safe()
     parser = argparse.ArgumentParser(
         description="OpenCode CLI delegation wrapper",
@@ -1558,6 +1590,21 @@ def main(argv: list[str] | None = None) -> int:
             "[control-path] refused: prompt names a blocked command (" + _blocked + ")"
         )
         return 2
+    if args.agent != ORCHESTRATOR_AGENT:
+        try:
+            shared_state = _load_sibling("shared_state")
+            with shared_state.SharedState() as state:
+                lease_id = state.acquire_admission(lane="opencode")
+        except Exception as exc:  # noqa: BLE001 - a broken gate must deny a write
+            lease_id = None
+            _stderr(f"opencode: admission service failed ({type(exc).__name__})")
+        if lease_id is None:
+            _stderr(
+                "opencode: admission limit reached (2 concurrent opencode runs); retry shortly"
+            )
+            return ADMISSION_EXIT_CODE
+        if lease_box is not None:
+            lease_box["lease"] = lease_id
     log_start(model or f"agent:{args.agent}", len(prompt), run_id, agent=args.agent)
     before_porcelain = _porcelain_or_none(Path(args.directory))
 

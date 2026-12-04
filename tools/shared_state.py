@@ -44,6 +44,8 @@ MAX_SESSION_LOG_ROWS = 1000
 #: session log, so it belongs in the accepted set. The set still refuses retired
 #: engine names on write, which is its purpose.
 VALID_ENGINES = ("kilo", "opencode", "gemini", "free-claude", "free-chatgpt", "handoff")
+# Quota lanes group engine names that consume the same concurrent-run budget.
+VALID_ADMISSION_LANES = ("freemodel", "opencode", "kilo", "gemini", "handoff")
 
 
 # Windows resolves paths case-insensitively, so two workers that spell the same
@@ -152,6 +154,14 @@ CREATE TABLE IF NOT EXISTS active_locks (
     reason     TEXT,
     pid        INTEGER
 );
+CREATE TABLE IF NOT EXISTS admission_leases (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    lane       TEXT NOT NULL,
+    pid        INTEGER NOT NULL,
+    started_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_admission_leases_lane ON admission_leases(lane);
 """
 
 
@@ -440,6 +450,57 @@ class SharedState:
         self.release_lock(
             _directory_lock_path(path), engine=engine, session_id=session_id
         )
+
+    def acquire_admission(
+        self, *, lane: str, max_concurrent: int = 2, lease_seconds: int = 900
+    ) -> int | None:
+        """Bound concurrent runs with leases that expire or are explicitly released.
+
+        A lease is not history: it is deleted, never kept as a record.
+        """
+        if lane not in VALID_ADMISSION_LANES:
+            raise ValueError(f"Invalid admission lane: {lane}")
+        if max_concurrent <= 0 or lease_seconds <= 0:
+            return None
+        now = datetime.now(timezone.utc)
+        now_text = now.isoformat()
+        expires_text = (now + timedelta(seconds=lease_seconds)).isoformat()
+        with self._transaction():
+            self._conn.execute(
+                "DELETE FROM admission_leases WHERE expires_at <= ?", (now_text,)
+            )
+            rows = self._conn.execute("SELECT id, pid FROM admission_leases").fetchall()
+            dead = []
+            for lease_id, pid in rows:
+                try:
+                    alive = pid_alive(int(pid))
+                except Exception:  # noqa: BLE001 - unknown liveness must keep the slot
+                    alive = True
+                if not alive:
+                    dead.append(lease_id)
+            for lease_id in dead:
+                self._conn.execute(
+                    "DELETE FROM admission_leases WHERE id = ?", (lease_id,)
+                )
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM admission_leases WHERE lane = ?", (lane,)
+            ).fetchone()
+            if row[0] >= max_concurrent:
+                return None
+            cursor = self._conn.execute(
+                "INSERT INTO admission_leases (lane, pid, started_at, expires_at) "
+                "VALUES (?, ?, ?, ?)",
+                (lane, os.getpid(), now_text, expires_text),
+            )
+            return int(cursor.lastrowid)
+
+    def release_admission(self, lease_id: int, *, lane: str) -> None:
+        """Release a concurrent-run lease without retaining it as history."""
+        with self._transaction():
+            self._conn.execute(
+                "DELETE FROM admission_leases WHERE id = ? AND lane = ?",
+                (lease_id, lane),
+            )
 
     def get_active_locks(self) -> list[dict[str, Any]]:
         self._expire_locks()

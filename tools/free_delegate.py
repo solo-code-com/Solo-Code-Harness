@@ -46,6 +46,7 @@ ZW = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff"), None)
 LOG = ROOT / ".solocode" / "free_arm" / "runs.jsonl"
 PROVIDER_EXIT_CODE = 3
 SCOPE_EXIT_CODE = 4
+ADMISSION_EXIT_CODE = 7
 TIER_EXIT_CODE = 6
 OVERLOAD_HINTS = (
     "overloaded",
@@ -372,6 +373,32 @@ def acquire_lock(
         return False
 
 
+def acquire_admission() -> int | None:
+    """Reserve a concurrent-run slot on the FreeModel quota lane."""
+    try:
+        module = _load_sibling("shared_state")
+        with module.SharedState() as state:
+            return state.acquire_admission(lane="freemodel")
+    except Exception as exc:  # noqa: BLE001 - a broken gate must deny a write
+        _stderr(
+            "free_delegate: admission service failed "
+            f"({type(exc).__name__}); refusing to start"
+        )
+        return None
+
+
+def release_admission(lease_id: int) -> None:
+    """Release the FreeModel slot without masking the worker's exit code."""
+    try:
+        module = _load_sibling("shared_state")
+        with module.SharedState() as state:
+            state.release_admission(lease_id, lane="freemodel")
+    except Exception as exc:  # noqa: BLE001 - must never mask the run result
+        _stderr(
+            f"free_delegate: could not release the admission lease ({type(exc).__name__})"
+        )
+
+
 def release_lock(directory: Path, platform: str, session_id: str = "") -> None:
     """Release the directory lock; a failure here must never mask the run result."""
     try:
@@ -601,8 +628,16 @@ def delegate(args: argparse.Namespace) -> int:
     # each other as the same holder and the second overwrites the first lock.
     run_token = f"free-{args.platform}-{os.getpid()}-{os.urandom(3).hex()}"
     locked = False
+    lease = None
     if write:
+        lease = acquire_admission()
+        if lease is None:
+            _stderr(
+                f"free-{args.platform}: admission limit reached (2 concurrent freemodel runs); retry when one finishes"
+            )
+            return ADMISSION_EXIT_CODE
         if not acquire_lock(directory, args.platform, args.model, run_token):
+            release_admission(lease)
             _stderr(
                 f"free_delegate: {args.directory} is locked by another writer "
                 f"(exit {LOCK_EXIT_CODE}); run again when it is free"
@@ -778,6 +813,8 @@ def delegate(args: argparse.Namespace) -> int:
     finally:
         if locked:
             release_lock(directory, args.platform, run_token)
+        if lease is not None:
+            release_admission(lease)
 
 
 def build_parser() -> argparse.ArgumentParser:
