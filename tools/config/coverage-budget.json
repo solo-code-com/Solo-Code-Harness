@@ -276,7 +276,7 @@
       "tools/test_text_hygiene.py": 10,
       "tools/test_validate_schemas.py": 21,
       "tools/test_win_sandbox.py": 40,
-      "tools/test_antigravity_delegate.py": 101
+      "tools/test_antigravity_delegate.py": 98
     },
     "win32": {
       "tools/test_adversarial_harness.py": 58,

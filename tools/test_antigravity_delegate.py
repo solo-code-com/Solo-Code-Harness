@@ -793,15 +793,22 @@ def test_start_row_exists_before_the_worker_is_spawned(monkeypatch, tmp_path):
     ws, _ = _wire_main(monkeypatch, tmp_path)
 
     seen_at_spawn = {}
+    git_calls = []
 
     class Completed:
         returncode = 0
         stdout = '{"event":"result","result":{"status":"SUCCESS","response":"done"}}'
         stderr = ""
 
+    real_popen = subprocess.Popen
+
     def fake_popen(command, **kwargs):
-        # The wrapper also shells out to `git status` for the control-path gate,
-        # so only the FIRST Popen is the worker.
+        # The wrapper shells out to `git status` for the control-path gate before the
+        # worker starts. That call goes through subprocess.run, which uses Popen as a
+        # context manager, and the fake below is not one, so let it through.
+        if isinstance(command, list | tuple) and command and command[0] == "git":
+            git_calls.append(command)
+            return real_popen(command, **kwargs)
         seen_at_spawn.setdefault("rows", _usage_rows())
         return _as_popen(Completed)()
 
@@ -809,6 +816,7 @@ def test_start_row_exists_before_the_worker_is_spawned(monkeypatch, tmp_path):
 
     assert antigravity_delegate.main(_wrapper_argv(ws)) == 0
 
+    assert git_calls, "the git call must reach the real Popen, not the fake"
     assert seen_at_spawn["rows"]
     start = seen_at_spawn["rows"][-1]
     assert start["phase"] == "start"
