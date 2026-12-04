@@ -14,7 +14,7 @@ AI coding agent harness — rules, skills, hooks, and verification gates for dis
 ```bash
 
 # POSIX environment launchers (Linux/WSL)
-./antigravity-env.sh   # Antigravity CLI environment
+./antigravity-env.sh   # Antigravity IDE environment (GUI handoff only)
 ./opencode-env.sh      # OpenCode CLI worker environment
 
 # Regenerate every engine from .kilo/ source
@@ -71,6 +71,25 @@ python tools/deploy.py deploy /path/to/existing-project
 # Dry run — preview changes without copying
 python tools/deploy.py deploy . --dry-run
 ```
+
+### Governance-only profile
+
+For a project that only needs the gate — a finance or accounting repo, say — the
+full harness is too much: 53 skills and three engine mirrors the project never
+uses. `--profile governance-only` ships 19 files instead: the gate, the
+checklist and their import closure, plus a `.harness.lock` that lists exactly
+those files.
+
+```bash
+python tools/deploy.py deploy /path/to/finance-project --profile governance-only
+```
+
+That layout matters at `tier=client`: the `*_delegate.py` wrappers are refused
+there by `tier_gate`, so the right shape is a minimal gate the agent and its own
+CLI call directly through `tools/gov_gate.py`, not a full framework deploy. The
+deployed tree runs `gov_gate.py status`, `check-write`, `verify --full` and
+`record-single-shot` with no missing module; the smoke test
+`tools/test_deploy_governance_profile.py` proves it on a clean temp repo.
 
 ### Auto-detect
 
@@ -239,6 +258,8 @@ Bản đồ hai store và lý do tách vai trò: [`.kilo/instruction/shared-stat
 | Prose budget | `make prose` | Long sentences, semicolons and em dashes may not grow past their recorded baseline |
 | Ruff pin | `make lint-pin` | Runs the ruff version the commit hook pins, so make check and a commit cannot disagree |
 | Review receipt | `python tools/review_receipt.py verify` | A staged change over 5 files and 120 lines needs a receipt recorded after /review; the gate blocks, the advisory hook above only measures |
+| Governance gate | `python tools/gov_gate.py check-write <paths>` | One fail-closed surface: `check-write` (control/protected paths, root escape, executor-mode), `verify --affected/--full`, `record-single-shot`, `status`. Contract: `docs/governance-gate-contract.md` |
+| Handoff pack | `python tools/context_pack.py --stamp` | Delta-state pack (schema v2) for a task: targets, guards, decisions, verify. Read by the OpenCode `compaction` hook and the Kilo `SessionStart` hook |
 | Task receipt | `python tools/task_receipt.py list` | Lightweight proof records (.json + .md) for delegated worker runs: brief, scope, diffstat, tests, and status |
 | Circuit breaker | `python tools/circuit_breaker.py status --task <id>` | Loop budget protection: trips on 3 consecutive identical errors, emitting TASK_FAILURE_REPORT.md without destructive rollback |
 | Routing benchmark | `python tools/run_routing_eval.py` | REPORT, never blocks: 26 reviewed cases score route(); exits 0 on a mismatch and --strict exits 1. Labels record desired behaviour and are never copied from current output. |
@@ -270,19 +291,20 @@ OpenCode harness plugin surface the harness state at session start.
 
 | Work shape | Route to | Why |
 |---|---|---|
-| Read >5 files, then summarize/compare/audit | **Antigravity CLI** | Large context through a headless worker |
-| Repo-wide survey — "where else does X appear?" | **Antigravity CLI** | Breadth is exactly its edge |
-| Independent review of a design or diff | **Antigravity CLI** | A second model catches different things |
-| UI verification, screenshots, recordings | **Antigravity GUI handoff** | The CLI cannot verify a rendered UI |
+| Read >5 files, then summarize/compare/audit | **OpenCode CLI** (`explore` subagent for breadth) | Large context through a headless worker |
+| Repo-wide survey — "where else does X appear?" | **OpenCode CLI** | The `survey` route now names `cli:opencode` |
+| Independent review of a design or diff | **Manual round** — `review_pack.py --single-shot` | A different model reads it; no CLI wrapper drives Gemini |
+| UI verification, screenshots, recordings | **Antigravity GUI handoff** | The IDE is the only route that sees a rendered UI |
 | Small mechanical edit, boilerplate, one test | **OpenCode CLI** | Headless — costs you nothing |
-| Scoped code writing behind an explicit fence | **Antigravity CLI** (broad) / **OpenCode CLI** (narrow) | Both need the fence in writing |
+| Scoped code writing behind an explicit fence | **OpenCode CLI** (narrow) / **Kilo CLI** (batch, fallback) | Both need the fence in writing |
 | Architecture / product / security decisions | **Neither** | Judgment is not delegable |
 | Anything needing the session's history | **Neither** | Workers are context-blind |
 
-OpenCode CLI, Kilo CLI, and Antigravity CLI are all headless, so the orchestrator delegates
-directly. Antigravity CLI handles read-heavy and broad scopes; OpenCode CLI is
-the narrow executor (reasoning depth + cache tracking); Kilo CLI is fallback. The
-GUI handoff remains only for rendered-UI work. This routing cannot be
+OpenCode CLI and Kilo CLI are headless, so the orchestrator delegates directly.
+OpenCode CLI is the executor (reasoning depth + cache tracking); Kilo CLI is the
+measured fallback when the OpenCode lane hangs. The Antigravity CLI lane was
+retired on 2026-12-03, so the IDE remains **only** for rendered-UI work, and
+independent review is a manual `--single-shot` round. This routing cannot be
 hard-enforced — no hook blocks a direct multi-file read — so it is a policy plus
 the session-start reminder, not a gate.
 
@@ -290,7 +312,7 @@ the session-start reminder, not a gate.
 shipped an error that was invisible in its own summary — a wrong finding
 marked "Confident: Yes", and two false positives reported as "unsure
 about: nothing". Their evidence is reliable; their self-assessment is not.
-Full guide: `.kilo/skill/gemini-delegation/SKILL.md`.
+Full guide: `docs/governance-gate-contract.md` (review + gate contracts) and `.gemini/antigravity/handoff/README.md` (GUI relay).
 
 ## MCP Servers
 
@@ -315,7 +337,7 @@ Bộ harness (dây cương) cho AI coding agent — rules, skills, hooks và ver
 ```bash
 
 # Bộ launcher môi trường POSIX (Linux/WSL)
-./antigravity-env.sh   # Môi trường Antigravity CLI
+./antigravity-env.sh   # Môi trường Antigravity IDE (chỉ GUI handoff)
 ./opencode-env.sh      # Môi trường OpenCode CLI worker
 
 # Sinh lại mọi engine từ nguồn .kilo/
@@ -371,6 +393,24 @@ python tools/deploy.py deploy /path/to/existing-project
 # Dry run — xem trước thay đổi mà không copy thật
 python tools/deploy.py deploy . --dry-run
 ```
+
+### Profile governance-only
+
+Với dự án chỉ cần cổng quản trị — ví dụ repo tài chính–kế toán — full harness là
+quá nhiều: 53 skill và ba bản mirror engine mà dự án không dùng. `--profile
+governance-only` chỉ ship 19 file: cổng, checklist và closure import của chúng,
+kèm `.harness.lock` liệt kê đúng số file đó.
+
+```bash
+python tools/deploy.py deploy /path/to/du-an-tai-chinh --profile governance-only
+```
+
+Cách bố trí này đúng khi `tier=client`: các wrapper `*_delegate.py` bị
+`tier_gate` từ chối ở đó, nên hình dạng đúng là một cổng tối thiểu để agent và
+CLI của nó gọi trực tiếp qua `tools/gov_gate.py`, không phải deploy full
+framework. Cây đã deploy chạy được `gov_gate.py status`, `check-write`,
+`verify --full` và `record-single-shot` mà không thiếu module; smoke test
+`tools/test_deploy_governance_profile.py` chứng minh điều đó trên repo tạm sạch.
 
 ### Auto-detect
 
@@ -525,19 +565,20 @@ hiển thị trạng thái harness ở đầu phiên.
 
 | Dạng công việc | Giao cho | Lý do |
 |---|---|---|
-| Đọc >5 file rồi tóm tắt/so sánh/rà soát | **Antigravity CLI** | Ngữ cảnh lớn qua worker headless |
-| Khảo sát toàn repo — "chỗ nào khác dùng X?" | **Antigravity CLI** | Bề rộng là thế mạnh của nó |
-| Review độc lập một thiết kế hoặc diff | **Antigravity CLI** | Model khác bắt được lỗi khác |
-| Kiểm chứng UI, chụp màn hình, quay video | **Antigravity GUI handoff** | CLI không kiểm được UI đã render |
+| Đọc >5 file rồi tóm tắt/so sánh/rà soát | **OpenCode CLI** (subagent `explore` cho bề rộng) | Ngữ cảnh lớn qua worker headless |
+| Khảo sát toàn repo — "chỗ nào khác dùng X?" | **OpenCode CLI** | Route `survey` nay trỏ `cli:opencode` |
+| Review độc lập một thiết kế hoặc diff | **Vòng thủ công** — `review_pack.py --single-shot` | Model khác đọc; không CLI nào điều khiển Gemini |
+| Kiểm chứng UI, chụp màn hình, quay video | **Antigravity GUI handoff** | Chỉ IDE thấy được UI đã render |
 | Sửa cơ học nhỏ, boilerplate, một test | **OpenCode CLI** | Headless — không tốn công bạn |
-| Viết code có scope rõ ràng | **Antigravity CLI** (rộng) / **OpenCode CLI** (hẹp) | Cả hai đều cần fence bằng văn bản |
+| Viết code có scope rõ ràng | **OpenCode CLI** (hẹp) / **Kilo CLI** (hàng loạt, dự phòng) | Cả hai đều cần fence bằng văn bản |
 | Quyết định kiến trúc / sản phẩm / bảo mật | **Không giao** | Phán đoán không ủy quyền được |
 | Việc cần lịch sử hội thoại của phiên | **Không giao** | Worker đều mù ngữ cảnh |
 
-OpenCode CLI, Kilo CLI và Antigravity CLI đều chạy headless nên orchestrator ủy quyền
-trực tiếp. Antigravity CLI lo việc đọc nhiều/bề rộng; OpenCode CLI là executor
-hẹp (chiều sâu suy luận + cache tracking); Kilo CLI là dự phòng. GUI handoff chỉ
-còn cho việc UI đã render. Routing này **không ép cứng được** — không hook nào
+OpenCode CLI và Kilo CLI đều chạy headless nên orchestrator ủy quyền trực tiếp.
+OpenCode CLI là executor (chiều sâu suy luận + cache tracking); Kilo CLI là dự
+phòng đã đo được khi làn OpenCode treo. Làn Antigravity CLI đã bị gỡ ngày
+2026-12-03, nên IDE **chỉ còn** cho việc UI đã render, và review độc lập là vòng
+`--single-shot` thủ công. Routing này **không ép cứng được** — không hook nào
 chặn việc đọc nhiều file trực tiếp — nên nó là chính sách + nhắc nhở ở session
 start, không phải gate.
 
