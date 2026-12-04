@@ -761,3 +761,74 @@ def test_changed_paths_unions_modified_and_untracked_and_caps_at_eight(tmp_path)
     capped = context_pack._changed_paths(tmp_path)
     assert capped == sorted(capped)
     assert capped == [f"new{index}.txt" for index in range(8)]
+
+
+# ── decision and size caps ───────────────────────────────────────────────────
+
+
+def _memory_with_decisions(root, count):
+    """A MEMORY.md whose `## Decisions` bullets all anchor to context_pack."""
+    path = root / ".kilo" / "memory" / "MEMORY.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    bullets = "\n".join(
+        f"- decision {index} about context_pack" for index in range(count)
+    )
+    path.write_text("## Decisions\n" + bullets + "\n", encoding="utf-8")
+
+
+def test_select_decisions_honours_the_limit(tmp_path):
+    """The default cap is three, an explicit limit wins, and a negative limit
+    returns none."""
+    _memory_with_decisions(tmp_path, 5)
+    targets = [{"path": "tools/context_pack.py"}]
+
+    assert len(context_pack._select_decisions(tmp_path, targets)) == 3
+    assert len(context_pack._select_decisions(tmp_path, targets, 5)) == 5
+    assert context_pack._select_decisions(tmp_path, targets, 0) == []
+    assert context_pack._select_decisions(tmp_path, targets, -1) == []
+
+
+def test_pack_threads_max_decisions_into_selection(tmp_path, monkeypatch):
+    """pack forwards max_decisions to the selector; omitting it keeps three."""
+    _memory_with_decisions(tmp_path, 5)
+    monkeypatch.setattr(context_pack, "ROOT", tmp_path)
+    targets = [{"path": "tools/context_pack.py"}]
+
+    raised = context_pack.pack(
+        branch="main", sha="deadbee", targets=targets, max_decisions=5
+    )
+    assert len(raised["decisions"]) == 5
+
+    default = context_pack.pack(branch="main", sha="deadbee", targets=targets)
+    assert len(default["decisions"]) == 3
+
+
+def test_write_keeps_five_decisions_when_the_cap_allows(tmp_path):
+    """A raised decision cap is not undone by the default 1200-char trim."""
+    targets = [
+        {"path": f"tools/mod{index}.py", "lines": [1, 40], "intent": "x" * 200}
+        for index in range(4)
+    ]
+    packed = context_pack.pack(
+        branch="main",
+        sha="deadbee",
+        targets=targets,
+        decisions=[f"decision {index}" for index in range(5)],
+        verify=["cmd one", "cmd two"],
+        at=AT,
+        tier="client",
+        executor_mode="on",
+        locked_paths=[],
+    )
+    assert "decisions" not in context_pack.trim(packed)
+
+    context_pack._write_file(packed, tmp_path / "pack.json", max_chars=4000)
+    loaded = json.loads((tmp_path / "pack.json").read_text(encoding="utf-8"))
+    assert len(loaded["decisions"]) == 5
+
+
+def test_cli_rejects_a_negative_decision_cap(capsys):
+    """A negative --decisions value is rejected before any mode dispatch."""
+    assert context_pack.main(["--render", "--decisions", "-1"]) == 1
+    assert "--decisions must be >= 0" in capsys.readouterr().err
+    assert context_pack.main(["--render", "--decisions", "5"]) == 0

@@ -227,7 +227,9 @@ def _truncate(text: str, limit: int = DECISION_CHARS) -> str:
     return cut + "..."
 
 
-def _select_decisions(root: Path, targets: list[dict]) -> list[str]:
+def _select_decisions(
+    root: Path, targets: list[dict], limit: int = MAX_DECISIONS
+) -> list[str]:
     """The MEMORY decisions that share a significant token with the targets."""
     try:
         text = (Path(root) / ".kilo" / "memory" / "MEMORY.md").read_text(
@@ -248,7 +250,8 @@ def _select_decisions(root: Path, targets: list[dict]) -> list[str]:
     if not matched:
         return []
     matched = _apply_supersedes(matched)
-    return [_truncate(entry) for entry in matched[:MAX_DECISIONS]]
+    limit = max(0, limit)
+    return [_truncate(entry) for entry in matched[:limit]]
 
 
 def _affected_tests(targets: list[dict]) -> list[str]:
@@ -297,6 +300,7 @@ def pack(
     tier: str | None = None,
     executor_mode: str | None = None,
     locked_paths: list[str] | None = None,
+    max_decisions: int | None = None,
 ) -> dict:
     """Build a schema-2 handoff pack from the task's targets and guards.
 
@@ -304,8 +308,11 @@ def pack(
     selector when omitted; every guard field falls back to the live repo state.
     """
     target_list = [dict(target) for target in (targets or [])]
+    decision_limit = MAX_DECISIONS if max_decisions is None else max_decisions
     resolved_decisions = (
-        _select_decisions(ROOT, target_list) if decisions is None else list(decisions)
+        _select_decisions(ROOT, target_list, decision_limit)
+        if decisions is None
+        else list(decisions)
     )
     resolved_verify = _default_verify(target_list) if verify is None else list(verify)
     built = {
@@ -383,9 +390,9 @@ def _checkpoint_path(root: Path) -> Path:
     return Path(root) / ".solocode" / "context-checkpoint.json"
 
 
-def _write_file(pack: dict, path: Path) -> int:
+def _write_file(pack: dict, path: Path, max_chars: int = DEFAULT_MAX_CHARS) -> int:
     """Trim, serialise compactly and write `pack` to `path`; return bytes written."""
-    trimmed = trim(pack)
+    trimmed = trim(pack, max_chars=max_chars)
     text = json.dumps(trimmed, separators=(",", ":")) + "\n"
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -393,9 +400,9 @@ def _write_file(pack: dict, path: Path) -> int:
     return len(text.encode("utf-8"))
 
 
-def write(pack: dict, root: Path = ROOT) -> int:
+def write(pack: dict, root: Path = ROOT, max_chars: int = DEFAULT_MAX_CHARS) -> int:
     """Trim, serialise compactly and write the checkpoint; return bytes written."""
-    return _write_file(pack, _checkpoint_path(root))
+    return _write_file(pack, _checkpoint_path(root), max_chars=max_chars)
 
 
 def read_path(path: Path) -> dict:
@@ -666,8 +673,13 @@ def _stamp(args: argparse.Namespace, root: Path) -> int:
         print("nothing changed", file=sys.stderr)
         return 0
     try:
-        built = pack(branch=branch, sha=sha, targets=[{"path": p} for p in paths])
-        write(built, root)
+        built = pack(
+            branch=branch,
+            sha=sha,
+            targets=[{"path": p} for p in paths],
+            max_decisions=args.decisions,
+        )
+        write(built, root, max_chars=args.max_chars)
         print(json.dumps(read(root)))
     except (OSError, TypeError, ValueError):
         print("cannot write pack", file=sys.stderr)
@@ -709,12 +721,32 @@ def _cli_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="target path for --stamp; repeat the flag for more than one",
     )
+    parser.add_argument(
+        "--decisions",
+        type=int,
+        default=None,
+        metavar="N",
+        help="decision cap for --stamp (default: 3)",
+    )
+    parser.add_argument(
+        "--max-chars",
+        type=int,
+        default=DEFAULT_MAX_CHARS,
+        metavar="N",
+        help="serialised size cap in characters (default: 1200)",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     """Run the CLI; a handoff render never raises and never breaks a session."""
     args = _cli_parser().parse_args(argv)
+    if args.decisions is not None and args.decisions < 0:
+        print("--decisions must be >= 0", file=sys.stderr)
+        return 1
+    if args.max_chars < 1:
+        print("--max-chars must be >= 1", file=sys.stderr)
+        return 1
     root = Path(args.root)
     if args.render:
         path = Path(args.path) if args.path else _checkpoint_path(root)
@@ -753,7 +785,7 @@ def main(argv: list[str] | None = None) -> int:
             decisions=spec.get("decisions"),
             verify=spec.get("verify"),
         )
-        written = _write_file(built, out)
+        written = _write_file(built, out, max_chars=args.max_chars)
     except (OSError, TypeError, ValueError):
         print("cannot write pack", file=sys.stderr)
         return 1
