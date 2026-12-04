@@ -116,6 +116,84 @@ def _make_junction(link: Path, target: Path) -> None:
         pytest.skip(f"mklink /J failed: {proc.stderr or proc.stdout}")
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows-only")
+def test_the_win32_reparse_fallback_sees_a_junction(tmp_path):
+    """3.10 and 3.11 have no Path.is_junction, so the paired checks are the only ones.
+
+    The snapshot walker calls is_reparse_point, which prefers is_junction when
+    the interpreter has it. The fallback must answer the same for a real
+    junction, or those two versions walk into the link target and read content
+    from outside the root.
+    """
+    target = tmp_path / "real"
+    target.mkdir()
+    (target / "secret.txt").write_text("x", encoding="utf-8")
+    link = tmp_path / "junc"
+    _make_junction(link, target)
+
+    assert workspace_snapshot._is_reparse_point_win32(link) is True
+    assert workspace_snapshot._is_reparse_point_win32(target) is False
+    assert workspace_snapshot.is_reparse_point(link) is True
+    assert workspace_snapshot.is_reparse_point(target) is False
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows-only")
+def test_is_reparse_point_uses_the_fallback_when_is_junction_is_absent(
+    tmp_path, monkeypatch
+):
+    """Removing Path.is_junction must not turn a junction back into a directory.
+
+    This is the 3.10/3.11 path. Deleting the method is how those versions look
+    to this code, and it makes the assertion meaningful on 3.12+ too, where the
+    attribute normally answers first.
+    """
+    target = tmp_path / "real"
+    target.mkdir()
+    (target / "secret.txt").write_text("x", encoding="utf-8")
+    link = tmp_path / "junc"
+    _make_junction(link, target)
+    # Delete it from every class in the MRO: 3.13 defines it on both Path and
+    # PathBase, while 3.10 and 3.11 define it nowhere. Walking the MRO is the
+    # only spelling that means the same thing on all four versions.
+    for cls in type(link).__mro__:
+        if "is_junction" in cls.__dict__:
+            monkeypatch.delattr(cls, "is_junction")
+    assert getattr(link, "is_junction", None) is None, "the simulation must hide it"
+
+    assert workspace_snapshot.is_reparse_point(link) is True
+    assert workspace_snapshot.is_reparse_point(target) is False
+    snapshot = workspace_snapshot.snapshot_workspace(tmp_path)
+    assert "junc" in snapshot
+    assert not any(str(Path("junc") / "secret.txt") == key for key in snapshot)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the Win32 probe is Windows-only")
+def test_the_win32_reparse_probe_answers_false_when_it_cannot_query(monkeypatch):
+    """An unreadable attribute must read as "not a link", never as a crash.
+
+    The probe runs inside every snapshot walk, so an OSError there would abort a
+    whole delegation. The walker treats a missing answer as an ordinary
+    directory, and an inaccessible path is reached again by the caller that
+    owns it.
+    """
+    import ctypes
+
+    class BrokenKernel32:
+        def __getattr__(self, name):
+            raise AttributeError(name)
+
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **k: BrokenKernel32())
+    assert workspace_snapshot._is_reparse_point_win32(Path("anything")) is False
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the Win32 probe is Windows-only")
+def test_the_win32_reparse_probe_answers_false_for_a_missing_path(tmp_path):
+    """GetFileAttributesW returns INVALID_FILE_ATTRIBUTES for a path that is gone."""
+    assert (
+        workspace_snapshot._is_reparse_point_win32(tmp_path / "never-existed") is False
+    )
+
+
 def test_snapshot_reports_a_deleted_file(tmp_path):
     ws = tmp_path / "ws"
     (ws / "src").mkdir(parents=True)
@@ -258,3 +336,27 @@ def test_paths_outside_directory_returns_each_path_once():
 
 def test_paths_outside_directory_keeps_the_directory_itself_inside():
     assert workspace_snapshot.paths_outside_directory(["allowed"], "allowed") == []
+
+
+def test_a_plain_directory_is_not_a_reparse_point_off_windows(tmp_path, monkeypatch):
+    """On a POSIX host a plain directory answers False without any Win32 call.
+
+    Covering this branch needs the platform changed on purpose: the machine that
+    measures it runs Windows, where the Win32 probe answers instead.
+    """
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    saved = {
+        cls: cls.__dict__["is_junction"]
+        for cls in type(plain).__mro__
+        if "is_junction" in cls.__dict__
+    }
+    for cls in saved:
+        monkeypatch.delattr(cls, "is_junction")
+    monkeypatch.setattr(workspace_snapshot.sys, "platform", "linux")
+    monkeypatch.setattr(
+        workspace_snapshot,
+        "_is_reparse_point_win32",
+        lambda _p: pytest.fail("the Win32 probe must not run off Windows"),
+    )
+    assert workspace_snapshot.is_reparse_point(plain) is False

@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import os
 import posixpath
+import sys
 from pathlib import Path
 
 SNAPSHOT_IGNORED_DIRS = frozenset(
@@ -48,16 +49,47 @@ def is_snapshot_ignored(relative: Path) -> bool:
     )
 
 
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
+
+
+def _is_reparse_point_win32(path: Path) -> bool:
+    """True when Win32 marks `path` as a reparse point.
+
+    Path.is_junction() exists only from Python 3.12, so 3.10 and 3.11 need the
+    attribute itself. A reparse point covers both a junction and a symlinked
+    directory, which is exactly the set that must not be walked.
+    """
+    try:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetFileAttributesW.argtypes = [ctypes.c_wchar_p]
+        kernel32.GetFileAttributesW.restype = ctypes.c_uint32
+        attributes = kernel32.GetFileAttributesW(str(path))
+    except (OSError, AttributeError, ValueError):
+        return False
+    if attributes == INVALID_FILE_ATTRIBUTES:
+        return False
+    return bool(attributes & FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 def is_reparse_point(path: Path) -> bool:
     """True for a symlink or a Windows directory junction.
 
     Both redirect a path elsewhere, and both must be recorded rather than walked:
-    descending into one hashes or copies content from outside the root.
+    descending into one hashes or copies content from outside the root. The Win32
+    attribute is the only check that also works on 3.10 and 3.11, where
+    Path.is_junction() does not exist.
     """
     if path.is_symlink():
         return True
     checker = getattr(path, "is_junction", None)
-    return bool(checker and checker())
+    if checker is not None:
+        return bool(checker())
+    if sys.platform == "win32":
+        return _is_reparse_point_win32(path)
+    return False
 
 
 def read_reparse_target(path: Path) -> str:
