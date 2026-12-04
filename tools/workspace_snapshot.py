@@ -49,29 +49,29 @@ def is_snapshot_ignored(relative: Path) -> bool:
     )
 
 
-FILE_ATTRIBUTE_REPARSE_POINT = 0x400
-INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
+#: Only these two tags redirect a path to another path. Checking the reparse
+#: attribute alone is too wide: an AppExecLink (%LOCALAPPDATA%\Microsoft\
+#: WindowsApps\python.exe) carries it and is an ordinary file. Answering True for
+#: one would record a link marker instead of a content hash, so a real change to
+#: that file would slip past the scope check.
+IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+IO_REPARSE_TAG_SYMLINK = 0xA000000C
+_REDIRECT_TAGS = frozenset({IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK})
 
 
 def _is_reparse_point_win32(path: Path) -> bool:
-    """True when Win32 marks `path` as a reparse point.
+    """True when Win32 marks `path` as a junction or a symlinked directory.
 
     Path.is_junction() exists only from Python 3.12, so 3.10 and 3.11 need the
-    attribute itself. A reparse point covers both a junction and a symlinked
-    directory, which is exactly the set that must not be walked.
+    tag itself. A file that is gone or cannot be inspected answers False: the
+    walker then treats it as an ordinary entry, which is what it would have done
+    without this probe, and the caller that owns the path reports the real error.
     """
     try:  # pragma: no cover - Win32 only, never reached on a POSIX runner
-        import ctypes
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.GetFileAttributesW.argtypes = [ctypes.c_wchar_p]
-        kernel32.GetFileAttributesW.restype = ctypes.c_uint32
-        attributes = kernel32.GetFileAttributesW(str(path))
+        tag = os.lstat(path).st_reparse_tag
     except (OSError, AttributeError, ValueError):  # pragma: no cover
         return False
-    if attributes == INVALID_FILE_ATTRIBUTES:  # pragma: no cover
-        return False
-    return bool(attributes & FILE_ATTRIBUTE_REPARSE_POINT)  # pragma: no cover
+    return tag in _REDIRECT_TAGS  # pragma: no cover
 
 
 def is_reparse_point(path: Path) -> bool:

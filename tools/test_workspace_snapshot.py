@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -360,3 +361,38 @@ def test_a_plain_directory_is_not_a_reparse_point_off_windows(tmp_path, monkeypa
         lambda _p: pytest.fail("the Win32 probe must not run off Windows"),
     )
     assert workspace_snapshot.is_reparse_point(plain) is False
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="reparse tags are Windows-only")
+def test_a_windows_app_exec_link_is_not_treated_as_a_link():
+    """The reparse attribute alone is too wide: an AppExecLink is an ordinary file.
+
+    A WindowsApps app-exec-link (python.exe under %LOCALAPPDATA%) carries
+    FILE_ATTRIBUTE_REPARSE_POINT with tag 0x8000001B. Answering True for it would
+    store a link marker instead of a content hash, so a real change to that file
+    would never appear in the snapshot. A blind review found this after the first
+    version of the fallback checked the attribute only.
+    """
+    candidate = (
+        Path(os.environ.get("LOCALAPPDATA", ""))
+        / "Microsoft"
+        / "WindowsApps"
+        / "python.exe"
+    )
+    if not candidate.exists():
+        pytest.skip("no WindowsApps app-exec-link on this machine")
+    assert workspace_snapshot._is_reparse_point_win32(candidate) is False
+    assert workspace_snapshot.is_reparse_point(candidate) is False
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="reparse tags are Windows-only")
+def test_a_junction_carries_the_mount_point_tag(tmp_path):
+    """The positive case for the tag check, so narrowing it cannot go silent."""
+    target = tmp_path / "real"
+    target.mkdir()
+    link = tmp_path / "junc"
+    _make_junction(link, target)
+    assert (
+        os.lstat(link).st_reparse_tag == workspace_snapshot.IO_REPARSE_TAG_MOUNT_POINT
+    )
+    assert os.lstat(target).st_reparse_tag == 0
