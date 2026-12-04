@@ -49,3 +49,12 @@ include = ["/tools", "/.kilo", "/.claude", "/.github", "/README.md", "/LICENSE",
 
 [tool.pytest.ini_options]
 testpaths = ["tools"]
+# A warning nobody reads is a warning that will be a breakage later. Measured
+# 2026-12-04: the full suite (2760 tests) runs clean under both of these, so the
+# filter costs nothing today and catches the first deprecation tomorrow. Only
+# these two categories are raised: 52 of 84 test files spawn subprocesses, whose
+# ResourceWarnings are environment noise rather than a signal about this code.
+filterwarnings = ["error::DeprecationWarning", "error::FutureWarning"]
+# Keep the tmp dir of a failing test; delete the rest. Without this every run
+# leaves its fixtures behind.
+tmp_path_retention_policy = "failed"
