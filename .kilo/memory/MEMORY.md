@@ -57,16 +57,5 @@ High-signal context for session start. History belongs in `decisions-archive.md`
 - 2026-12-01: The manifest lists only what the generator owns, so a repair names an unknown file and never
   records it, and exits 1 when it could not restore something -- writing `collect()` after a run adopts the
   damage the tool exists to find.
-- 2026-11-28: Claude and ChatGPT are first-class arms through `tools/free_delegate.py`.
-  Measured: Claude Code resolves paths from the git root and ignores cwd, so the fence is
-  stated repo-relative in the brief; `codex exec` has no `-a` (approval is `approval_policy`);
-  both CLIs must bypass the Windows `.cmd` shim or a multi-line brief truncates (exit 127).
-  The wrapper snapshots ROOT, exits 4 out of fence, fails closed without a snapshot, and
-  strips the zero-width watermark. `dispatch.py` emits `--enforce-scope` only below the repo
-  root. Claude obeys the brief's fence, ChatGPT does not: enforce for ChatGPT writes.
-- 2026-11-28: FreeModel arm uses SQLite. `free_delegate` takes the shared-state
-  directory lock for a writing run (per-run session token, exit 5 when held) and logs
-  run_id/elapsed_s to `free_arm/runs.jsonl`; `portfolio.py` indexes that shared log once,
-  the arm coming from the entry (an unlabelled entry is skipped). A missing lock module
-  allows the run; a module that raises denies it - fail-open only for "no service".
 - **OpenCode handoff injection (2026-12-05):** the OpenCode plugin now injects the same `<handoff>` block Kilo injects at session start, read in-process from `.solocode/context-checkpoint.json` through `handoff-reader.js`. Option A: once per session, keyed by `event.sessionID` on the `context` hook, never per model call, and only when `event.agent` is `solocode-orchestrator`, so a subagent or a delegated worker does not inherit the operator's handoff. `compactionPlan` is reused unchanged, so staleness is one rule in both engines: a pack whose `sha` is not HEAD injects nothing. The full `MEMORY.md` is never injected; the pack carries at most a few decisions.
+- **Deploy ownership and audit (2026-12-05):** `deploy.py` never overwrites or deletes a path under `PROJECT_OWNED_SUBTREES` and calls a file stale only when its parent directory still ships (or it is in `RETIRED_EXCLUSIVE_FILES`); `.kilo/skill/` stays harness-owned on purpose. `--audit-only <target>` reports MISSING/DIVERGED/RETIRED/MISSING_RULES/LOCK_DRIFT read-only, with RETIRED only in target mode, because cleanup never runs on the source checkout. G4 (`VALID_ENGINES` hardcoded) dropped: it is a retirement guard, not a defect.

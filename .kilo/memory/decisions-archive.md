@@ -1578,3 +1578,16 @@ Moved verbatim out of `MEMORY.md`; the tooling these bullets name no longer exis
   instead of falling back to the rule table: measured, the cases the model doubted were exactly the ones
   whose right answer was `none`. Real cost from a top-up: 0.48 dong per call, about 1:34 against a paid
   delegation. The free-tier keys work but are not used (one prepaid key, no rotation).
+
+- 2026-11-28: Claude and ChatGPT are first-class arms through `tools/free_delegate.py`.
+  Measured: Claude Code resolves paths from the git root and ignores cwd, so the fence is
+  stated repo-relative in the brief; `codex exec` has no `-a` (approval is `approval_policy`);
+  both CLIs must bypass the Windows `.cmd` shim or a multi-line brief truncates (exit 127).
+  The wrapper snapshots ROOT, exits 4 out of fence, fails closed without a snapshot, and
+  strips the zero-width watermark. `dispatch.py` emits `--enforce-scope` only below the repo
+  root. Claude obeys the brief's fence, ChatGPT does not: enforce for ChatGPT writes.
+- 2026-11-28: FreeModel arm uses SQLite. `free_delegate` takes the shared-state
+  directory lock for a writing run (per-run session token, exit 5 when held) and logs
+  run_id/elapsed_s to `free_arm/runs.jsonl`; `portfolio.py` indexes that shared log once,
+  the arm coming from the entry (an unlabelled entry is skipped). A missing lock module
+  allows the run; a module that raises denies it - fail-open only for "no service".
