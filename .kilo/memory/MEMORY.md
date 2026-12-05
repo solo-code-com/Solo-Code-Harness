@@ -54,8 +54,13 @@ High-signal context for session start. History belongs in `decisions-archive.md`
   deploy never ships it, and the guard test was rewritten to assert "never deployed" instead of
   "never present". Independent review is a manual `review_pack.py --single-shot` round, sealed
   with `review_receipt.py record`.
-- 2026-12-01: The manifest lists only what the generator owns, so a repair names an unknown file and never
-  records it, and exits 1 when it could not restore something -- writing `collect()` after a run adopts the
-  damage the tool exists to find.
 - **OpenCode handoff injection (2026-12-05):** the OpenCode plugin now injects the same `<handoff>` block Kilo injects at session start, read in-process from `.solocode/context-checkpoint.json` through `handoff-reader.js`. Option A: once per session, keyed by `event.sessionID` on the `context` hook, never per model call, and only when `event.agent` is `solocode-orchestrator`, so a subagent or a delegated worker does not inherit the operator's handoff. `compactionPlan` is reused unchanged, so staleness is one rule in both engines: a pack whose `sha` is not HEAD injects nothing. The full `MEMORY.md` is never injected; the pack carries at most a few decisions.
 - **Deploy ownership and audit (2026-12-05):** `deploy.py` never overwrites or deletes a path under `PROJECT_OWNED_SUBTREES` and calls a file stale only when its parent directory still ships (or it is in `RETIRED_EXCLUSIVE_FILES`); `.kilo/skill/` stays harness-owned on purpose. `--audit-only <target>` reports MISSING/DIVERGED/RETIRED/MISSING_RULES/LOCK_DRIFT read-only, with RETIRED only in target mode, because cleanup never runs on the source checkout. G4 (`VALID_ENGINES` hardcoded) dropped: it is a retirement guard, not a defect.
+- **Control-path gate truth (2026-12-05):** the gate compares porcelain sets, so a control
+  file already dirty was invisible - a worker could rewrite `tools/guard_rules.py` and exit 0.
+  `control_paths.content_digests` + `before_digests=` now fixes it in all three wrappers, captured
+  BEFORE the run (afterwards stores the worker's own bytes) and read from the GIT TOP LEVEL, not
+  `--target-dir` (porcelain is root-relative; a subdir target yields `None` on both sides and
+  `None == None` hides everything). `--allow-control-paths` is still refused with `--auto-approve`,
+  and `is_harness_repo()` in `control_paths.py` is dead code - never wired into a wrapper, so it is
+  NOT what permits maintenance edits; do not assume it fires.
