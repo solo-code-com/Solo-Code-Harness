@@ -1464,3 +1464,52 @@ def test_audit_ignores_retired_leftovers_in_a_source_checkout(
 
     assert deploy.audit_target(target, deploy.DIRS_ALL) == 0
     assert "[RETIRED]" not in capsys.readouterr().out
+
+
+def test_the_shipped_delegates_can_import_their_engine():
+    """A target must be able to run what it was shipped.
+
+    `opencode_engine.py` and `validate_schemas.py` used to be `EXCLUDE_FILES`, so a
+    normal deploy shipped delegates that could not import their own engine. Measured on
+    a real target: `_load_sibling('opencode_engine')` raised ModuleNotFoundError while
+    `--help` still worked, because argparse exits before the lazy load.
+    """
+    for name in ("opencode_engine.py", "validate_schemas.py"):
+        assert deploy.should_copy(deploy.ROOT / "tools" / name), (
+            f"{name} must ship: shipped files import it, and a target cannot run without it"
+        )
+
+
+def test_every_module_a_shipped_file_imports_is_also_shipped():
+    """Closing one hole is not enough: the whole shipped import closure must be present."""
+    import ast
+
+    shipped = set(deploy.ROOT_FILES)
+    for directory in deploy.DIRS_ALL:
+        source = deploy.ROOT / directory
+        if source.is_dir():
+            for item in source.rglob("*.py"):
+                if deploy.should_copy(item):
+                    shipped.add(item.relative_to(deploy.ROOT).as_posix())
+
+    stems = {Path(path).stem for path in shipped if path.endswith(".py")}
+    missing: list[str] = []
+    for rel in sorted(shipped):
+        if not rel.endswith(".py"):
+            continue
+        tree = ast.parse(
+            (deploy.ROOT / rel).read_text(encoding="utf-8", errors="replace")
+        )
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [alias.name.split(".", 1)[0] for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                names = [node.module.split(".", 1)[0]]
+            else:
+                continue
+            for name in names:
+                local = (deploy.ROOT / "tools" / f"{name}.py").exists()
+                if local and name not in stems:
+                    missing.append(f"{rel}:{node.lineno}: {name}")
+
+    assert missing == [], f"shipped files import modules that do not ship: {missing}"

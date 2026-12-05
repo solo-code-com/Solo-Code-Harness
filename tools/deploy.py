@@ -378,8 +378,6 @@ EXCLUDE_FILES = {
     "garden.py",
     "generate_harness.py",
     "mirror_manifest.py",
-    "opencode_engine.py",
-    "validate_schemas.py",
     "migrate_to_shared_state.py",
     "harness_config.py",
     # NOTE: individual tools/test_*.py files are NOT listed here — they are
