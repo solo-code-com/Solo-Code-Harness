@@ -14,6 +14,7 @@ repository.
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 #: A path listed here is only visible through `git status`, so an entry that git
@@ -221,10 +222,50 @@ def _is_control_path(path: str) -> bool:
     return False
 
 
-def new_violations(before: str, after: str) -> list[str]:
-    """Control paths this run dirtied: after minus before.
+def _content_digest(root: Path, path: str) -> str | None:
+    """SHA-256 of a file's bytes, BOM and line endings normalised.
 
-    Pre-existing dirt belongs to the operator, not the worker, so a wrapper that
-    passed over a dirty tree must not fail the run it just observed.
+    ``None`` when the file is gone or unreadable: a control file that vanished between
+    the two snapshots is a change in itself, and the caller reports it.
     """
-    return sorted(set(violations(after)) - set(violations(before)))
+    try:
+        data = (root / path).read_bytes()
+    except OSError:
+        return None
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+
+def content_digests(root: Path, paths: list[str]) -> dict[str, str | None]:
+    """Digest every named control file, so a later call can prove it was rewritten."""
+    return {path: _content_digest(root, path) for path in paths}
+
+
+def new_violations(
+    before: str,
+    after: str,
+    *,
+    before_digests: dict[str, str | None] | None = None,
+    root: Path | None = None,
+) -> list[str]:
+    """Control paths this run changed: new presence, or new content behind old presence.
+
+    Pre-existing dirt belongs to the operator, so a wrapper that passed over a dirty tree
+    must not fail the run it just observed. Presence alone cannot tell "still dirty,
+    untouched" from "still dirty, rewritten", which is why ``before_digests`` exists: the
+    caller captures ``content_digests(root, violations(before))`` before the run and passes
+    it here. A file dirty on both sides whose digest moved is a violation.
+
+    Without ``before_digests`` the presence-only rule applies, so every existing caller
+    keeps its current behaviour.
+    """
+    appeared = set(violations(after)) - set(violations(before))
+    if before_digests is None or root is None:
+        return sorted(appeared)
+    rewritten = {
+        path
+        for path, digest in before_digests.items()
+        if _content_digest(root, path) != digest
+    }
+    return sorted(appeared | rewritten)

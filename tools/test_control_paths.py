@@ -137,3 +137,68 @@ def test_c_escapes_decode_and_an_unknown_sequence_is_kept_verbatim():
     assert control_paths._unescape(r"a\"b") == 'a"b'
     # Not a sequence git emits: keep it rather than invent a character.
     assert control_paths._unescape(r"a\zb") == r"a\zb"
+
+
+def test_content_digests_ignore_line_endings_and_bom(tmp_path):
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "a.py").write_bytes(b"\xef\xbb\xbfX = 1\r\n")
+    (tmp_path / "tools" / "b.py").write_bytes(b"X = 1\n")
+
+    digests = control_paths.content_digests(tmp_path, ["tools/a.py", "tools/b.py"])
+
+    assert digests["tools/a.py"] == digests["tools/b.py"]
+
+
+def test_content_digests_report_a_missing_file_as_none(tmp_path):
+    digests = control_paths.content_digests(tmp_path, ["tools/gone.py"])
+
+    assert digests == {"tools/gone.py": None}
+
+
+def test_new_violations_catches_a_rewritten_dirty_file(tmp_path):
+    """The hole: the file was already dirty, so porcelain alone cannot see the edit."""
+    (tmp_path / "tools").mkdir()
+    target = tmp_path / "tools" / "a.py"
+    target.write_text("operator\n", encoding="utf-8")
+    porcelain = " M tools/a.py\n"
+    digests = control_paths.content_digests(tmp_path, ["tools/a.py"])
+
+    target.write_text("worker\n", encoding="utf-8")
+    violations = control_paths.new_violations(
+        porcelain, porcelain, before_digests=digests, root=tmp_path
+    )
+
+    assert violations == ["tools/a.py"]
+
+
+def test_new_violations_still_ignores_an_untouched_dirty_file(tmp_path):
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "a.py").write_text("operator\n", encoding="utf-8")
+    porcelain = " M tools/a.py\n"
+    digests = control_paths.content_digests(tmp_path, ["tools/a.py"])
+
+    violations = control_paths.new_violations(
+        porcelain, porcelain, before_digests=digests, root=tmp_path
+    )
+
+    assert violations == []
+
+
+def test_new_violations_without_digests_keeps_the_presence_rule(tmp_path):
+    """The default must not change any existing caller's behaviour."""
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "a.py").write_text("worker\n", encoding="utf-8")
+    porcelain = " M tools/a.py\n"
+
+    assert control_paths.new_violations(porcelain, porcelain) == []
+
+
+def test_new_violations_reports_a_file_that_appeared_and_one_that_vanished(tmp_path):
+    (tmp_path / "tools").mkdir()
+    before = " M tools/a.py\n"
+    after = " M tools/a.py\n M tools/b.py\n"
+    digests = control_paths.content_digests(tmp_path, ["tools/a.py"])
+
+    assert control_paths.new_violations(
+        before, after, before_digests=digests, root=tmp_path
+    ) == ["tools/b.py"]

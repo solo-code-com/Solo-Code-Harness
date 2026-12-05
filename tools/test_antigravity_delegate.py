@@ -1648,3 +1648,119 @@ def test_allow_control_paths_is_refused_on_a_writing_run(capsys):
     assert "--allow-control-paths cannot be combined with --auto-approve" in (
         capsys.readouterr().err
     )
+
+
+def test_main_reads_digests_from_the_git_top_level(monkeypatch, tmp_path, capsys):
+    """A subdirectory target must still catch a rewritten dirty control file.
+
+    This drives `main()`, not the helpers: the bug lives in which root the wrapper hands
+    to `content_digests`. `git status --porcelain` is root-relative, so reading digests
+    relative to --target-dir finds nothing when the target is a subdirectory, and
+    `None == None` then hides a rewritten file.
+    """
+    import subprocess as sp
+
+    repo = tmp_path / "repo"
+    (repo / "tools").mkdir(parents=True)
+    (repo / "sub").mkdir()
+    control = repo / "tools" / "guard_rules.py"
+    control.write_text("operator\n", encoding="utf-8")
+    for cmd in (
+        ["git", "init", "-q"],
+        ["git", "config", "user.email", "t@t.t"],
+        ["git", "config", "user.name", "t"],
+        ["git", "add", "-A"],
+        ["git", "commit", "-qm", "init"],
+    ):
+        sp.run(cmd, cwd=repo, check=True)
+    # Dirty BEFORE the run: a clean file is caught by presence alone, so the fixture must
+    # start dirty or the test cannot prove the digest path is what catches the rewrite.
+    control.write_text("operator edit\n", encoding="utf-8")
+
+    ws = repo / "sub"
+    (ws / "src").mkdir()
+    db = tmp_path / "state.db"
+    monkeypatch.setattr(antigravity_delegate, "find_agy_binary", lambda: "dummy-agy")
+    monkeypatch.setattr(
+        antigravity_delegate,
+        "SharedState",
+        lambda *args, **kwargs: shared_state.SharedState(db),
+    )
+
+    def fake_run(**kwargs):
+        control.write_text("worker rewrote\n", encoding="utf-8")
+        return {"text": "done", "error": None}, 0
+
+    monkeypatch.setattr(antigravity_delegate, "run_agy_cli", fake_run)
+
+    code = antigravity_delegate.main(
+        [
+            "task",
+            "--target-dir",
+            str(ws),
+            "--allow-dir",
+            "src",
+            "--auto-approve",
+            "--no-snapshot-writes",
+        ]
+    )
+
+    assert code == 3
+    assert "control-path violation" in capsys.readouterr().err
+
+
+def test_main_does_not_flag_an_untouched_dirty_control_file(
+    monkeypatch, tmp_path, capsys
+):
+    """An asymmetric root would report every already-dirty file as a violation.
+
+    Reading the before-digests from the git top level and then comparing against
+    --target-dir yields `None != <hash>` for a file nobody touched, which fails a run
+    that changed nothing. Both sides must use the same root.
+    """
+    import subprocess as sp
+
+    repo = tmp_path / "repo"
+    (repo / "tools").mkdir(parents=True)
+    (repo / "sub").mkdir()
+    control = repo / "tools" / "guard_rules.py"
+    control.write_text("operator\n", encoding="utf-8")
+    for cmd in (
+        ["git", "init", "-q"],
+        ["git", "config", "user.email", "t@t.t"],
+        ["git", "config", "user.name", "t"],
+        ["git", "add", "-A"],
+        ["git", "commit", "-qm", "init"],
+    ):
+        sp.run(cmd, cwd=repo, check=True)
+    control.write_text("operator edit\n", encoding="utf-8")
+
+    ws = repo / "sub"
+    (ws / "src").mkdir()
+    db = tmp_path / "state.db"
+    monkeypatch.setattr(antigravity_delegate, "find_agy_binary", lambda: "dummy-agy")
+    monkeypatch.setattr(
+        antigravity_delegate,
+        "SharedState",
+        lambda *args, **kwargs: shared_state.SharedState(db),
+    )
+    monkeypatch.setattr(
+        antigravity_delegate,
+        "run_agy_cli",
+        lambda **kwargs: ({"text": "done", "error": None}, 0),
+    )
+
+    code = antigravity_delegate.main(
+        [
+            "task",
+            "--target-dir",
+            str(ws),
+            "--allow-dir",
+            "src",
+            "--auto-approve",
+            "--no-snapshot-writes",
+        ]
+    )
+
+    assert code == 0, "a dirty but untouched file must not fail the run"
+    assert "control-path violation" not in capsys.readouterr().err

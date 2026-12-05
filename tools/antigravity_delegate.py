@@ -846,6 +846,20 @@ def main(argv: list[str] | None = None) -> int:
         run_id = uuid.uuid4().hex
         log_start(args.model, len(prompt), run_id)
         before_porcelain = _git_porcelain(Path(target_dir))
+        try:
+            from tools import control_paths  # type: ignore[no-redef]
+        except ImportError:  # pragma: no cover - script-dir import path
+            import control_paths
+        # `git status --porcelain` reports paths relative to the REPOSITORY ROOT, not to
+        # --target-dir. Reading digests from the target alone finds nothing whenever the
+        # target is a subdirectory, and None == None hides a rewritten file.
+        digest_root = _load_sibling("worktree").repo_root(Path(target_dir))
+        before_control_digests = None
+        if digest_root is not None:
+            with contextlib.suppress(Exception):
+                before_control_digests = control_paths.content_digests(
+                    digest_root, control_paths.violations(before_porcelain)
+                )
         before_state = None
         with contextlib.suppress(Exception):
             before_state = protected_state.fingerprint(Path(target_dir))
@@ -912,15 +926,14 @@ def main(argv: list[str] | None = None) -> int:
         # and --allow-control-paths is refused with --auto-approve above. The flag
         # therefore only ever widens what a read-only brief may *name*, never what
         # a run may change.
-        try:
-            from tools import control_paths  # type: ignore[no-redef]
-        except ImportError:  # pragma: no cover - script-dir import path
-            import control_paths
         # git status covers the enclosing repository, so a write to a control
         # path outside --target-dir is still seen; the snapshot diff only
         # looks inside the target.
         control = control_paths.new_violations(
-            before_porcelain, _git_porcelain(Path(target_dir))
+            before_porcelain,
+            _git_porcelain(Path(target_dir)),
+            before_digests=before_control_digests,
+            root=digest_root,
         )
         if control:
             _stderr("control-path violation; changed: " + ", ".join(control))
