@@ -1262,3 +1262,85 @@ def test_retired_gitignore_rule_is_removed_at_a_target(tmp_path):
     text = (base / ".gitignore").read_text(encoding="utf-8")
     assert "/.agents/skills/" not in text
     assert "*.log" in text, "project rules must survive"
+
+
+# ─── project-owned subtrees ──────────────────────────────────────────────────
+
+
+def test_a_project_added_skill_survives_cleanup(tmp_path):
+    """A custom skill is the project's: the harness never shipped that directory."""
+    proj = tmp_path / "proj"
+    _write(proj / ".kilo" / "skill" / "custom" / "SKILL.md", "mine\n")
+
+    removed = deploy._cleanup_stale_files(proj, deploy.DIRS_ALL, dry_run=False)
+
+    assert (proj / ".kilo" / "skill" / "custom" / "SKILL.md").exists()
+    assert removed == 0
+
+
+def test_project_notes_in_the_memory_subtree_survive_cleanup(tmp_path):
+    proj = tmp_path / "proj"
+    _write(proj / ".kilo" / "memory" / "vault-notes.md", "mine\n")
+
+    removed = deploy._cleanup_stale_files(proj, deploy.DIRS_ALL, dry_run=False)
+
+    assert (proj / ".kilo" / "memory" / "vault-notes.md").exists()
+    assert removed == 0
+
+
+def test_a_stale_file_in_a_shipped_directory_is_removed(tmp_path):
+    """A directory the harness still ships in: leftovers there are stale."""
+    proj = tmp_path / "proj"
+    _write(proj / ".kilo" / "agents" / "removed-agent.md", "old\n")
+
+    removed = deploy._cleanup_stale_files(proj, deploy.DIRS_ALL, dry_run=False)
+
+    assert not (proj / ".kilo" / "agents" / "removed-agent.md").exists()
+    assert removed == 1
+
+
+def test_a_retired_exclusive_file_is_removed(tmp_path, monkeypatch):
+    """An explicitly retired path is cleaned even with no shipped sibling."""
+    monkeypatch.setattr(
+        deploy, "RETIRED_EXCLUSIVE_FILES", frozenset({".kilo/skill/retired/SKILL.md"})
+    )
+    proj = tmp_path / "proj"
+    _write(proj / ".kilo" / "skill" / "retired" / "SKILL.md", "old\n")
+
+    removed = deploy._cleanup_stale_files(proj, deploy.DIRS_ALL, dry_run=False)
+
+    assert not (proj / ".kilo" / "skill" / "retired" / "SKILL.md").exists()
+    assert removed == 1
+
+
+def test_copy_tree_does_not_overwrite_a_project_owned_file(tmp_path):
+    src = tmp_path / "src" / ".gemini" / "antigravity" / "handoff"
+    _write(src / "README.md", "harness template\n")
+    dst = tmp_path / "dst" / ".gemini" / "antigravity" / "handoff"
+    _write(dst / "README.md", "project notes\n")
+
+    deploy.copy_tree(tmp_path / "src", tmp_path / "dst", dry_run=False)
+
+    assert (dst / "README.md").read_text(encoding="utf-8") == "project notes\n"
+
+
+def test_copy_tree_still_seeds_an_absent_project_owned_template(tmp_path):
+    src = tmp_path / "src" / ".gemini" / "antigravity" / "handoff"
+    _write(src / "README.md", "harness template\n")
+    dst = tmp_path / "dst"
+
+    new, _updated, _skipped = deploy.copy_tree(tmp_path / "src", dst, dry_run=False)
+
+    assert (dst / ".gemini" / "antigravity" / "handoff" / "README.md").exists()
+    assert new == 1
+
+
+def test_a_project_plan_in_a_shipped_directory_survives_cleanup(tmp_path):
+    """`.kilo/plans/` ships files, so only the subtree rule saves the project's own plan."""
+    proj = tmp_path / "proj"
+    _write(proj / ".kilo" / "plans" / "my-plan.md", "mine\n")
+
+    removed = deploy._cleanup_stale_files(proj, deploy.DIRS_ALL, dry_run=False)
+
+    assert (proj / ".kilo" / "plans" / "my-plan.md").exists()
+    assert removed == 0

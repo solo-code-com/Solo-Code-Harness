@@ -166,6 +166,38 @@ EXCLUSIVE_HARNESS_DIRS = {
 # "everything not in the current manifest".
 SHARED_DIRS = {".github", ".vscode", "tools"}
 
+# Subtrees under the exclusive harness dirs that belong to the PROJECT once they exist.
+# The harness seeds a template when the file is absent and never touches an existing one
+# again: a target's memory, plans, runtime state and handoff history are its own.
+# `.kilo/skill/` is deliberately absent - the harness must keep updating its own skills,
+# and a project-added `.kilo/skill/custom/` is already protected by the parent-directory
+# rule in `_cleanup_stale_files`.
+PROJECT_OWNED_SUBTREES: tuple[str, ...] = (
+    ".kilo/memory/",
+    ".kilo/plans/",
+    ".kilo/state/",
+    ".kilo/logs/",
+    ".gemini/antigravity/handoff/",
+    ".gemini/antigravity/knowledge/",
+)
+
+# Exclusive-dir files the harness shipped once and no longer ships, whose directory no
+# longer holds any shipped file - so the parent-directory rule below would preserve them
+# forever. A whole retired engine directory is RETIRED_EXCLUSIVE_DIRS instead.
+RETIRED_EXCLUSIVE_FILES: frozenset[str] = frozenset()
+
+
+def _is_project_owned(path: Path) -> bool:
+    """True when `path` sits inside a subtree the project owns once it exists.
+
+    Matched on the path's own segments, not on a root-relative string: `copy_tree`
+    hands in paths relative to the directory being copied, and `_cleanup_stale_files`
+    hands in target-absolute ones, and both must answer the same way.
+    """
+    probe = f"/{path.as_posix().strip('/')}/"
+    return any(f"/{prefix}" in probe for prefix in PROJECT_OWNED_SUBTREES)
+
+
 # Harness directories that exist in THIS repo but are deliberately NOT
 # deployed, because the machine creates them locally rather than the harness
 # shipping them.
@@ -1210,6 +1242,9 @@ def copy_tree(src: Path, dst: Path, dry_run: bool) -> tuple[int, int, list[str]]
 
         rel = item.relative_to(src)
         target = dst / rel
+        # A project-owned file is seeded when it is absent and never overwritten.
+        if _is_project_owned(item) and target.exists():
+            continue
 
         if item.is_dir():
             if not dry_run:
@@ -1582,6 +1617,9 @@ def _cleanup_stale_files(
     Returns number of stale files removed (or would-be-removed in dry_run).
     """
     source_manifest = _build_source_manifest(dirs)
+    # Directories the harness still ships a file in. A leftover there is stale; a file
+    # in a directory the harness never shipped is the project's own.
+    source_dirs = {rel.rsplit("/", 1)[0] for rel in source_manifest if "/" in rel}
     removed = 0
 
     # Directories the harness used to own and no longer ships. They are outside
@@ -1613,6 +1651,8 @@ def _cleanup_stale_files(
         for item in dst.rglob("*"):
             if item.is_file():
                 rel = item.relative_to(target_path).as_posix()
+                if _is_project_owned(item):
+                    continue
                 # SAFETY INVARIANT (shared dirs): the project owns most of
                 # .github/.vscode/tools. Deleting "everything not in the
                 # manifest" there would wipe its CI workflows and dev
@@ -1639,17 +1679,23 @@ def _cleanup_stale_files(
                 # Skip generated directories (not in source manifest)
                 if rel.startswith(".github/agents/"):
                     continue
-                if rel not in source_manifest:
-                    if dry_run:
-                        print(
-                            f"  [STALE] Would remove: {d}/{item.relative_to(dst).as_posix()}"
-                        )
-                    else:
-                        item.unlink()
-                        print(
-                            f"  [STALE] Removed: {d}/{item.relative_to(dst).as_posix()}"
-                        )
-                    removed += 1
+                if rel in source_manifest:
+                    continue
+                # Stale means: the harness shipped a file in this directory and no
+                # longer ships this one, or the path is an explicitly retired file.
+                # A project-added file in a directory the harness never shipped
+                # (`.kilo/skill/custom/`) is not a leftover.
+                parent = rel.rsplit("/", 1)[0]
+                if rel not in RETIRED_EXCLUSIVE_FILES and parent not in source_dirs:
+                    continue
+                if dry_run:
+                    print(
+                        f"  [STALE] Would remove: {d}/{item.relative_to(dst).as_posix()}"
+                    )
+                else:
+                    item.unlink()
+                    print(f"  [STALE] Removed: {d}/{item.relative_to(dst).as_posix()}")
+                removed += 1
 
     # Check root-level harness files for staleness.
     #
