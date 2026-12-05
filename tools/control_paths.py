@@ -39,14 +39,6 @@ CONTROL_PATHS: tuple[str, ...] = (
     ".harness-tier",
 )
 
-#: Present together, these mean the root IS this harness repo -- where editing a
-#: control path is maintenance, not tampering.
-HARNESS_REPO_MARKERS: tuple[str, ...] = (
-    ".harness.lock",
-    ".kilo/hooks/hooks.json",
-    "tools/opencode_delegate.py",
-)
-
 #: Porcelain spells a rename as `<old> -> <new>` in the path column.
 _RENAME_SEPARATOR = " -> "
 
@@ -63,11 +55,6 @@ _C_ESCAPES: dict[str, str] = {
     '"': '"',
     "\\": "\\",
 }
-
-
-def is_harness_repo(root: Path) -> bool:
-    """True when `root` holds every harness marker, False if any is missing."""
-    return all((root / marker).exists() for marker in HARNESS_REPO_MARKERS)
 
 
 def changed_paths(porcelain: str) -> list[str]:

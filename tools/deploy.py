@@ -206,22 +206,12 @@ def _is_project_owned(path: Path) -> bool:
     return any(f"/{prefix}" in probe for prefix in PROJECT_OWNED_SUBTREES)
 
 
-# Harness directories that exist in THIS repo but are deliberately NOT
-# deployed, because the machine creates them locally rather than the harness
-# shipping them.
-#
 # `.agents/skills` is a junction the Antigravity IDE creates on the developer's
 # machine (see garden.py's check for it). It is harness-controlled, so the root
 # .harness.lock must keep declaring it — but deploy never writes it, so it must
 # stay out of EXCLUSIVE_HARNESS_DIRS. That set means "safe to wipe anything not
 # in the current manifest", and handing a locally-created junction to full
 # stale-cleanup would delete it at a target.
-#
-# The root lock is a SUPERSET of what deploy ships (same rule as [shared_files]:
-# this repo IS the harness, a target receives a subset). A test asserts
-# root_lock_dirs == EXCLUSIVE_HARNESS_DIRS | LOCAL_ONLY_HARNESS_DIRS, so a new
-# engine dir cannot be silently omitted when the lock is regenerated.
-LOCAL_ONLY_HARNESS_DIRS: set[str] = set()
 
 # Files the harness shipped into SHARED_DIRS in earlier versions and no
 # longer ships. These are the only shared-dir paths cleanup may delete
@@ -1013,11 +1003,6 @@ def _generate_harness_lock(
     content_fingerprint = harness_content_fingerprint(shared, fingerprint_root)
     shared_block = "\n".join(f'    "{p}",' for p in shared)
     note = ROOT_SHARED_NOTE if root_mode else TARGET_SHARED_NOTE
-    # `.agents` is a junction the IDE creates locally, so a target never receives
-    # it and must not declare it — but this repo's lock must keep declaring it.
-    local_only = ""
-    if root_mode and LOCAL_ONLY_HARNESS_DIRS:
-        local_only = "".join(f'    "{d}",\n' for d in sorted(LOCAL_ONLY_HARNESS_DIRS))
     # The dsh bridge is harness content that lives in the repo rather than an engine
     # dir. A target project never receives it, so only the root lock declares it.
     bridge_marker = '    "integrations",\n' if root_mode else ""
@@ -1030,7 +1015,6 @@ def _generate_harness_lock(
         engine_status=HARNESS_ENGINE_STATUS.format(version=version),
         shared_note=note,
         content_fingerprint=content_fingerprint,
-        local_only_dirs=local_only,
         bridge_marker=bridge_marker,
         shared_files=shared_block,
     )
@@ -2396,17 +2380,6 @@ def main() -> int:
         _generate_harness_lock(ROOT, dry_run=args.dry_run, root_mode=True)
         return 0
 
-    # ── Audit mode: report drift, write nothing ──────────────────
-    if args.audit_only:
-        if not positional:
-            print("[ERROR] --audit-only needs a target path.")
-            return 2
-        return audit_target(Path(positional[-1]).resolve(), DIRS_ALL)
-
-    # ── Interactive mode (no args) ───────────────────────────────
-    if not positional:
-        return interactive()
-
     # ── Parse positional arguments manually ──────────────────────
     # Patterns:
     #   "scaffold" /path/to/target   → mode=scaffold, target=/path/to/target
@@ -2424,6 +2397,17 @@ def main() -> int:
             target = pos
         else:
             print(f"[WARN] Extra argument ignored: {pos}")
+
+    # ── Audit mode: report drift, write nothing ──────────────────
+    if args.audit_only:
+        if target is None:
+            print("[ERROR] --audit-only needs a target path.")
+            return 2
+        return audit_target(Path(target).resolve(), DIRS_ALL)
+
+    # ── Interactive mode (no args) ───────────────────────────────
+    if not positional:
+        return interactive()
 
     # ── Auto-detect mode if only target provided ─────────────────
     if mode is None and target is not None:

@@ -410,27 +410,40 @@ def test_root_lock_version_matches_pyproject_fallback():
     )
 
 
-def test_root_lock_dirs_cover_exclusive_dirs_plus_declared_local_only():
-    """The committed lock's dirs must equal the exclusive set plus the
-    explicitly-declared local-only dirs -- no more, no less.
+def test_root_lock_dirs_match_exclusive_dirs():
+    """The committed lock's dirs must equal the exclusive set -- no more, no less.
 
     The root lock is a SUPERSET of what deploy ships (this repo IS the
     harness; a target receives a subset), so it is NOT required to match the
-    template's dirs exactly. But the difference must be exactly the declared
-    local-only set: an engine dir silently dropped when the lock is
-    regenerated is the failure this catches, and an undeclared extra dir
-    means someone added a boundary without saying so.
+    template's dirs exactly. But an engine dir silently dropped when the lock
+    is regenerated is the failure this catches, and an extra dir means someone
+    added a boundary without saying so.
     """
     lock = (deploy.ROOT / ".harness.lock").read_text(encoding="utf-8")
     declared = set(_parse_template_list(lock, "dirs"))
 
-    expected = deploy.EXCLUSIVE_HARNESS_DIRS | deploy.LOCAL_ONLY_HARNESS_DIRS
+    expected = deploy.EXCLUSIVE_HARNESS_DIRS
 
     assert declared == expected, (
-        f"root .harness.lock dirs drifted from "
-        f"EXCLUSIVE_HARNESS_DIRS | LOCAL_ONLY_HARNESS_DIRS: "
+        f"root .harness.lock dirs drifted from EXCLUSIVE_HARNESS_DIRS: "
         f"missing={expected - declared}, phantom={declared - expected}"
     )
+
+
+def test_a_new_exclusive_dir_must_appear_in_the_lock_template():
+    """The lock template's `dirs` list is what the reader believes.
+
+    Regenerating the lock uses the template, not `EXCLUSIVE_HARNESS_DIRS`, so a dir
+    added to the constant and not to the template would silently vanish from the
+    manifest. This is the check the deleted `LOCAL_ONLY_HARNESS_DIRS` comment claimed.
+    """
+    source = (deploy.ROOT / "tools" / "deploy.py").read_text(encoding="utf-8")
+    template = source.split('HARNESS_LOCK_TEMPLATE = """', 1)[1].split('"""', 1)[0]
+
+    for name in sorted(deploy.EXCLUSIVE_HARNESS_DIRS):
+        assert f'    "{name}",' in template, (
+            f"{name} is in EXCLUSIVE_HARNESS_DIRS but not in the lock template"
+        )
 
 
 def test_root_lock_shared_files_cover_every_tracked_shared_file():
@@ -488,20 +501,6 @@ def test_root_lock_flag_regenerates_this_repos_lock(monkeypatch):
 
     assert deploy.main() == 0
     assert calls == {"target": deploy.ROOT, "dry_run": False, "root_mode": True}
-
-
-def test_local_only_dirs_are_not_deployed():
-    """A local-only harness dir must stay out of the cleanup-owns-everything
-    set — otherwise a target's locally-created copy (e.g. the .agents/skills
-    junction Antigravity makes) becomes eligible for full stale-cleanup."""
-    overlap = deploy.LOCAL_ONLY_HARNESS_DIRS & deploy.EXCLUSIVE_HARNESS_DIRS
-    assert not overlap, (
-        f"local-only dirs must not be exclusive (cleanup would wipe them): {overlap}"
-    )
-    for d in deploy.LOCAL_ONLY_HARNESS_DIRS:
-        assert d not in deploy.DIRS_ALL, (
-            f"{d} is declared local-only but DIRS_ALL would deploy it"
-        )
 
 
 def test_harness_test_files_are_never_deployed(tmp_path):

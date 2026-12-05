@@ -47,17 +47,13 @@ def test_violations_de_duplicates_and_sorts():
     assert control_paths.violations(porcelain) == ["tools/a.py", "tools/z.py"]
 
 
-def test_is_harness_repo_needs_all_markers(tmp_path):
-    for marker in control_paths.HARNESS_REPO_MARKERS:
-        path = tmp_path / marker
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("", encoding="utf-8")
-
-    assert control_paths.is_harness_repo(tmp_path) is True
-
-    (tmp_path / control_paths.HARNESS_REPO_MARKERS[0]).unlink()
-
-    assert control_paths.is_harness_repo(tmp_path) is False
+def test_control_paths_stay_repo_relative_and_closed():
+    """A control path is a repo-relative name; an absolute one can never match."""
+    for entry in control_paths.CONTROL_PATHS:
+        assert not entry.startswith(("/", "\\")), entry
+        assert ".." not in Path(entry).parts, entry
+    assert "tools/" in control_paths.CONTROL_PATHS
+    assert ".harness.lock" in control_paths.CONTROL_PATHS
 
 
 def test_control_paths_are_repo_relative():
