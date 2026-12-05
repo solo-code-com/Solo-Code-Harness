@@ -22,7 +22,8 @@ Allowed top-level module names:
     ``import garden``, ``import opencode_engine``, ``import guard_hook``
     and ``import guard_rules`` are all local harness modules, not external
     dependencies);
-  * ``pytest``, but only for files whose name starts with ``test_``.
+  * ``pytest``, but only for files whose name starts with ``test_``, plus
+    ``conftest.py``.
 
 Everything else is a finding, printed as ``path:line: module``, and the exit
 code is 1. Files are read as ``utf-8-sig`` so a leading BOM is stripped before
@@ -97,7 +98,7 @@ def _findings_in_file(path: Path, root: Path, allowed: set[str]) -> list[str]:
         return [f"{rel}:{exc.lineno or 1}: unparseable ({exc})"]
     except (OSError, UnicodeDecodeError) as exc:
         return [f"{rel}:1: unparseable ({exc})"]
-    is_test = path.name.startswith("test_")
+    is_test = path.name == "conftest.py" or path.name.startswith("test_")
     findings: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):

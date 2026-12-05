@@ -360,6 +360,7 @@ def test_checklist_runs_the_documented_gates() -> None:
         "boundary_audit_check",
         "coverage_ratchet_check",
         "schema_validation_check",
+        "stdlib_only_check",
     } <= called
 
     # The inline gates pass their label to run_check as an argument, so the
@@ -368,6 +369,9 @@ def test_checklist_runs_the_documented_gates() -> None:
     source = CHECKLIST.read_text(encoding="utf-8")
     assert "Secret Scan" in source
     assert "Pytest" in source
+    # The gate LABEL, not the phrase: the skip warning carries the same words, so a bare
+    # `"Stdlib Only" in source` stays green when the label is renamed. Measured.
+    assert 'run_check(\n        "Stdlib Only",' in source
 
     # Making the call is not enough: a result nobody appends is printed nowhere
     # and can never fail the summary. A bare count would break on every gate

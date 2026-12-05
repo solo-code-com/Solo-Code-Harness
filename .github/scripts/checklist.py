@@ -468,6 +468,25 @@ def schema_validation_check(project_path: Path) -> dict | None:
     )
 
 
+def stdlib_only_check(project_path: Path) -> dict | None:
+    """Run the SPEC section 4 gate: every harness script must be stdlib-only.
+
+    Guarded like `boundary_audit_check`: the governance-only profile does not ship
+    `check_stdlib_only.py` (measured: it is absent from `GOVERNANCE_PROFILE_FILES`), so a
+    missing script is a legitimate SKIP there. Every other profile ships it, which is why
+    this gate existing at all matters - it was red for weeks because nothing ran it.
+    """
+    gate = project_path / "tools" / "check_stdlib_only.py"
+    if not gate.exists():
+        print_warning("check_stdlib_only.py not found, skipping Stdlib Only")
+        return None
+    return run_check(
+        "Stdlib Only",
+        [sys.executable, str(gate), str(project_path)],
+        timeout=120,
+    )
+
+
 CI_ENV_VARS = (
     "CI",
     "GITHUB_ACTIONS",
@@ -577,6 +596,11 @@ def main():
     boundary_result = boundary_audit_check(project_path)
     if boundary_result is not None:
         results.append(boundary_result)
+
+    # Stdlib Only — SPEC section 4: no external dependency in any harness script
+    stdlib_result = stdlib_only_check(project_path)
+    if stdlib_result is not None:
+        results.append(stdlib_result)
 
     # Harness eval
     eval_script = project_path / ".github" / "scripts" / "eval_harness.py"

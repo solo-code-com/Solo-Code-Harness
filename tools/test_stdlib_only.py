@@ -115,3 +115,9 @@ def test_syntactically_invalid_file_is_reported_as_unparseable(tmp_path):
     findings = stdlib.find_findings(tmp_path)
     assert len(findings) == 1
     assert findings[0].startswith("tools/broken.py:1: unparseable (")
+
+
+def test_pytest_allowed_in_conftest(tmp_path):
+    """conftest.py is pytest support code, so it may import pytest."""
+    _write(tmp_path, "conftest.py", "import pytest\n")
+    assert stdlib.find_findings(tmp_path) == []
