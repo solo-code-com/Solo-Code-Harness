@@ -14,6 +14,7 @@ Priority:
 
 import argparse
 import contextlib
+import json
 import os
 import subprocess
 import sys
@@ -25,6 +26,19 @@ MIRROR_PROGRAM = (
     "sys.path.insert(0, str(root))\n"
     "from tools import generate_harness\n"
     "sys.exit(generate_harness.ensure_mirrors_if_stale(root))\n"
+)
+
+#: The lint scope comes from `tools/check_lint_budget.harness_scope`, which reads
+#: `.harness.lock`. It runs in a subprocess for the same reason the mirror repair does:
+#: `.github/scripts/` is not on `sys.path` and must not be.
+LINT_SCOPE_PROGRAM = (
+    "import json, sys\n"
+    "from pathlib import Path\n"
+    "root = Path({root})\n"
+    "sys.path.insert(0, str(root))\n"
+    "from tools import check_lint_budget\n"
+    "scope = check_lint_budget.harness_scope(root)\n"
+    "print(json.dumps(None if scope is None else [str(p) for p in scope]))\n"
 )
 
 
@@ -57,6 +71,59 @@ def ensure_mirrors(project_path: Path) -> None:
         timeout=120,
         check=False,
         cwd=project_path,
+    )
+
+
+def lint_scope(project_path: Path) -> list[str] | None:
+    """The files the Ruff gate should check.
+
+    ``None`` means the whole project: the harness repo, where every file is the
+    harness's own. A list means a deployed target, where only the Python files the lock
+    declares harness-owned are the harness's business; the project lints its own code
+    with its own rules. A governance-only target ships this checklist without
+    `tools/check_lint_budget.py`, so its probe fails and the scope widens to the whole
+    project - correct, but not narrowed. Any other probe failure also returns ``None``,
+    so the gate falls back to the wider scope rather than silently linting nothing.
+    """
+    # Resolve first: the probe embeds this path AND runs with cwd=project_path, so a
+    # relative argument would be resolved twice and land on a directory that does not
+    # exist.
+    project_path = project_path.resolve()
+    program = LINT_SCOPE_PROGRAM.format(root=repr(str(project_path)))
+    try:
+        proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            [sys.executable, "-c", program],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+            cwd=project_path,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        value = json.loads(proc.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return None
+    return None if value is None else [str(item) for item in value]
+
+
+def ruff_step(project_path: Path) -> dict:
+    """Run the Ruff gate over the harness-owned files, or the whole project."""
+    targets = lint_scope(project_path)
+    if targets == []:
+        print_warning("No harness Python files in this target, skipping Ruff")
+        return {"name": "Ruff Linter", "passed": True, "output": "", "skipped": True}
+    if targets is not None:
+        print_warning(f"Ruff Linter: target mode, {len(targets)} harness file(s)")
+    return run_check(
+        "Ruff Linter",
+        ["ruff", "check", "--no-cache", *(targets or [str(project_path)])],
+        timeout=120,
     )
 
 
@@ -483,13 +550,7 @@ def main():
 
     # P1: Lint & Type Check
     print_header("P1: CODE QUALITY")
-    results.append(
-        run_check(
-            "Ruff Linter",
-            ["ruff", "check", "--no-cache", str(project_path)],
-            timeout=120,
-        )
-    )
+    results.append(ruff_step(project_path))
 
     npm = project_path / "package.json"
     if npm.exists():

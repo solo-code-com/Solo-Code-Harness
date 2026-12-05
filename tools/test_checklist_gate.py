@@ -355,6 +355,7 @@ def test_checklist_runs_the_documented_gates() -> None:
 
     assert {
         "no_skips_check",
+        "ruff_step",
         "harness_fingerprint_check",
         "boundary_audit_check",
         "coverage_ratchet_check",
@@ -605,3 +606,157 @@ def test_ensure_mirrors_runs_the_generator_for_this_repository(
     assert "ensure_mirrors_if_stale" in program
     # The path is embedded via repr(), so Windows backslashes arrive escaped.
     assert repr(str(tmp_path)) in program
+
+
+class _Proc:
+    """Minimal stand-in for `subprocess.CompletedProcess`."""
+
+    def __init__(self, returncode: int = 0, stdout: str = "", stderr: str = "") -> None:
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def test_lint_scope_returns_none_for_the_harness_repo() -> None:
+    """Root mode: every file is the harness's, so no scope is passed.
+
+    Runs the real probe against this repository, which proves the lock parses and that
+    `harness_scope` answers `None` here - the invariant that keeps 22/22 meaningful.
+    """
+    checklist = _load_checklist()
+
+    assert checklist.lint_scope(ROOT) is None
+
+
+def test_lint_scope_returns_the_declared_paths(tmp_path, monkeypatch) -> None:
+    checklist = _load_checklist()
+    monkeypatch.setattr(
+        checklist.subprocess,
+        "run",
+        lambda *a, **k: _Proc(stdout='["/p/tools/a.py", "/p/tools/b.py"]\n'),
+    )
+
+    assert checklist.lint_scope(tmp_path) == ["/p/tools/a.py", "/p/tools/b.py"]
+
+
+def test_lint_scope_treats_a_null_answer_as_the_whole_project(
+    tmp_path, monkeypatch
+) -> None:
+    checklist = _load_checklist()
+    monkeypatch.setattr(
+        checklist.subprocess, "run", lambda *a, **k: _Proc(stdout="null\n")
+    )
+
+    assert checklist.lint_scope(tmp_path) is None
+
+
+def test_lint_scope_ignores_output_from_a_failed_probe(tmp_path, monkeypatch) -> None:
+    """A failed probe is untrusted even when it printed parseable JSON."""
+    checklist = _load_checklist()
+    monkeypatch.setattr(
+        checklist.subprocess,
+        "run",
+        lambda *a, **k: _Proc(returncode=1, stdout='["/p/tools/a.py"]\n'),
+    )
+
+    assert checklist.lint_scope(tmp_path) is None
+
+
+def test_lint_scope_falls_back_on_unreadable_output(tmp_path, monkeypatch) -> None:
+    checklist = _load_checklist()
+    monkeypatch.setattr(
+        checklist.subprocess, "run", lambda *a, **k: _Proc(stdout="not json\n")
+    )
+
+    assert checklist.lint_scope(tmp_path) is None
+
+
+def test_lint_scope_falls_back_on_empty_output(tmp_path, monkeypatch) -> None:
+    checklist = _load_checklist()
+    monkeypatch.setattr(checklist.subprocess, "run", lambda *a, **k: _Proc(stdout=""))
+
+    assert checklist.lint_scope(tmp_path) is None
+
+
+def test_lint_scope_falls_back_when_the_probe_cannot_start(
+    tmp_path, monkeypatch
+) -> None:
+    checklist = _load_checklist()
+
+    def boom(*_a, **_k):
+        raise OSError("no interpreter")
+
+    monkeypatch.setattr(checklist.subprocess, "run", boom)
+
+    assert checklist.lint_scope(tmp_path) is None
+
+
+def test_lint_scope_resolves_a_relative_argument(tmp_path, monkeypatch) -> None:
+    """The probe embeds the path AND runs with cwd=it, so a relative path must be resolved.
+
+    Without the `.resolve()` the child would resolve "sub" against "sub/", landing on a
+    directory that does not exist: the probe fails and the gate silently widens.
+    """
+    checklist = _load_checklist()
+    seen: list[list[str]] = []
+
+    def capture(cmd, **kwargs):
+        seen.append(cmd)
+        raise OSError("stop here: the argument is all this test needs")
+
+    monkeypatch.setattr(checklist.subprocess, "run", capture)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "sub").mkdir()
+
+    checklist.lint_scope(Path("sub"))
+
+    program = seen[0][-1]
+    assert repr(str((tmp_path / "sub").resolve())) in program
+
+
+def test_ruff_step_passes_only_the_declared_files(tmp_path, monkeypatch) -> None:
+    checklist = _load_checklist()
+    seen: list[list[str]] = []
+    monkeypatch.setattr(checklist, "lint_scope", lambda p: ["/p/tools/a.py"])
+    monkeypatch.setattr(
+        checklist, "run_check", lambda name, cmd, timeout=120: seen.append(cmd) or {}
+    )
+
+    checklist.ruff_step(tmp_path)
+
+    assert seen == [["ruff", "check", "--no-cache", "/p/tools/a.py"]]
+
+
+def test_ruff_step_lints_the_whole_project_when_scope_is_none(
+    tmp_path, monkeypatch
+) -> None:
+    checklist = _load_checklist()
+    seen: list[list[str]] = []
+    monkeypatch.setattr(checklist, "lint_scope", lambda p: None)
+    monkeypatch.setattr(
+        checklist, "run_check", lambda name, cmd, timeout=120: seen.append(cmd) or {}
+    )
+
+    checklist.ruff_step(tmp_path)
+
+    assert seen == [["ruff", "check", "--no-cache", str(tmp_path)]]
+
+
+def test_ruff_step_skips_a_target_with_no_harness_python(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    checklist = _load_checklist()
+    monkeypatch.setattr(checklist, "lint_scope", lambda p: [])
+    monkeypatch.setattr(
+        checklist, "run_check", lambda *a, **k: pytest.fail("run_check must not run")
+    )
+
+    result = checklist.ruff_step(tmp_path)
+
+    assert result == {
+        "name": "Ruff Linter",
+        "passed": True,
+        "output": "",
+        "skipped": True,
+    }
+    assert "skipping Ruff" in capsys.readouterr().out

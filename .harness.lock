@@ -11,9 +11,9 @@
 [harness]
 version = "4.3.1"
 source = "solo-code-io/solo-code-cli"
-generated_at = "2026-12-05T00:39:46Z"
+generated_at = "2026-12-05T02:45:46Z"
 mode = "root"
-content_fingerprint = "sha256:b3e7363c61d1936fd1768a30e60a2f394e341ca22adffd658dfac402f2129d91"
+content_fingerprint = "sha256:8375952030a6b04fcb9bb476bae13a4b6948900a769218e29e25271b2cc9654f"
 # sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
 
 # --- ENGINE STATUS (v4.3.1) ---
