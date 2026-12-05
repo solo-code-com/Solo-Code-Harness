@@ -565,11 +565,21 @@ def _scope_argv(ws: Path) -> list[str]:
     return ["do it", "--no-guardrail", "--directory", str(ws / "src")]
 
 
-def _reach_scope_run(monkeypatch, tmp_path):
-    """main() as far as the scope report, without a server or a usage log."""
+def _reach_scope_run(monkeypatch, tmp_path, *, directory=None, run=None):
+    """main() as far as the scope report, without a server or a usage log.
+
+    Existing callers build their own argv and call main() themselves. When
+    ``directory`` (and optionally ``run``) is given, this drives the real main()
+    with that target and returns its exit code.
+    """
     _reach_the_runner(monkeypatch)
     monkeypatch.setattr(kilo_cli_delegate, "_server_healthy", lambda _url: True)
     monkeypatch.setattr(kilo_cli_delegate, "USAGE_LOG", tmp_path / "kilo-usage.jsonl")
+    if directory is None:
+        return None
+    if run is not None:
+        monkeypatch.setattr(kilo_cli_delegate, "run_kilo_cli", run)
+    return kilo_cli_delegate.main(["do it", "--no-guardrail", "--directory", directory])
 
 
 def test_main_reports_a_change_outside_the_target_directory(
@@ -1539,3 +1549,67 @@ def test_handoff_with_a_stale_pack_leaves_a_bare_guardrail(monkeypatch, tmp_path
     p = _handoff_prompt(monkeypatch, tmp_path, pack_sha="deadbee")
 
     assert p == kilo_cli_delegate.GUARDRAIL + "do it"
+
+
+# ─── control-path digests ───────────────────────────────────────────────────
+#
+# A rewritten file behind unchanged porcelain must still be reported. The fixture
+# starts DIRTY on purpose: presence alone can see a clean file change, so a clean
+# fixture would prove nothing about the digest path.
+
+
+def _kilo_control_repo(tmp_path):
+    """A git repo whose control file is committed and then left dirty."""
+    import subprocess as sp
+
+    repo = tmp_path / "repo"
+    (repo / "tools").mkdir(parents=True)
+    (repo / "sub").mkdir()
+    control = repo / "tools" / "guard_rules.py"
+    control.write_text("operator\n", encoding="utf-8")
+    for cmd in (
+        ["git", "init", "-q"],
+        ["git", "config", "user.email", "t@t.t"],
+        ["git", "config", "user.name", "t"],
+        ["git", "add", "-A"],
+        ["git", "commit", "-qm", "init"],
+    ):
+        sp.run(cmd, cwd=repo, check=True)
+    control.write_text("operator edit\n", encoding="utf-8")
+    return repo, control
+
+
+def test_kilo_catches_a_rewritten_dirty_control_file(monkeypatch, tmp_path, capsys):
+    repo, control = _kilo_control_repo(tmp_path)
+    ws = repo / "sub"
+    (ws / "src").mkdir()
+
+    def fake_run(**_kwargs):
+        control.write_text("worker rewrote\n", encoding="utf-8")
+        return {"text": "done", "error": None}
+
+    code = _reach_scope_run(
+        monkeypatch, tmp_path, directory=str(ws / "src"), run=fake_run
+    )
+
+    assert code == 3
+    assert "control-path" in capsys.readouterr().err
+
+
+def test_kilo_does_not_flag_an_untouched_dirty_control_file(
+    monkeypatch, tmp_path, capsys
+):
+    """An asymmetric digest root would report every already-dirty file."""
+    repo, _control = _kilo_control_repo(tmp_path)
+    ws = repo / "sub"
+    (ws / "src").mkdir()
+
+    code = _reach_scope_run(
+        monkeypatch,
+        tmp_path,
+        directory=str(ws / "src"),
+        run=lambda **_kwargs: {"text": "done", "error": None},
+    )
+
+    assert code == 0
+    assert "control-path" not in capsys.readouterr().err

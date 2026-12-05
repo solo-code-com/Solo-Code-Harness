@@ -1096,13 +1096,27 @@ def _control_violations(directory: str) -> list[str]:
     return control_paths.violations(_git_porcelain(Path(directory)))
 
 
-def _new_control_violations(directory: str, before: str) -> list[str]:
-    """Control paths this run introduced, ignoring dirt that predates it."""
+def _new_control_violations(
+    directory: str,
+    before: str,
+    before_digests: dict[str, str | None] | None = None,
+) -> list[str]:
+    """Control paths this run introduced, ignoring dirt that predates it.
+
+    ``before_digests`` is what makes a rewritten-but-still-dirty file visible: presence
+    alone cannot tell "still dirty, untouched" from "still dirty, rewritten".
+    """
     try:
         import control_paths
     except ImportError:  # pragma: no cover - script-dir import path
         from tools import control_paths  # type: ignore[no-redef]
-    return control_paths.new_violations(before, _git_porcelain(Path(directory)))
+    digest_root = _load_sibling("worktree").repo_root(Path(directory))
+    return control_paths.new_violations(
+        before,
+        _git_porcelain(Path(directory)),
+        before_digests=before_digests,
+        root=digest_root,
+    )
 
 
 def _tier_refusal(directory: str) -> str | None:
@@ -1607,6 +1621,14 @@ def _run(argv: list[str] | None = None, lease_box: dict[str, int] | None = None)
             lease_box["lease"] = lease_id
     log_start(model or f"agent:{args.agent}", len(prompt), run_id, agent=args.agent)
     before_porcelain = _porcelain_or_none(Path(args.directory))
+    before_control_digests = None
+    _digest_root = _load_sibling("worktree").repo_root(Path(args.directory))
+    if _digest_root is not None and before_porcelain:
+        with contextlib.suppress(Exception):
+            before_control_digests = _load_sibling("control_paths").content_digests(
+                _digest_root,
+                _load_sibling("control_paths").violations(before_porcelain),
+            )
 
     result: dict[str, Any] = {}
     used_model = model
@@ -1723,7 +1745,9 @@ def _run(argv: list[str] | None = None, lease_box: dict[str, int] | None = None)
         before_exc=before_exc,
     )
     if not args.allow_control_paths:
-        _control = _new_control_violations(args.directory, before_porcelain or "")
+        _control = _new_control_violations(
+            args.directory, before_porcelain or "", before_control_digests
+        )
         if _control:
             _stderr(
                 "[control-path] worker changed harness control paths: "

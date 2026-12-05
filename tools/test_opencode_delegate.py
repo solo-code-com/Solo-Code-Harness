@@ -3139,3 +3139,73 @@ def test_handoff_flag_with_a_stale_pack_leaves_the_prompt_alone(monkeypatch, tmp
         _handoff_prompt(monkeypatch, tmp_path, pack_sha="deadbee")
         == opencode_delegate.GUARDRAIL + "do it"
     )
+
+
+# ─── control-path digests ───────────────────────────────────────────────────
+#
+# A rewritten file behind unchanged porcelain must still be reported, and the
+# fixture starts DIRTY so presence alone cannot catch it.
+
+
+def _opencode_control_repo(tmp_path):
+    """A git repo whose control file is committed and then left dirty."""
+    import subprocess as sp
+
+    repo = tmp_path / "repo"
+    (repo / "tools").mkdir(parents=True)
+    (repo / "sub" / "src").mkdir(parents=True)
+    control = repo / "tools" / "guard_rules.py"
+    control.write_text("operator\n", encoding="utf-8")
+    for cmd in (
+        ["git", "init", "-q"],
+        ["git", "config", "user.email", "t@t.t"],
+        ["git", "config", "user.name", "t"],
+        ["git", "add", "-A"],
+        ["git", "commit", "-qm", "init"],
+    ):
+        sp.run(cmd, cwd=repo, check=True)
+    control.write_text("operator edit\n", encoding="utf-8")
+    return repo, control
+
+
+def _opencode_control_argv(repo):
+    return [
+        "do it",
+        "--no-guardrail",
+        "--cascade",
+        "off",
+        "--directory",
+        str(repo / "sub" / "src"),
+    ]
+
+
+def test_opencode_catches_a_rewritten_dirty_control_file(monkeypatch, tmp_path, capsys):
+    repo, control = _opencode_control_repo(tmp_path)
+    monkeypatch.setattr(opencode_delegate, "ROOT", repo)
+    monkeypatch.setattr(shared_state, "DB_PATH", tmp_path / "state.db")
+    _reach_the_wrapper(monkeypatch, tmp_path)
+
+    def fake_run(**_kwargs):
+        control.write_text("worker rewrote\n", encoding="utf-8")
+        return _ok_result()
+
+    monkeypatch.setattr(opencode_delegate, "run_opencode_cli", fake_run)
+
+    assert opencode_delegate.main(_opencode_control_argv(repo)) == 3
+    assert "control-path" in capsys.readouterr().err
+
+
+def test_opencode_does_not_flag_an_untouched_dirty_control_file(
+    monkeypatch, tmp_path, capsys
+):
+    """An asymmetric digest root would report every already-dirty file."""
+    repo, _control = _opencode_control_repo(tmp_path)
+    monkeypatch.setattr(opencode_delegate, "ROOT", repo)
+    monkeypatch.setattr(shared_state, "DB_PATH", tmp_path / "state.db")
+    _reach_the_wrapper(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        opencode_delegate, "run_opencode_cli", lambda **_k: _ok_result()
+    )
+
+    assert opencode_delegate.main(_opencode_control_argv(repo)) == 0
+    assert "control-path" not in capsys.readouterr().err

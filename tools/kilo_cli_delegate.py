@@ -751,6 +751,17 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
     before_porcelain = _git_porcelain(args.directory)
+    # `git status --porcelain` is root-relative, so a subdirectory target must read its
+    # digests from the git top level. Captured BEFORE the run: a digest taken afterwards
+    # already holds the worker's bytes and can never show the change. Only a dirty control
+    # path needs a root at all, so a clean tree costs no extra `git rev-parse`.
+    before_control: dict[str, str | None] | None = None
+    _dirty = control_paths.violations(before_porcelain or "")
+    if _dirty:
+        with contextlib.suppress(Exception):
+            _root = worktree.repo_root(Path(args.directory))
+            if _root is not None:
+                before_control = control_paths.content_digests(_root, _dirty)
     before_state = None
     if not args.allow_control_paths:
         try:
@@ -851,7 +862,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.allow_control_paths:
         violations = control_paths.new_violations(
-            before_porcelain or "", _git_porcelain(args.directory) or ""
+            before_porcelain or "",
+            _git_porcelain(args.directory) or "",
+            before_digests=before_control,
+            root=(
+                worktree.repo_root(Path(args.directory))
+                if before_control is not None
+                else None
+            ),
         )
         if violations:
             _stderr(
