@@ -27,9 +27,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import io
 import shutil
 import subprocess
 import sys
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -45,7 +47,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools import generate_harness  # noqa: E402
-from tools.harness_fingerprint import content_fingerprint  # noqa: E402
+from tools.harness_fingerprint import (  # noqa: E402
+    canonical_bytes,
+    content_fingerprint,
+    lock_shared_paths,
+    lock_value,
+    optional_fingerprint,
+)
 from tools.mirror_manifest import GENERATED_MIRROR_IGNORES  # noqa: E402
 
 # Public name kept: callers and tests already use this one.
@@ -2205,6 +2213,110 @@ def _looks_like_path(value: str) -> bool:
     return bool(Path(value).exists())
 
 
+AUDIT_CATEGORIES = ("MISSING", "DIVERGED", "RETIRED", "MISSING_RULES", "LOCK_DRIFT")
+
+
+def _would_be_retired(target_path: Path, dirs: list[str]) -> list[str]:
+    """The cleanup's own dry-run verdict, so audit and deploy cannot disagree."""
+    buffer = io.StringIO()
+    with redirect_stdout(buffer):
+        _cleanup_stale_files(target_path, dirs, dry_run=True)
+    return [
+        line.split("Would remove:", 1)[1].strip()
+        for line in buffer.getvalue().splitlines()
+        if "Would remove:" in line
+    ]
+
+
+def _print_audit(findings: dict[str, list[str]], preserved: list[str]) -> int:
+    """Print every non-empty category, then a verdict. Returns the exit code."""
+    failed = sum(len(items) for items in findings.values())
+    print(f"Audit: {len(preserved)} project-owned path(s) preserved")
+    for name in AUDIT_CATEGORIES:
+        items = findings[name]
+        if not items:
+            continue
+        print(f"  [{name}] {len(items)}")
+        for item in items:
+            print(f"    - {item}")
+    if failed:
+        print(f"[FAIL] {failed} finding(s)")
+        return 1
+    print("[OK] Target matches this harness")
+    return 0
+
+
+def audit_target(target_path: Path, dirs: list[str]) -> int:
+    """Report drift between a deployed target and this harness. Writes nothing.
+
+    Five categories, because each one needs a different action: a MISSING file was never
+    shipped, a DIVERGED one is a harness file the project edited and the next deploy
+    overwrites, a RETIRED one is a leftover the next deploy removes, MISSING_RULES means
+    the merged .gitignore lost a harness rule, and LOCK_DRIFT means the lock no longer
+    describes the tree. A project-owned path is reported as preserved, never as drift.
+    """
+    findings: dict[str, list[str]] = {name: [] for name in AUDIT_CATEGORIES}
+    preserved: list[str] = []
+
+    lock_path = target_path / ".harness.lock"
+    if not lock_path.is_file():
+        findings["MISSING"].append(".harness.lock")
+        return _print_audit(findings, preserved)
+
+    text = lock_path.read_text(encoding="utf-8", errors="replace")
+    declared = lock_shared_paths(text) or []
+    if not declared:
+        findings["LOCK_DRIFT"].append("[shared_files] declares no harness file")
+
+    for rel in declared:
+        dst = target_path / rel
+        if not dst.is_file():
+            findings["MISSING"].append(rel)
+            continue
+        if (
+            _is_project_owned(Path(rel))
+            or rel in PROJECT_OWNED_ROOT_FILES
+            or rel in MERGE_ROOT_FILES
+        ):
+            preserved.append(rel)
+            continue
+        src = ROOT / rel
+        if not src.is_file():
+            continue
+        try:
+            same = canonical_bytes(src) == canonical_bytes(dst)
+        except OSError:
+            same = False
+        if not same:
+            findings["DIVERGED"].append(rel)
+
+    recorded = lock_value(text, "harness", "content_fingerprint")
+    current = optional_fingerprint(declared, target_path)
+    if current is None:
+        findings["LOCK_DRIFT"].append("a declared path is missing or unreadable")
+    elif current != recorded:
+        findings["LOCK_DRIFT"].append(f"{recorded} != {current}")
+
+    gitignore = target_path / ".gitignore"
+    if gitignore.is_file():
+        gi_text = gitignore.read_text(encoding="utf-8", errors="replace")
+        rules = {line.strip() for line in gi_text.splitlines()}
+        for retired in sorted(RETIRED_GITIGNORE_LINES):
+            if retired in rules:
+                findings["RETIRED"].append(f".gitignore rule: {retired}")
+    merge = _merge_list_file(
+        ROOT / ".gitignore", gitignore, dry_run=True, base=target_path
+    )
+    if "[NEW]" in merge or "would append" in merge:
+        findings["MISSING_RULES"].append(merge.strip())
+
+    # Cleanup never runs against the source checkout, so its retired-engine leftovers
+    # there are dev artifacts, not drift. A deployed target is the case cleanup owns.
+    if lock_value(text, "harness", "mode") != "root":
+        findings["RETIRED"].extend(_would_be_retired(target_path, dirs))
+    return _print_audit(findings, preserved)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """The CLI surface, separate from main() so tests can inspect it."""
     parser = argparse.ArgumentParser(
@@ -2266,6 +2378,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Ship a minimal governance gate instead of the full harness.",
     )
+    parser.add_argument(
+        "--audit-only",
+        action="store_true",
+        help="Report drift between a deployed target and this harness without "
+        "writing anything. Exits 1 when a harness file is missing, diverged or "
+        "retired, a .gitignore rule is missing, or .harness.lock is stale.",
+    )
     return parser
 
 
@@ -2276,6 +2395,13 @@ def main() -> int:
     if args.root_lock:
         _generate_harness_lock(ROOT, dry_run=args.dry_run, root_mode=True)
         return 0
+
+    # ── Audit mode: report drift, write nothing ──────────────────
+    if args.audit_only:
+        if not positional:
+            print("[ERROR] --audit-only needs a target path.")
+            return 2
+        return audit_target(Path(positional[-1]).resolve(), DIRS_ALL)
 
     # ── Interactive mode (no args) ───────────────────────────────
     if not positional:

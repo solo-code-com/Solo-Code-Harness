@@ -1344,3 +1344,124 @@ def test_a_project_plan_in_a_shipped_directory_survives_cleanup(tmp_path):
 
     assert (proj / ".kilo" / "plans" / "my-plan.md").exists()
     assert removed == 0
+
+
+# ─── --audit-only ───────────────────────────────────────────────────────────
+
+
+def _audit_fixture(tmp_path, monkeypatch):
+    """A one-file harness root and a target that matches it byte for byte."""
+    root = tmp_path / "harness"
+    _write(root / ".kilo" / "agents" / "a.md", "harness\n")
+    _write(root / ".gitignore", "# harness rules\n")
+    monkeypatch.setattr(deploy, "ROOT", root)
+    target = tmp_path / "target"
+    _write(target / ".kilo" / "agents" / "a.md", "harness\n")
+    _write(target / ".gitignore", "# project rules\n")
+    return root, target
+
+
+def _write_lock(target: Path, declared: list[str], mode: str = "target") -> None:
+    fingerprint = deploy.harness_content_fingerprint(declared, target)
+    paths = "".join(f'    "{p}",\n' for p in declared)
+    _write(
+        target / ".harness.lock",
+        "[harness]\n"
+        f'mode = "{mode}"\n'
+        f'content_fingerprint = "{fingerprint}"\n'
+        "\n[shared_files]\n"
+        "paths = [\n" + paths + "]\n",
+    )
+
+
+def test_audit_passes_a_matching_target(tmp_path, monkeypatch, capsys):
+    _root, target = _audit_fixture(tmp_path, monkeypatch)
+    _write_lock(target, [".kilo/agents/a.md"])
+
+    assert deploy.audit_target(target, deploy.DIRS_ALL) == 0
+    assert "[OK]" in capsys.readouterr().out
+
+
+def test_audit_reports_a_diverged_file(tmp_path, monkeypatch, capsys):
+    _root, target = _audit_fixture(tmp_path, monkeypatch)
+    _write_lock(target, [".kilo/agents/a.md"])
+    _write(target / ".kilo" / "agents" / "a.md", "edited\n")
+
+    assert deploy.audit_target(target, deploy.DIRS_ALL) == 1
+    assert "DIVERGED" in capsys.readouterr().out
+
+
+def test_audit_reports_a_missing_file(tmp_path, monkeypatch, capsys):
+    _root, target = _audit_fixture(tmp_path, monkeypatch)
+    _write_lock(target, [".kilo/agents/a.md"])
+    (target / ".kilo" / "agents" / "a.md").unlink()
+
+    assert deploy.audit_target(target, deploy.DIRS_ALL) == 1
+    assert "MISSING" in capsys.readouterr().out
+
+
+def test_audit_reports_a_retired_file_without_deleting_it(
+    tmp_path, monkeypatch, capsys
+):
+    _root, target = _audit_fixture(tmp_path, monkeypatch)
+    _write_lock(target, [".kilo/agents/a.md"])
+    stale = target / ".kilo" / "agents" / "removed.md"
+    _write(stale, "old\n")
+
+    assert deploy.audit_target(target, deploy.DIRS_ALL) == 1
+    out = capsys.readouterr().out
+    assert "RETIRED" in out
+    assert "removed.md" in out
+    assert stale.exists(), "audit must not delete"
+
+
+def test_audit_reports_a_missing_gitignore_rule(tmp_path, monkeypatch, capsys):
+    root, target = _audit_fixture(tmp_path, monkeypatch)
+    _write(root / ".gitignore", ".env\n")
+    _write_lock(target, [".kilo/agents/a.md"])
+
+    assert deploy.audit_target(target, deploy.DIRS_ALL) == 1
+    assert "MISSING_RULES" in capsys.readouterr().out
+
+
+def test_audit_reports_a_stale_lock_fingerprint(tmp_path, monkeypatch, capsys):
+    _root, target = _audit_fixture(tmp_path, monkeypatch)
+    _write_lock(target, [".kilo/agents/a.md"])
+    lock = target / ".harness.lock"
+    recorded = deploy.harness_content_fingerprint([".kilo/agents/a.md"], target)
+    _write(
+        lock,
+        lock.read_text(encoding="utf-8").replace(recorded, "sha256:" + "0" * 64),
+    )
+
+    assert deploy.audit_target(target, deploy.DIRS_ALL) == 1
+    assert "LOCK_DRIFT" in capsys.readouterr().out
+
+
+def test_audit_reports_a_missing_lock(tmp_path):
+    target = tmp_path / "target"
+    target.mkdir()
+
+    assert deploy.audit_target(target, deploy.DIRS_ALL) == 1
+
+
+def test_audit_preserves_a_project_owned_root_file(tmp_path, monkeypatch, capsys):
+    root, target = _audit_fixture(tmp_path, monkeypatch)
+    _write(root / "pyproject.toml", '[project]\nname = "harness"\n')
+    _write(target / "pyproject.toml", '[project]\nname = "theirs"\n')
+    _write_lock(target, [".kilo/agents/a.md", "pyproject.toml"])
+
+    assert deploy.audit_target(target, deploy.DIRS_ALL) == 0
+    assert "project-owned path(s) preserved" in capsys.readouterr().out
+
+
+def test_audit_ignores_retired_leftovers_in_a_source_checkout(
+    tmp_path, monkeypatch, capsys
+):
+    """Cleanup never runs against the source checkout, so leftovers there are not drift."""
+    _root, target = _audit_fixture(tmp_path, monkeypatch)
+    _write_lock(target, [".kilo/agents/a.md"], mode="root")
+    _write(target / ".claude" / "settings.local.json", "{}\n")
+
+    assert deploy.audit_target(target, deploy.DIRS_ALL) == 0
+    assert "[RETIRED]" not in capsys.readouterr().out
