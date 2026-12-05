@@ -468,6 +468,25 @@ def schema_validation_check(project_path: Path) -> dict | None:
     )
 
 
+def model_catalog_check(project_path: Path) -> dict | None:
+    """Check that every declared model role resolves to a declared catalog id.
+
+    Offline on purpose: the provider-listing half of `check_model_catalog.py` needs a key
+    and a live endpoint, and CI has neither, but the roles block is static config - a role
+    pointing at an id no catalog declares is drift whether or not the network is up. So
+    this runs `--offline` and stays fast and key-free.
+    """
+    gate = project_path / "tools" / "check_model_catalog.py"
+    if not gate.exists():
+        print_warning("check_model_catalog.py not found, skipping Model Catalog")
+        return None
+    return run_check(
+        "Model Catalog",
+        [sys.executable, str(gate), "--offline"],
+        timeout=60,
+    )
+
+
 def stdlib_only_check(project_path: Path) -> dict | None:
     """Run the SPEC section 4 gate: every harness script must be stdlib-only.
 
@@ -601,6 +620,11 @@ def main():
     stdlib_result = stdlib_only_check(project_path)
     if stdlib_result is not None:
         results.append(stdlib_result)
+
+    # Model Catalog — every declared model role must resolve offline
+    catalog_result = model_catalog_check(project_path)
+    if catalog_result is not None:
+        results.append(catalog_result)
 
     # Harness eval
     eval_script = project_path / ".github" / "scripts" / "eval_harness.py"

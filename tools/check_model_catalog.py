@@ -208,6 +208,12 @@ def main(argv: list[str] | None = None) -> int:
         description="Check model catalogs against the providers"
     )
     parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="skip every provider request and check only what the config declares "
+        "(role ids against the catalogs); no key or network needed",
+    )
     parser.add_argument("--timeout", type=int, default=30)
     parser.add_argument(
         "--probe",
@@ -239,6 +245,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             print(json.dumps(rows, indent=1))
         return 1 if failed else 0
+
+    if args.offline:
+        # The roles block is static config: a role id that resolves nowhere is drift
+        # whether or not any provider answered, so this half needs no key and no socket.
+        issues = model_role_issues()
+        if args.json:
+            print(json.dumps({"unresolved": issues}, indent=1))
+        for issue in issues:
+            print(issue)
+        return 1 if issues else 0
 
     env_file.load_project_env()
     import os

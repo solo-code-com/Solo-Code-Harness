@@ -29,6 +29,7 @@ Usage:
 
 from __future__ import annotations
 
+import argparse
 import subprocess  # noqa: S404 - runs git ls-files only, fixed argv
 import sys
 from pathlib import Path
@@ -108,8 +109,12 @@ def find_findings(root: Path) -> list[str] | None:
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point: print findings and exit 1 when any are found."""
-    args = list(sys.argv[1:] if argv is None else argv)
-    root = Path(args[0]) if args else ROOT
+    parser = argparse.ArgumentParser(
+        description="check the text-hygiene rule over the tracked tree"
+    )
+    parser.add_argument("root", nargs="?", default=str(ROOT), help="repository root")
+    args = parser.parse_args(argv)
+    root = Path(args.root)
     findings = find_findings(root)
     if findings is None:
         print(

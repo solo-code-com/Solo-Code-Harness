@@ -16,6 +16,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import io
+import json
 import sys
 from pathlib import Path
 
@@ -31,6 +32,17 @@ _MISSING = "definitely-not-a-real-binary-xyz-12345"
 def _load_checklist():
     """Load checklist.py by path (it lives outside the tools/ package)."""
     spec = importlib.util.spec_from_file_location("checklist_under_test", CHECKLIST)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _catalog_module():
+    """Load tools/check_model_catalog.py by path (it lives in the tools package)."""
+    spec = importlib.util.spec_from_file_location(
+        "catalog_under_test", ROOT / "tools" / "check_model_catalog.py"
+    )
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -361,6 +373,7 @@ def test_checklist_runs_the_documented_gates() -> None:
         "coverage_ratchet_check",
         "schema_validation_check",
         "stdlib_only_check",
+        "model_catalog_check",
     } <= called
 
     # The inline gates pass their label to run_check as an argument, so the
@@ -764,3 +777,64 @@ def test_ruff_step_skips_a_target_with_no_harness_python(
         "skipped": True,
     }
     assert "skipping Ruff" in capsys.readouterr().out
+
+
+def test_model_catalog_check_skips_when_the_script_is_absent(tmp_path, monkeypatch):
+    """A target deployed before this gate existed has no script; SKIP, never fail."""
+    checklist = _load_checklist()
+    monkeypatch.setattr(
+        checklist, "run_check", lambda *a, **k: pytest.fail("must not run")
+    )
+
+    assert checklist.model_catalog_check(tmp_path) is None
+
+
+def test_model_catalog_check_runs_offline(tmp_path, monkeypatch):
+    """The gate must never reach the network: it passes --offline and nothing else."""
+    checklist = _load_checklist()
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "check_model_catalog.py").write_text("", encoding="utf-8")
+    seen: list[list[str]] = []
+    monkeypatch.setattr(
+        checklist, "run_check", lambda name, cmd, timeout=120: seen.append(cmd) or {}
+    )
+
+    checklist.model_catalog_check(tmp_path)
+
+    assert seen == [
+        [sys.executable, str(tools / "check_model_catalog.py"), "--offline"]
+    ]
+
+
+def test_model_catalog_offline_exits_one_on_an_unresolvable_role(
+    tmp_path, monkeypatch, capsys
+):
+    """Drives main(), not the helper: the exit code is what the gate reads.
+
+    An earlier version asserted `model_role_issues()` directly, so making `--offline`
+    always return 0 left it green - measured. The exit code is the contract.
+    """
+    catalog = _catalog_module()
+    config = tmp_path / "model-roles.json"
+    config.write_text(
+        json.dumps({"roles": {"ghost": "nobody/does-not-exist"}}), encoding="utf-8"
+    )
+    # `model_role_issues(path=MODEL_ROLES)` binds its default at definition time, so
+    # patching the module constant cannot reach it. Patch the function itself and keep
+    # the real implementation for the path under test.
+    real = catalog.model_role_issues
+    monkeypatch.setattr(catalog, "model_role_issues", lambda: real(config))
+
+    assert catalog.main(["--offline"]) == 1
+    assert "ghost" in capsys.readouterr().out
+
+
+def test_model_catalog_offline_passes_a_resolvable_role(tmp_path, monkeypatch):
+    catalog = _catalog_module()
+    good = sorted(catalog.role_catalog_ids())
+    assert good, "the catalogs must declare at least one id"
+    config = tmp_path / "model-roles.json"
+    config.write_text(json.dumps({"roles": {"main": good[0]}}), encoding="utf-8")
+
+    assert catalog.model_role_issues(config) == []

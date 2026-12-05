@@ -41,7 +41,12 @@ class RestoreError(RuntimeError):
 
 RESTORE_DIR = Path(".solocode") / "restore"
 DEFAULT_MAX_BYTES = 100 * 1024 * 1024
-MAX_RESTORE_SNAPSHOTS = 50
+# Each snapshot is a FULL copy of the tree: measured 10.8 MB and 1,077 files for this
+# repository, created every couple of minutes while a wrapper runs. 50 of them cost 542 MB,
+# which is pure disk on a machine that may see hundreds of runs. 10 still covers "undo the
+# last few delegations", which is what the cap exists for; HARNESS_RESTORE_KEEP raises it
+# for an operator who wants a longer history.
+MAX_RESTORE_SNAPSHOTS = 10
 _RUN_ID_PATTERN = re.compile(r"^restore-\d{8}-\d{6}-[0-9a-f]{6}$")
 
 LAST_PARTIAL_NOTE: str | None = None
