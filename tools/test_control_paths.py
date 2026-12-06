@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -80,17 +81,10 @@ def test_backslash_separator_is_normalised():
     assert control_paths.violations(" M ./tools\\x.py\n") == ["tools/x.py"]
 
 
-def test_upper_case_tools_is_not_a_control_path():
-    """Case folding is deliberately NOT applied, and that is a trade-off.
-
-    Folding would catch a worker that spelled the directory `Tools/`, but on
-    a case-sensitive filesystem `Tools/x` is a different directory that the
-    harness does not own, so folding would report a violation for a path the
-    repo legitimately tracks. A false positive breaks honest delegations,
-    while the missed spelling is unreachable through git, which always emits
-    the real on-disk name. The loss is accepted, not overlooked.
-    """
-    assert control_paths.violations(" M Tools/x.py\n") == []
+def test_upper_case_tools_matches_filesystem_case_rules():
+    """Windows paths are case-insensitive, while Unix paths preserve case."""
+    expected = ["Tools/x.py"] if os.name == "nt" else []
+    assert control_paths.violations(" M Tools/x.py\n") == expected
 
 
 # --- the escape and quote branches the ratchet found unexercised ------------

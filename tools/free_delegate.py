@@ -42,6 +42,61 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# ── Control path enforcement ────────────────────────────────────────────────────
+
+
+def _git_porcelain(directory: Path) -> str:
+    """`git status --porcelain` for the directory's git repo, or "".
+
+    Empty is silent on purpose: a directory without git metadata cannot be
+    judged this way, and a false failure would teach callers to bypass the gate.
+    """
+    try:
+        proc = subprocess.run(  # noqa: S603 -- fixed argv, no shell
+            ["git", "-C", str(directory), "status", "--porcelain"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout
+
+
+def _control_violations(directory: Path) -> list[str]:
+    """Control paths changed in the directory."""
+    try:
+        import control_paths
+    except ImportError:  # pragma: no cover - script-dir import path
+        from tools import control_paths  # type: ignore[no-redef]
+    porcelain = _git_porcelain(directory)
+    return control_paths.violations(porcelain)
+
+
+def _new_control_violations(
+    directory: Path,
+    before: str,
+    before_digests: dict[str, str | None] | None = None,
+) -> list[str]:
+    """Control paths this run introduced, ignoring pre-existing dirt."""
+    try:
+        import control_paths
+    except ImportError:  # pragma: no cover - script-dir import path
+        from tools import control_paths  # type: ignore[no-redef]
+    porcelain = _git_porcelain(directory)
+    digest_root = _load_sibling("worktree").repo_root(directory)
+    return control_paths.new_violations(
+        before,
+        porcelain,
+        before_digests=before_digests,
+        root=digest_root,
+    )
+
+
 ZW = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff"), None)
 LOG = ROOT / ".solocode" / "free_arm" / "runs.jsonl"
 PROVIDER_EXIT_CODE = 3
@@ -520,6 +575,11 @@ def log_run(entry: dict) -> None:
 
 
 def delegate(args: argparse.Namespace) -> int:
+    try:
+        import control_paths
+    except ImportError:  # pragma: no cover - script-dir import path
+        from tools import control_paths  # type: ignore[no-redef]
+
     # The tier gate runs before anything is read or spawned, so a refusal costs
     # nothing and puts no brief on the wire.
     refusal = tier_guard(args.directory, allow_client_data=args.allow_client_data)
@@ -531,6 +591,27 @@ def delegate(args: argparse.Namespace) -> int:
         _stderr(
             "free_delegate: --allow-client-data given; tier gate bypassed for this run"
         )
+
+    # ── Control path enforcement preparation (before run) ───────────────────────
+    # Capture git status and control file digests BEFORE spawning the worker.
+    # A control path that existed before the run (dirty) but wasn't modified
+    # must not fail; only new or changed control files are violations.
+    before_porcelain = ""
+    before_control_digests: dict[str, str | None] | None = None
+    protected_state = _load_sibling("protected_state")
+    before_protected_state = None
+    with contextlib.suppress(Exception):
+        before_protected_state = protected_state.fingerprint(ROOT)
+    if not args.allow_control_paths:
+        _dirty = _control_violations(Path(args.directory))
+        if _dirty:
+            with contextlib.suppress(Exception):
+                digest_root = _load_sibling("worktree").repo_root(Path(args.directory))
+                if digest_root is not None:
+                    before_control_digests = control_paths.content_digests(
+                        digest_root, _dirty
+                    )
+        before_porcelain = _git_porcelain(Path(args.directory))
     start = Path.cwd()
     env_file = find_env_file(start)
     if env_file is None:
@@ -781,6 +862,36 @@ def delegate(args: argparse.Namespace) -> int:
             return SCOPE_EXIT_CODE
         if outside:
             _stderr(f"scope: {scope_note}")
+
+        # ── Control path enforcement (after run) ──────────────────────────────────
+        # Check if the worker modified any control paths (harness files like
+        # .kilo/, tools/, AGENTS.md, etc.). This runs after scope checks so a
+        # control path modification outside --directory is still caught.
+        if not args.allow_control_paths:
+            control = _new_control_violations(
+                directory, before_porcelain, before_control_digests
+            )
+            if control:
+                _stderr(
+                    "[control-path] worker changed harness control paths: "
+                    + ", ".join(control)
+                )
+                return 3
+            if before_protected_state is None:
+                _stderr(
+                    "[control-path] could not fingerprint protected state before the run"
+                )
+                return 3
+            protected_violations = protected_state.new_violations(
+                before_protected_state,
+                protected_state.fingerprint(ROOT),
+            )
+            if protected_violations:
+                _stderr(
+                    "[control-path] worker changed protected state: "
+                    + ", ".join(protected_violations)
+                )
+                return 3
         if rc == 0 and write and before is not None and after is not None:
             changed = _load_sibling("workspace_snapshot").changed_workspace_paths(
                 before, after
@@ -870,6 +981,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-client-data",
         action="store_true",
         help="Permit sending a tier=client project's code to FreeModel (operator approval)",
+    )
+    parser.add_argument(
+        "--allow-control-paths",
+        action="store_true",
+        help="Permit modifying harness control paths (harness maintenance only)",
     )
     parser.add_argument(
         "--json", action="store_true", help="Print a JSON envelope instead of raw text"

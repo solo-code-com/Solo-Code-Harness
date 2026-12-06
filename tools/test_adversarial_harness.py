@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -815,10 +816,8 @@ def test_b2_rename_out_of_control_path_reports_source():
 def test_b3_reports_normalized_control_path():
     for line in (r" M ./tools/deploy.py", r" M tools\deploy.py"):
         assert control_paths.violations(line) == ["tools/deploy.py"]
-    # A directory genuinely named `Tools` is not `tools` on a case-sensitive
-    # filesystem, so the comparison stays case-sensitive: folding case would
-    # report a violation on a project that never touched the harness.
-    assert control_paths.violations(" M Tools/deploy.py") == []
+    expected = ["Tools/deploy.py"] if os.name == "nt" else []
+    assert control_paths.violations(" M Tools/deploy.py") == expected
 
 
 def test_b4_quoted_path_holding_a_space_reports_it():

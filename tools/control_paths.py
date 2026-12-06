@@ -15,6 +15,7 @@ repository.
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 
 #: A path listed here is only visible through `git status`, so an entry that git
@@ -30,6 +31,8 @@ CONTROL_PATHS: tuple[str, ...] = (
     ".kilo/hooks/",
     ".claude/hooks/",
     ".opencode/",
+    ".gemini/",
+    ".agents/",
     "opencode.json",
     ".solocode/",
     "AGENTS.md",
@@ -194,17 +197,24 @@ def _normalise(path: str) -> str:
 
 
 def _is_control_path(path: str) -> bool:
-    # Case-SENSITIVE on purpose, and this is the only place that decides. On a
-    # case-sensitive filesystem a directory genuinely named `Tools` is not
-    # `tools`, so folding case here would report a violation on a project that
-    # never touched the harness. A false positive costs every run of that
-    # project; a false negative is a shape git cannot report as `tools/` anyway.
+    """Whether a normalised path matches any CONTROL_PATHS entry.
+
+    On Windows (os.name == "nt"), comparison is case-insensitive because git
+    porcelain reports paths with whatever case the filesystem returns. This
+    matches the case-insensitive behavior in tools/gov_gate.py.
+
+    On case-sensitive filesystems, `Tools/` is not `tools/` and should not
+    trigger a control-path violation.
+    """
     candidate = _normalise(path)
+    if os.name == "nt":
+        candidate = candidate.casefold()
     for entry in CONTROL_PATHS:
+        comparable = entry.casefold() if os.name == "nt" else entry
         if entry.endswith("/"):
-            if candidate.startswith(entry):
+            if candidate.startswith(comparable):
                 return True
-        elif candidate == entry:
+        elif candidate == comparable:
             return True
     return False
 

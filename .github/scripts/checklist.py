@@ -626,6 +626,12 @@ def main():
     if catalog_result is not None:
         results.append(catalog_result)
 
+    # Text Hygiene — LF endings, no trailing space, final newline
+    results.append(text_hygiene_check(project_path))
+
+    # Bypass Claims — documented escape hatches must be read by code
+    results.append(bypass_claims_check(project_path))
+
     # Harness eval
     eval_script = project_path / ".github" / "scripts" / "eval_harness.py"
     if eval_script.exists():
@@ -715,6 +721,38 @@ def main():
 
     all_passed = print_summary(results)
     sys.exit(0 if all_passed else 1)
+
+
+def text_hygiene_check(project_path: Path) -> dict:
+    """Run the text-hygiene gate: LF endings, no trailing space, final newline.
+
+    Missing script is a legitimate SKIP (a deployed target may not carry it).
+    """
+    gate = project_path / "tools" / "check_text_hygiene.py"
+    if not gate.exists():
+        print_warning("check_text_hygiene.py not found, skipping Text Hygiene")
+        return {"name": "Text Hygiene", "passed": True, "output": "", "skipped": True}
+    return run_check(
+        "Text Hygiene",
+        [sys.executable, str(gate), str(project_path)],
+        timeout=120,
+    )
+
+
+def bypass_claims_check(project_path: Path) -> dict:
+    """Run the bypass-claims gate: documented escape hatches must be read by code.
+
+    Missing script is a legitimate SKIP (a deployed target may not carry it).
+    """
+    gate = project_path / "tools" / "check_bypass_claims.py"
+    if not gate.exists():
+        print_warning("check_bypass_claims.py not found, skipping Bypass Claims")
+        return {"name": "Bypass Claims", "passed": True, "output": "", "skipped": True}
+    return run_check(
+        "Bypass Claims",
+        [sys.executable, str(gate), str(project_path)],
+        timeout=120,
+    )
 
 
 if __name__ == "__main__":
