@@ -25,6 +25,7 @@ def test_record_task_receipt_creates_json_and_md(tmp_path: Path):
         run_id="test1234",
         verifications=[{"command": "pytest", "exit_code": 0, "note": "30 passed"}],
         receipt_dir=receipt_dir,
+        root=tmp_path,
     )
 
     assert path.is_file()
@@ -115,6 +116,27 @@ def test_markdown_says_when_nothing_changed():
     )
 
     assert "*(No workspace files modified)*" in text
+
+
+def test_markdown_lists_modified_paths_and_diffstat():
+    changed_files = ["tools/task_receipt.py", "tools/test_task_receipt.py"]
+    diffstat = "2 files changed, 4 insertions(+), 1 deletion(-)"
+
+    text = task_receipt.format_receipt_markdown(
+        {
+            "run_id": "r2",
+            "status": "VERIFIED",
+            "task": "Cover the changed-files and diffstat branches",
+            "changed_files": changed_files,
+            "diffstat": diffstat,
+        }
+    )
+
+    assert "### Modified Paths:" in text
+    for changed_file in changed_files:
+        assert f"- `{changed_file}`" in text
+    assert "### Diffstat:" in text
+    assert diffstat in text
 
 
 def test_list_receipts_ignores_a_missing_dir_and_bad_json(tmp_path):
