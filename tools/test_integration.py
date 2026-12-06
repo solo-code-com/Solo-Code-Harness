@@ -26,13 +26,15 @@ FAIL = 0
 
 
 def check(label: str, condition: bool, detail: str = "") -> None:
+    """Count and report one check; raise AssertionError when it fails."""
     global PASS, FAIL
     if condition:
         PASS += 1
         print(f"  PASS  {label}")
-    else:
-        FAIL += 1
-        print(f"  FAIL  {label}  -- {detail}")
+        return
+    FAIL += 1
+    print(f"  FAIL  {label}  -- {detail}")
+    raise AssertionError(f"{label}  -- {detail}" if detail else label)
 
 
 def test_vscode_mcp() -> None:
@@ -75,8 +77,14 @@ def main() -> int:
     print(" Harness Integration Tests")
     print("=" * 60)
 
-    test_shared_state()
-    test_vscode_mcp()
+    # check() raises at the failing label, so each group runs on its own: one
+    # failure must not hide the other group or the summary below. The failure
+    # was already counted by check(), so the loop counts nothing itself.
+    for group in (test_shared_state, test_vscode_mcp):
+        try:
+            group()
+        except AssertionError:
+            continue
 
     print()
     print("=" * 60)
