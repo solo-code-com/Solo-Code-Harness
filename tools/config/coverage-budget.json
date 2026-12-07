@@ -39,6 +39,7 @@
       "tools/session_control.py": 95.89,
       "tools/session_registry.py": 84.38,
       "tools/shared_state.py": 70.37,
+      "tools/task_receipt.py": 100.0,
       "tools/test_agent_scope.py": 98.63,
       "tools/test_benchmark_executors.py": 91.18,
       "tools/test_boundary_audit.py": 100.0,

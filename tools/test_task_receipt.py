@@ -14,7 +14,16 @@ from tools import task_receipt
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_record_task_receipt_creates_json_and_md(tmp_path: Path):
+def _stub_git(monkeypatch) -> None:
+    """Keep a test off git entirely: no `status --porcelain`, no `diff --stat`."""
+    monkeypatch.setattr(
+        task_receipt, "_git_status_porcelain", lambda *args, **kwargs: []
+    )
+    monkeypatch.setattr(task_receipt, "_git_diff_stat", lambda *args, **kwargs: "")
+
+
+def test_record_task_receipt_creates_json_and_md(tmp_path: Path, monkeypatch):
+    _stub_git(monkeypatch)
     receipt_dir = tmp_path / "receipts"
     path = task_receipt.record_task_receipt(
         task="Add feature X",
@@ -46,12 +55,15 @@ def test_record_task_receipt_creates_json_and_md(tmp_path: Path):
     assert "`pytest` -> **PASS**" in md_text
 
 
-def test_list_receipts_reads_all(tmp_path: Path):
+def test_list_receipts_reads_all(tmp_path: Path, monkeypatch):
+    _stub_git(monkeypatch)
     receipt_dir = tmp_path / "receipts"
     task_receipt.record_task_receipt(
-        "task 1", "opencode", "m1", receipt_dir=receipt_dir
+        "task 1", "opencode", "m1", receipt_dir=receipt_dir, root=tmp_path
     )
-    task_receipt.record_task_receipt("task 2", "codex", "m2", receipt_dir=receipt_dir)
+    task_receipt.record_task_receipt(
+        "task 2", "codex", "m2", receipt_dir=receipt_dir, root=tmp_path
+    )
 
     receipts = task_receipt.list_receipts(receipt_dir)
     assert len(receipts) == 2
@@ -62,6 +74,10 @@ def test_list_receipts_reads_all(tmp_path: Path):
 def test_cli_record_and_show(tmp_path: Path, monkeypatch, capsys):
     receipt_dir = tmp_path / "receipts"
     monkeypatch.setattr(task_receipt, "DEFAULT_RECEIPT_DIR", receipt_dir)
+    # main() passes no root down to record_task_receipt, so stub the two git
+    # probes here too: this test is about the record/list/show round trip, not
+    # about whatever this checkout happens to have modified.
+    _stub_git(monkeypatch)
 
     # CLI record
     exit_code = task_receipt.main(
@@ -108,6 +124,24 @@ def test_git_helpers_return_empty_when_git_cannot_run(monkeypatch):
 
     assert task_receipt._git_diff_stat() == ""
     assert task_receipt._git_status_porcelain() == []
+
+
+def test_git_helpers_parse_a_successful_run(monkeypatch):
+    """A successful run is parsed from stdout; the diffstat loses its newline."""
+
+    class _CleanRun:
+        returncode = 0
+        stdout = " M tools/task_receipt.py\n\n?? tools/new.py\n"
+
+    monkeypatch.setattr(
+        task_receipt.subprocess, "run", lambda *args, **kwargs: _CleanRun()
+    )
+
+    assert task_receipt._git_status_porcelain() == [
+        "M tools/task_receipt.py",
+        "?? tools/new.py",
+    ]
+    assert task_receipt._git_diff_stat() == "M tools/task_receipt.py\n\n?? tools/new.py"
 
 
 def test_markdown_says_when_nothing_changed():
