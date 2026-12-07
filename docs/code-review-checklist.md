@@ -60,7 +60,7 @@ Systematic checklist for thorough code reviews. Mark items with `[x]` as you ver
 - [ ] Error paths tested (invalid input, network failures)
 
 **Test Quality**
-- [ ] Tests are deterministic (no random data, no time dependencies)
+- [ ] Tests are deterministic (no random data, no time dependencies, no dependence on the real working tree's git state)
 - [ ] Self-test mode available for framework validation
 - [ ] pytest integration (pytest-compatible test discovery)
 - [ ] Test fixtures isolated (temp directories, mock external services)
