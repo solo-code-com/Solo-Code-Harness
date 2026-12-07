@@ -37,18 +37,30 @@ def _gate(gate_id, code=0, sleep=0.0, files=None, skip=None, output=""):
 
 
 def test_gates_run_concurrently(capsys):
-    gates = [_gate("a", sleep=0.3), _gate("b", sleep=0.3), _gate("c", sleep=0.3)]
+    windows: list[tuple[float, float]] = []
 
-    started = time.monotonic()
+    def recording(gate_id):
+        def runner(names):
+            started = time.monotonic()
+            time.sleep(0.3)
+            windows.append((started, time.monotonic()))
+            return 0, ""
+
+        return hook_runner.Gate(gate_id, runner, None, None)
+
+    gates = [recording(gate_id) for gate_id in ("a", "b", "c")]
+
     code = hook_runner.main(
         ["--jobs", "3"], gates=gates, root=ROOT, snapshot=lambda: ""
     )
-    elapsed = time.monotonic() - started
     out = capsys.readouterr().out
 
     assert code == 0
     assert out.count("PASS") == 3
-    assert elapsed < 0.6
+    assert len(windows) == 3
+    # Every gate must start before any gate finishes. Overlap is the property
+    # this test pins; a wall-clock bound flakes on a loaded runner.
+    assert max(start for start, _ in windows) < min(end for _, end in windows)
 
 
 def test_a_failing_gate_fails_the_run(capsys):
