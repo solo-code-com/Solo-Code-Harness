@@ -36,7 +36,7 @@ dev = ["pytest>=8.0", "pytest-cov>=5", "ruff>=0.6"]
 
 [tool.hatch.version]
 source = "vcs"
-fallback-version = "4.3.1"
+fallback-version = "4.3.2"
 
 [tool.hatch.build.hooks.vcs]
 version-file = "tools/_version.py"

@@ -5,7 +5,7 @@
 > Kilo Code, OpenCode and the Antigravity IDE. The point is not to run a program. The point is that
 > an agent working in your repo cannot quietly do the wrong thing.
 
-Version `4.3.1` ships as `solo-code-harness` (`pyproject.toml`). The specification keeps its own
+Version `4.3.2` ships as `solo-code-harness` (`pyproject.toml`). The specification keeps its own
 document version (`SPEC.md`, currently `4.4.0`) — two axes, not drift.
 
 ---

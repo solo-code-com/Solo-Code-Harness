@@ -7,7 +7,7 @@
 > Lịch sử quyết định chi tiết: `.kilo/memory/MEMORY.md` → "Decisions"
 > (bản gần) + `.kilo/memory/decisions-archive.md` (bản cũ đã nén) + `git log`.
 > Version của SPEC.md là version tài liệu, độc lập với `.harness.lock`'s
-> `[harness] version` (engine-generation version, hiện `4.3.1`) — hai con
+> `[harness] version` (engine-generation version, hiện `4.3.2`) — hai con
 > số không bắt buộc phải khớp nhau.
 
 ## 0. Bản chất & phạm vi [HARD]
