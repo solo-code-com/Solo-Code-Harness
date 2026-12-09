@@ -184,6 +184,24 @@ def test_report_ok_reflects_the_summary_flag(tmp_path):
     assert runtime_probe.report_ok(None) is False
 
 
+def test_gate_mode_defaults_to_advisory(tmp_path):
+    assert runtime_probe.gate_mode(tmp_path) == "advisory"
+
+
+def test_gate_mode_enforce(tmp_path):
+    path = tmp_path / "tools" / "config" / "runtime-gate.json"
+    path.parent.mkdir(parents=True)
+    path.write_text('{"schema": 1, "mode": "enforce"}', encoding="utf-8")
+    assert runtime_probe.gate_mode(tmp_path) == "enforce"
+
+
+def test_gate_mode_malformed_is_advisory(tmp_path):
+    path = tmp_path / "tools" / "config" / "runtime-gate.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("{not json", encoding="utf-8")
+    assert runtime_probe.gate_mode(tmp_path) == "advisory"
+
+
 def test_check_returns_one_when_no_report_exists(tmp_path, monkeypatch):
     monkeypatch.setattr(
         runtime_probe, "current_index_tree", lambda *a, **k: "fixed1234"

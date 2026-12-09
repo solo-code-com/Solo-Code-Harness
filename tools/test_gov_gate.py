@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from tools import gov_gate
+from tools import gov_gate, runtime_probe
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -366,6 +366,67 @@ def test_status_deep_reports_the_real_verdict(
     assert code == 0
     receipt = payload["details"]["receipt"]
     assert set(receipt) == {"required", "exit_code", "tree_hash"}
+
+
+# --- runtime evidence block --------------------------------------------------
+
+
+def test_runtime_block_none_without_feature_map(tmp_path: Path) -> None:
+    assert gov_gate._runtime_block(tmp_path) is None
+
+
+def test_runtime_block_none_in_advisory_mode(tmp_path: Path) -> None:
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "contracts" / "feature-map.json").write_text("{}", encoding="utf-8")
+    assert gov_gate._runtime_block(tmp_path) is None
+
+
+def test_runtime_block_enforce_without_report_is_code_5(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "contracts" / "feature-map.json").write_text("{}", encoding="utf-8")
+    cfg = tmp_path / "tools" / "config" / "runtime-gate.json"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text('{"mode": "enforce"}', encoding="utf-8")
+    monkeypatch.setattr(runtime_probe, "current_index_tree", lambda *a, **k: "abc123")
+    blocked = gov_gate._runtime_block(tmp_path)
+    assert blocked is not None and blocked["code"] == 5
+
+
+def test_runtime_block_enforce_with_report_is_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "contracts" / "feature-map.json").write_text("{}", encoding="utf-8")
+    cfg = tmp_path / "tools" / "config" / "runtime-gate.json"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text('{"mode": "enforce"}', encoding="utf-8")
+    report_dir = tmp_path / ".solocode" / "runtime"
+    report_dir.mkdir(parents=True)
+    (report_dir / "abc123.json").write_text(
+        '{"schema": 1, "index_tree": "abc123", "summary": {"ok": true}}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(runtime_probe, "current_index_tree", lambda *a, **k: "abc123")
+    assert gov_gate._runtime_block(tmp_path) is None
+
+
+def test_runtime_block_enforce_unreadable_index_is_code_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "contracts" / "feature-map.json").write_text("{}", encoding="utf-8")
+    cfg = tmp_path / "tools" / "config" / "runtime-gate.json"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text('{"mode": "enforce"}', encoding="utf-8")
+
+    def _boom(*a, **k):
+        raise RuntimeError("no git")
+
+    monkeypatch.setattr(runtime_probe, "current_index_tree", _boom)
+    blocked = gov_gate._runtime_block(tmp_path)
+    assert blocked is not None and blocked["code"] == 2
 
 
 # --- envelope contract -------------------------------------------------------

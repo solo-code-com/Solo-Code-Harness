@@ -38,6 +38,10 @@ SCHEMA_VERSION = 1
 #: it without limit while still leaving recent trees available to the gate.
 MAX_RUNTIME_REPORTS = 30
 
+#: Where a project opts into a blocking gate. Advisory is the default everywhere
+#: else, so this file is the only switch that changes behaviour.
+GATE_CONFIG = Path("tools") / "config" / "runtime-gate.json"
+
 #: A probe that runs longer than this is hung, not merely slow.
 PROBE_TIMEOUT = 60
 
@@ -366,6 +370,23 @@ def report_ok(report: dict[str, object] | None) -> bool:
         return False
     summary = report.get("summary")
     return isinstance(summary, dict) and summary.get("ok") is True
+
+
+def gate_mode(root: Path = ROOT) -> str:
+    """Return 'enforce' or 'advisory' from tools/config/runtime-gate.json.
+
+    Missing, unreadable or malformed config is advisory: the default must be the
+    non-blocking one, because this gate ships advisory first. A caller that wants
+    a hard gate opts in with {"mode": "enforce"}.
+    """
+    path = Path(root) / GATE_CONFIG
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return "advisory"
+    if isinstance(payload, dict) and payload.get("mode") == "enforce":
+        return "enforce"
+    return "advisory"
 
 
 def _print_summary(report: dict[str, object]) -> None:

@@ -335,6 +335,7 @@ GOVERNANCE_PROFILE_FILES: tuple[str, ...] = (
     "tools/review_pack.py",
     "tools/review_check.py",
     "tools/review_receipt.py",
+    "tools/runtime_probe.py",
     "tools/config/review-policy.json",
     "tools/config/historical-docs.txt",
     "tools/validate_schemas.py",
