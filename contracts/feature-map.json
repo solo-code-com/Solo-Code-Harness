@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "description": "Maps a governed code module to the executable probes that prove its behaviour at runtime. Read by tools/runtime_probe.py.",
+  "features": {
+    "tier-gate": {
+      "module": "tools/tier_gate.py",
+      "risk": "high",
+      "probes": [
+        {
+          "id": "tier-missing-marker-is-client",
+          "command": ["@python", "-c", "import sys,tempfile,pathlib;sys.path.insert(0,'.');from tools.tier_gate import resolve_tier;d=pathlib.Path(tempfile.mkdtemp());assert resolve_tier(d)=='client'"]
+        },
+        {
+          "id": "tier-set-and-strictest",
+          "command": ["@python", "-c", "import sys;sys.path.insert(0,'.');from tools.tier_gate import TIERS,STRICTEST;assert TIERS==('client','personal','public') and STRICTEST=='client'"]
+        }
+      ]
+    },
+    "context-pack": {
+      "module": "tools/context_pack.py",
+      "risk": "medium",
+      "probes": [
+        {
+          "id": "context-pack-defaults",
+          "command": ["@python", "-c", "import sys;sys.path.insert(0,'.');from tools.context_pack import DEFAULT_MAX_CHARS,MAX_DECISIONS,DECISION_CHARS;assert (DEFAULT_MAX_CHARS,MAX_DECISIONS,DECISION_CHARS)==(1200,3,160)"]
+        },
+        {
+          "id": "context-pack-read-missing-is-empty",
+          "command": ["@python", "-c", "import sys,tempfile,pathlib;sys.path.insert(0,'.');from tools.context_pack import read;assert read(pathlib.Path(tempfile.mkdtemp()))=={}"]
+        }
+      ]
+    },
+    "control-paths": {
+      "module": "tools/control_paths.py",
+      "risk": "high",
+      "probes": [
+        {
+          "id": "control-paths-fence",
+          "command": ["@python", "-c", "import sys;sys.path.insert(0,'.');from tools.control_paths import violations_in;assert violations_in(['tools/x.py','contracts/feature-map.json','src/x.py'])==['contracts/feature-map.json','tools/x.py']"]
+        },
+        {
+          "id": "control-paths-shape",
+          "command": ["@python", "-c", "import sys;sys.path.insert(0,'.');from tools.control_paths import CONTROL_PATHS;assert all(p.endswith('/') or '/' not in p for p in CONTROL_PATHS)"]
+        }
+      ]
+    }
+  }
+}
