@@ -241,3 +241,224 @@ def test_main_returns_two_without_a_feature_map(tmp_path, monkeypatch):
     )
 
     assert runtime_probe.main(["--root", str(tmp_path)]) == 2
+
+
+def _write_gate_config(root: Path, payload: object) -> None:
+    path = root / "tools" / "config" / "runtime-gate.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _write_invariants(
+    root: Path, entries: list[dict[str, object]], schema: object = 2
+) -> None:
+    contracts = root / "contracts"
+    contracts.mkdir(parents=True, exist_ok=True)
+    (contracts / "invariants.json").write_text(
+        json.dumps({"schema": schema, "invariants": entries}), encoding="utf-8"
+    )
+
+
+def _report(*rows: tuple[str, str]) -> dict[str, object]:
+    probes = [
+        {
+            "id": probe_id,
+            "status": status,
+            "exit": None,
+            "duration_ms": 0,
+            "reason": None,
+        }
+        for probe_id, status in rows
+    ]
+    return {
+        "schema": 1,
+        "index_tree": "deadbeef",
+        "features": {
+            "f": {
+                "module": "tools/x.py",
+                "risk": "low",
+                "status": "fail",
+                "probes": probes,
+            }
+        },
+        "summary": {"total": len(probes), "pass": 0, "fail": len(probes), "ok": False},
+    }
+
+
+def test_resolve_gate_mode_defaults_to_per_invariant(tmp_path):
+    assert runtime_probe.resolve_gate_mode(tmp_path) == "per-invariant"
+
+
+def test_resolve_gate_mode_reads_each_supported_mode(tmp_path):
+    for mode in ("per-invariant", "advisory", "blocking"):
+        _write_gate_config(tmp_path, {"schema": 1, "mode": mode})
+        assert runtime_probe.resolve_gate_mode(tmp_path) == mode
+
+
+def test_resolve_gate_mode_reads_legacy_enforce_as_blocking(tmp_path):
+    _write_gate_config(tmp_path, {"schema": 1, "mode": "enforce"})
+
+    assert runtime_probe.resolve_gate_mode(tmp_path) == "blocking"
+
+
+def test_resolve_gate_mode_missing_mode_key_is_per_invariant(tmp_path):
+    _write_gate_config(tmp_path, {"schema": 1})
+
+    assert runtime_probe.resolve_gate_mode(tmp_path) == "per-invariant"
+
+
+def test_resolve_gate_mode_invalid_json_warns_and_is_per_invariant(tmp_path, capsys):
+    path = tmp_path / "tools" / "config" / "runtime-gate.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("{not json", encoding="utf-8")
+
+    assert runtime_probe.resolve_gate_mode(tmp_path) == "per-invariant"
+    assert "not valid JSON" in capsys.readouterr().err
+
+
+def test_resolve_gate_mode_unsupported_value_is_per_invariant(tmp_path, capsys):
+    _write_gate_config(tmp_path, {"schema": 1, "mode": "blockng"})
+
+    assert runtime_probe.resolve_gate_mode(tmp_path) == "per-invariant"
+    assert "is not supported" in capsys.readouterr().err
+
+
+def test_gate_mode_maps_blocking_to_the_legacy_enforce(tmp_path):
+    _write_gate_config(tmp_path, {"schema": 1, "mode": "blocking"})
+
+    assert runtime_probe.gate_mode(tmp_path) == "enforce"
+
+
+def test_load_invariants_defaults_a_schema_one_entry_to_advisory(tmp_path):
+    _write_invariants(tmp_path, [{"id": "a", "probe": "probe-a"}], schema=1)
+
+    loaded = runtime_probe.load_invariants(tmp_path)
+
+    assert loaded == [{"id": "a", "probe": "probe-a", "enforcement": "advisory"}]
+
+
+def test_load_invariants_rejects_an_unknown_enforcement(tmp_path):
+    _write_invariants(
+        tmp_path, [{"id": "a", "probe": "probe-a", "enforcement": "blockng"}]
+    )
+
+    with pytest.raises(runtime_probe.ProbeConfigError):
+        runtime_probe.load_invariants(tmp_path)
+
+
+def test_evaluate_per_invariant_blocks_on_a_blocking_failure():
+    invariants = [{"id": "a", "probe": "probe-a", "enforcement": "blocking"}]
+
+    should_block, detail = runtime_probe.evaluate(
+        _report(("probe-a", "fail")), invariants, "per-invariant"
+    )
+
+    assert should_block is True
+    assert detail["blocking"] == ["probe-a"]
+    assert detail["advisory"] == []
+
+
+def test_evaluate_per_invariant_does_not_block_on_an_advisory_failure():
+    invariants = [{"id": "b", "probe": "probe-b", "enforcement": "advisory"}]
+
+    should_block, detail = runtime_probe.evaluate(
+        _report(("probe-b", "fail")), invariants, "per-invariant"
+    )
+
+    assert should_block is False
+    assert detail["blocking"] == []
+    assert detail["advisory"] == ["probe-b"]
+
+
+def test_evaluate_per_invariant_reports_an_unbacked_failure_as_advisory():
+    should_block, detail = runtime_probe.evaluate(
+        _report(("orphan", "fail")), [], "per-invariant"
+    )
+
+    assert should_block is False
+    assert detail["advisory"] == ["orphan"]
+
+
+def test_evaluate_advisory_mode_never_blocks_even_a_blocking_failure():
+    invariants = [{"id": "a", "probe": "probe-a", "enforcement": "blocking"}]
+
+    should_block, detail = runtime_probe.evaluate(
+        _report(("probe-a", "fail")), invariants, "advisory"
+    )
+
+    assert should_block is False
+    assert detail["advisory"] == ["probe-a"]
+
+
+def test_evaluate_blocking_mode_blocks_any_failure():
+    invariants = [{"id": "b", "probe": "probe-b", "enforcement": "advisory"}]
+
+    should_block, detail = runtime_probe.evaluate(
+        _report(("probe-b", "fail"), ("orphan", "fail")), invariants, "blocking"
+    )
+
+    assert should_block is True
+    assert detail["blocking"] == ["probe-b", "orphan"]
+
+
+def test_evaluate_ignores_a_passing_probe():
+    invariants = [{"id": "a", "probe": "probe-a", "enforcement": "blocking"}]
+
+    should_block, detail = runtime_probe.evaluate(
+        _report(("probe-a", "pass")), invariants, "per-invariant"
+    )
+
+    assert should_block is False
+    assert detail["failures"] == []
+
+
+def test_gate_exits_one_when_a_blocking_invariant_fails(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(
+        runtime_probe, "current_index_tree", lambda *a, **k: "fixed1234"
+    )
+    _write_map(tmp_path, {"tier-gate": _feature(_probe("boom", "raise SystemExit(3)"))})
+    _write_invariants(
+        tmp_path, [{"id": "i", "probe": "boom", "enforcement": "blocking"}]
+    )
+
+    assert runtime_probe.main(["--root", str(tmp_path), "--gate"]) == 1
+    assert runtime_probe.read_report(tmp_path, "fixed1234") is not None
+    assert "blocking probe failure(s)" in capsys.readouterr().err
+
+
+def test_gate_exits_zero_when_only_an_advisory_invariant_fails(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(
+        runtime_probe, "current_index_tree", lambda *a, **k: "fixed1234"
+    )
+    _write_map(tmp_path, {"tier-gate": _feature(_probe("boom", "raise SystemExit(3)"))})
+    _write_invariants(
+        tmp_path, [{"id": "i", "probe": "boom", "enforcement": "advisory"}]
+    )
+
+    assert runtime_probe.main(["--root", str(tmp_path), "--gate"]) == 0
+    assert runtime_probe.ADVISORY_MARKER in capsys.readouterr().err
+
+
+def test_gate_exits_zero_when_every_probe_passes(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(
+        runtime_probe, "current_index_tree", lambda *a, **k: "fixed1234"
+    )
+    _write_map(tmp_path, {"tier-gate": _feature(_probe("ok", "raise SystemExit(0)"))})
+    _write_invariants(tmp_path, [{"id": "i", "probe": "ok", "enforcement": "blocking"}])
+
+    assert runtime_probe.main(["--root", str(tmp_path), "--gate"]) == 0
+    assert runtime_probe.ADVISORY_MARKER not in capsys.readouterr().err
+
+
+def test_plain_run_without_gate_still_exits_one_on_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        runtime_probe, "current_index_tree", lambda *a, **k: "fixed1234"
+    )
+    _write_map(tmp_path, {"tier-gate": _feature(_probe("boom", "raise SystemExit(3)"))})
+    _write_invariants(
+        tmp_path, [{"id": "i", "probe": "boom", "enforcement": "advisory"}]
+    )
+
+    assert runtime_probe.main(["--root", str(tmp_path)]) == 1

@@ -18,7 +18,24 @@ launched is recorded as a failure too. The gate must always get an answer.
 Usage:
     python tools/runtime_probe.py --root . --json
     python tools/runtime_probe.py --root . --check
+    python tools/runtime_probe.py --root . --gate
     python tools/runtime_probe.py --feature tier-gate
+
+Gate modes (`tools/config/runtime-gate.json`, resolved by resolve_gate_mode):
+
+    per-invariant  the default. A failing probe blocks only when it backs an
+                   invariant in contracts/invariants.json whose "enforcement"
+                   is "blocking". An advisory invariant's failure is reported
+                   and does not block.
+    advisory       global force-OFF: nothing blocks, not even a blocking
+                   invariant.
+    blocking       global force-ON: any failing probe blocks.
+
+The legacy value "enforce" means "blocking". A missing file, a missing "mode"
+key, an unsupported value, or a file that cannot be read or parsed resolves to
+"per-invariant" with a warning on stderr: a broken config must not turn the
+gate off quietly. gate_mode() keeps the old two-state view for callers that
+predate per-invariant blocking.
 """
 
 from __future__ import annotations
@@ -41,6 +58,30 @@ MAX_RUNTIME_REPORTS = 30
 #: Where a project opts into a blocking gate. Advisory is the default everywhere
 #: else, so this file is the only switch that changes behaviour.
 GATE_CONFIG = Path("tools") / "config" / "runtime-gate.json"
+
+#: The modes the config may name. "per-invariant" is also the fallback for every
+#: broken-config case, so a gate that cannot read its own settings never lands on
+#: the mode that never blocks.
+GATE_MODES = frozenset({"per-invariant", "advisory", "blocking"})
+
+#: What an absent or unusable config means. Fail closed: "per-invariant".
+DEFAULT_GATE_MODE = "per-invariant"
+
+#: The retired name for a blocking gate, still accepted in an existing config.
+_GATE_MODE_ALIASES = {"enforce": "blocking"}
+
+#: The invariant registry. Its "enforcement" field decides, under "per-invariant",
+#: whether a failing probe blocks.
+INVARIANTS_PATH = Path("contracts") / "invariants.json"
+
+#: The only enforcement values an invariant may carry. A v1 registry has no field
+#: at all, and DEFAULT_ENFORCEMENT keeps that file loading.
+INVARIANT_ENFORCEMENTS = frozenset({"blocking", "advisory"})
+DEFAULT_ENFORCEMENT = "advisory"
+
+#: Printed to stderr when failures were seen and none of them blocked. The
+#: checklist reads this marker instead of re-parsing the gate config.
+ADVISORY_MARKER = "[runtime_probe] advisory"
 
 #: A probe that runs longer than this is hung, not merely slow.
 PROBE_TIMEOUT = 60
@@ -372,21 +413,180 @@ def report_ok(report: dict[str, object] | None) -> bool:
     return isinstance(summary, dict) and summary.get("ok") is True
 
 
-def gate_mode(root: Path = ROOT) -> str:
-    """Return 'enforce' or 'advisory' from tools/config/runtime-gate.json.
+def resolve_gate_mode(root: Path = ROOT) -> str:
+    """Return 'per-invariant', 'advisory' or 'blocking' for the project at `root`.
 
-    Missing, unreadable or malformed config is advisory: the default must be the
-    non-blocking one, because this gate ships advisory first. A caller that wants
-    a hard gate opts in with {"mode": "enforce"}.
+    Precedence: whatever tools/config/runtime-gate.json says, with "enforce"
+    read as "blocking". Every failure to read an answer resolves to
+    "per-invariant": a missing file, a missing "mode" key, a non-string or
+    unsupported value, and a file that cannot be read or parsed. The last three
+    also warn on stderr, because a typo must not turn a blocking gate off in
+    silence.
     """
     path = Path(root) / GATE_CONFIG
     try:
-        payload = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return "advisory"
-    if isinstance(payload, dict) and payload.get("mode") == "enforce":
-        return "enforce"
-    return "advisory"
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return DEFAULT_GATE_MODE
+    except (OSError, UnicodeDecodeError) as exc:
+        print(
+            f"[runtime_probe] cannot read {GATE_CONFIG.as_posix()}, "
+            f"using {DEFAULT_GATE_MODE}: {exc}",
+            file=sys.stderr,
+        )
+        return DEFAULT_GATE_MODE
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        print(
+            f"[runtime_probe] {GATE_CONFIG.as_posix()} is not valid JSON, "
+            f"using {DEFAULT_GATE_MODE}: {exc}",
+            file=sys.stderr,
+        )
+        return DEFAULT_GATE_MODE
+    raw = payload.get("mode") if isinstance(payload, dict) else None
+    if raw is None:
+        return DEFAULT_GATE_MODE
+    if isinstance(raw, str):
+        named = raw.strip().lower()
+        mode = _GATE_MODE_ALIASES.get(named, named)
+        if mode in GATE_MODES:
+            return mode
+    print(
+        f"[runtime_probe] {GATE_CONFIG.as_posix()} mode {raw!r} is not supported, "
+        f"using {DEFAULT_GATE_MODE}",
+        file=sys.stderr,
+    )
+    return DEFAULT_GATE_MODE
+
+
+def gate_mode(root: Path = ROOT) -> str:
+    """Return the legacy two-state view: 'enforce' or 'advisory'.
+
+    Kept for tools/gov_gate.py and tools/review_receipt.py, which compare the
+    result to 'enforce' and predate per-invariant blocking. Anything that is not
+    a global force-ON reads as advisory here, so an old caller cannot start
+    blocking on a mode it does not understand. The gate itself asks
+    resolve_gate_mode.
+    """
+    return "enforce" if resolve_gate_mode(root) == "blocking" else "advisory"
+
+
+def load_invariants(root: Path = ROOT) -> list[dict[str, object]]:
+    """Read and validate root/contracts/invariants.json.
+
+    Schema 1 (no "enforcement" field) still loads: a missing field means
+    "advisory". An unrecognised value is rejected rather than coerced, because a
+    typo such as "blockng" would otherwise demote a blocking invariant without a
+    word. Only the fields the gate uses are returned.
+    """
+    path = Path(root) / INVARIANTS_PATH
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ProbeConfigError(f"cannot read invariants ({path}): {exc}") from exc
+
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ProbeConfigError(
+            f"invariants are not valid JSON ({path}): {exc}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise ProbeConfigError(f"invariants must be a JSON object ({path})")
+    schema = data.get("schema")
+    if isinstance(schema, bool) or schema not in (1, 2):
+        raise ProbeConfigError(f"invariants schema must be 1 or 2 ({path})")
+
+    entries = data.get("invariants")
+    if not isinstance(entries, list):
+        raise ProbeConfigError(f"invariants must carry a list ({path})")
+
+    loaded: list[dict[str, object]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ProbeConfigError(f"invariant entry must be an object ({path})")
+        ident = entry.get("id")
+        if not isinstance(ident, str) or not ident:
+            raise ProbeConfigError(f"invariant entry needs an id ({path})")
+        probe_id = entry.get("probe")
+        if not isinstance(probe_id, str) or not probe_id:
+            raise ProbeConfigError(f"invariant {ident!r} needs a probe ({path})")
+        enforcement = entry.get("enforcement", DEFAULT_ENFORCEMENT)
+        if (
+            not isinstance(enforcement, str)
+            or enforcement not in INVARIANT_ENFORCEMENTS
+        ):
+            raise ProbeConfigError(
+                f"invariant {ident!r} enforcement must be blocking or advisory ({path})"
+            )
+        loaded.append({"id": ident, "probe": probe_id, "enforcement": enforcement})
+    return loaded
+
+
+def _failing_probe_ids(report: dict[str, object]) -> list[str]:
+    """Every probe id the report marks as anything other than a pass."""
+    features = report.get("features")
+    if not isinstance(features, dict):
+        return []
+    failed: list[str] = []
+    for entry in features.values():
+        if not isinstance(entry, dict):
+            continue
+        probes = entry.get("probes")
+        for probe in probes if isinstance(probes, list) else []:
+            if isinstance(probe, dict) and probe.get("status") != "pass":
+                failed.append(str(probe.get("id", "")))
+    return failed
+
+
+def evaluate(
+    report: dict[str, object],
+    invariants: list[dict[str, object]],
+    mode: str = DEFAULT_GATE_MODE,
+) -> tuple[bool, dict[str, object]]:
+    """Decide whether this report blocks, and which probe ids decided it.
+
+    Under "per-invariant" a failing probe blocks only when the invariant naming
+    it in its "probe" field carries "enforcement": "blocking". A failing probe
+    that no invariant names is reported as advisory: the registry cannot classify
+    it, and an unclassified failure must not block a gate the project set to
+    per-invariant. "advisory" forces the answer to False and "blocking" forces it
+    to True for any failure. Both keep the detail lists, so a caller can name
+    what failed either way.
+    """
+    failures = _failing_probe_ids(report)
+    enforcement_by_probe: dict[str, str] = {}
+    for entry in invariants:
+        probe_id = entry.get("probe")
+        if not isinstance(probe_id, str) or not probe_id:
+            continue
+        level = str(entry.get("enforcement", DEFAULT_ENFORCEMENT))
+        # Two invariants naming one probe: the stricter verdict wins, so a
+        # duplicate cannot demote a blocking probe to advisory.
+        if enforcement_by_probe.get(probe_id) == "blocking":
+            continue
+        enforcement_by_probe[probe_id] = level
+
+    blocking = [pid for pid in failures if enforcement_by_probe.get(pid) == "blocking"]
+    advisory = [pid for pid in failures if pid not in blocking]
+    if mode == "advisory":
+        should_block = False
+        blocking, advisory = [], list(failures)
+    elif mode == "blocking":
+        should_block = bool(failures)
+        blocking, advisory = list(failures), []
+    else:
+        should_block = bool(blocking)
+    detail: dict[str, object] = {
+        "mode": mode,
+        "failures": failures,
+        "blocking": blocking,
+        "advisory": advisory,
+    }
+    return should_block, detail
 
 
 def _print_summary(report: dict[str, object]) -> None:
@@ -442,15 +642,24 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="read the report for the current index tree instead of running probes",
     )
+    parser.add_argument(
+        "--gate",
+        action="store_true",
+        help=(
+            "exit nonzero only when the resolved gate mode blocks, and write the "
+            "report either way"
+        ),
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     """Run the CLI.
 
-    Exit codes: 0 all probes pass (or --check found a passing report); 1 a probe
-    failed or --check found no passing report; 2 a config or git failure, because
-    a broken environment must never read as a pass.
+    Exit codes: 0 all probes pass, --check found a passing report, or --gate
+    decided not to block; 1 a probe failed, --check found no passing report, or
+    --gate decided a blocking invariant's probe failed; 2 a config or git
+    failure, because a broken environment must never read as a pass.
     """
     args = _build_parser().parse_args(argv)
     root = Path(args.root).resolve()
@@ -500,7 +709,36 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
         _print_summary(report)
-    return 0 if report_ok(report) else 1
+    if not args.gate:
+        return 0 if report_ok(report) else 1
+
+    try:
+        invariants = load_invariants(root)
+    except FileNotFoundError:
+        # No registry: nothing declares an invariant blocking, so only a global
+        # mode can block. Any failure still prints, so it stays visible.
+        invariants = []
+    except ProbeConfigError as exc:
+        print(f"[runtime_probe] {exc}", file=sys.stderr)
+        return 2
+    mode = resolve_gate_mode(root)
+    should_block, detail = evaluate(report, invariants, mode)
+    blocking_ids = [str(pid) for pid in detail.get("blocking") or []]  # type: ignore[union-attr]
+    advisory_ids = [str(pid) for pid in detail.get("advisory") or []]  # type: ignore[union-attr]
+    if should_block:
+        print(
+            f"[runtime_probe] blocking probe failure(s) under mode {mode}: "
+            + ", ".join(blocking_ids),
+            file=sys.stderr,
+        )
+        return 1
+    if advisory_ids:
+        print(
+            f"{ADVISORY_MARKER} probe failure(s), gate not blocking: "
+            + ", ".join(advisory_ids),
+            file=sys.stderr,
+        )
+    return 0
 
 
 if __name__ == "__main__":

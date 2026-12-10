@@ -1,5 +1,5 @@
 {
   "schema": 1,
-  "mode": "advisory",
-  "description": "Runtime Contract gate mode. advisory writes and reports probe evidence but never blocks; enforce fails the gate and refuses a receipt when no passing report exists for the current index tree. Read by tools/runtime_probe.py gate_mode() and tools/gov_gate.py."
+  "mode": "per-invariant",
+  "description": "Runtime Contract gate mode, read by tools/runtime_probe.py resolve_gate_mode(). per-invariant (default) blocks only when a failing probe backs an invariant marked enforcement=blocking in contracts/invariants.json; advisory forces the gate off; blocking forces it on and replaces the legacy value enforce. A missing file, a missing mode key, or an unreadable or invalid file resolves to per-invariant with a warning on stderr."
 }

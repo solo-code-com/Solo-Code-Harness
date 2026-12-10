@@ -1831,3 +1831,33 @@ def test_invariant_registry_unreadable_is_reported(tmp_path: Path) -> None:
     _write(tmp_path / "contracts" / "invariants.json", "{not json")
     issues = garden.check_invariant_anchors(tmp_path)
     assert any("unreadable" in issue for issue in issues)
+
+
+def test_invariant_enforcement_must_be_blocking_or_advisory(tmp_path: Path) -> None:
+    """The runtime gate rejects the whole registry on an unknown level, so the
+    invariant scan has to report it before the gate does."""
+    _write(
+        tmp_path / "contracts" / "invariants.json",
+        json.dumps(
+            {"schema": 2, "invariants": [{"id": "a", "enforcement": "mandatory"}]}
+        ),
+    )
+    _write(tmp_path / "README.md", "<!-- invariant:a -->\n")
+    issues = garden.check_invariant_anchors(tmp_path)
+    assert any("enforcement 'mandatory'" in issue for issue in issues)
+
+    valid = tmp_path / "valid"
+    _write(
+        valid / "contracts" / "invariants.json",
+        json.dumps(
+            {
+                "schema": 2,
+                "invariants": [
+                    {"id": "a", "enforcement": "blocking"},
+                    {"id": "b", "enforcement": "advisory"},
+                ],
+            }
+        ),
+    )
+    _write(valid / "README.md", "<!-- invariant:a -->\n<!-- invariant:b -->\n")
+    assert garden.check_invariant_anchors(valid) == []

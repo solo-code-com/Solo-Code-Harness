@@ -1,42 +1,48 @@
 {
-  "schema": 1,
-  "description": "Named behavioural invariants, each proven by a probe in feature-map.json and (later) anchored in prose with an HTML comment of the form <!-- invariant:ID -->. The anchor must carry the ID verbatim.",
+  "schema": 2,
+  "description": "Named behavioural invariants, each proven by a probe in feature-map.json and (later) anchored in prose with an HTML comment of the form <!-- invariant:ID -->. The anchor must carry the ID verbatim. \"enforcement\" decides whether a failing probe blocks the Runtime Contract gate: \"blocking\" does, \"advisory\" is reported only. A schema-1 file without the field is read as advisory.",
   "invariants": [
     {
       "id": "tier-gate-fail-closed",
       "feature": "tier-gate",
       "summary": "resolve_tier returns 'client' when .harness-tier is missing, empty, or invalid.",
-      "probe": "tier-missing-marker-is-client"
+      "probe": "tier-missing-marker-is-client",
+      "enforcement": "blocking"
     },
     {
       "id": "tier-gate-tier-set",
       "feature": "tier-gate",
       "summary": "TIERS is exactly ('client','personal','public') and STRICTEST is 'client'.",
-      "probe": "tier-set-and-strictest"
+      "probe": "tier-set-and-strictest",
+      "enforcement": "blocking"
     },
     {
       "id": "context-pack-defaults",
       "feature": "context-pack",
       "summary": "DEFAULT_MAX_CHARS=1200, MAX_DECISIONS=3, DECISION_CHARS=160.",
-      "probe": "context-pack-defaults"
+      "probe": "context-pack-defaults",
+      "enforcement": "advisory"
     },
     {
       "id": "context-pack-read-missing-is-empty",
       "feature": "context-pack",
       "summary": "read() on a directory with no checkpoint returns an empty dict, never raises.",
-      "probe": "context-pack-read-missing-is-empty"
+      "probe": "context-pack-read-missing-is-empty",
+      "enforcement": "advisory"
     },
     {
       "id": "control-paths-fence",
       "feature": "control-paths",
       "summary": "tools/, .github/scripts/ and contracts/ are control paths; src/ is not.",
-      "probe": "control-paths-fence"
+      "probe": "control-paths-fence",
+      "enforcement": "blocking"
     },
     {
       "id": "control-paths-shape",
       "feature": "control-paths",
       "summary": "Every CONTROL_PATHS entry is a '/'-terminated directory or a slash-free file name.",
-      "probe": "control-paths-shape"
+      "probe": "control-paths-shape",
+      "enforcement": "advisory"
     }
   ]
 }

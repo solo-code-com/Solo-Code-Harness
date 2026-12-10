@@ -895,6 +895,9 @@ def _parse_agent_yaml_list(text: str, key: str) -> list[str]:
 
 INVARIANT_ANCHOR_DOCS = ("README.md", "SPEC.md", "AGENTS.md")
 _INVARIANT_ANCHOR_RE = re.compile(r"<!--\s*invariant:([A-Za-z0-9._-]+)\s*-->")
+#: The only enforcement values the invariant registry may carry. A schema-1 file
+#: has no field at all, which the gate reads as advisory.
+_INVARIANT_ENFORCEMENTS = frozenset({"blocking", "advisory"})
 
 
 def check_manifest(root: Path) -> list[str]:
@@ -960,7 +963,9 @@ def check_invariant_anchors(root: Path = ROOT) -> list[str]:
     A project with no registry is not governed and returns []. Otherwise an
     invariant without an anchor, an anchor naming an unknown id, or the same
     anchor in more than one document is drift: the prose and the checkable
-    registry have stopped describing the same behaviour.
+    registry have stopped describing the same behaviour. An "enforcement" value
+    outside blocking|advisory is drift too, because the gate that reads it would
+    reject the whole registry at run time.
     """
     registry = root / "contracts" / "invariants.json"
     if not registry.is_file():
@@ -977,6 +982,16 @@ def check_invariant_anchors(root: Path = ROOT) -> list[str]:
         for entry in entries
         if isinstance(entry, dict) and entry.get("id")
     }
+    enforcement_issues: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict) or "enforcement" not in entry:
+            continue
+        level = entry.get("enforcement")
+        if not isinstance(level, str) or level not in _INVARIANT_ENFORCEMENTS:
+            enforcement_issues.append(
+                f"Invariant {entry.get('id')} enforcement {level!r} "
+                "is not blocking or advisory"
+            )
     anchors: dict[str, list[str]] = {}
     for name in INVARIANT_ANCHOR_DOCS:
         path = root / name
@@ -989,6 +1004,7 @@ def check_invariant_anchors(root: Path = ROOT) -> list[str]:
         for match in _INVARIANT_ANCHOR_RE.finditer(text):
             anchors.setdefault(match.group(1), []).append(name)
     issues: list[str] = []
+    issues.extend(enforcement_issues)
     for ident in sorted(ids - set(anchors)):
         issues.append(f"Invariant without an anchor: {ident}")
     for ident in sorted(set(anchors) - ids):
