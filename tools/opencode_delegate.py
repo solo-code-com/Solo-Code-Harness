@@ -1166,6 +1166,75 @@ def _retryable_failure(result: dict[str, Any]) -> bool:
     )
 
 
+#: Failure text that belongs to the transport, the provider or the sandbox rather
+#: than to the brief. None of these may count toward the circuit breaker.
+_INFRA_FAILURE_MARKERS = (
+    "timeout",
+    "timed out",
+    "rate limit",
+    "429",
+    "503",
+    "unknown error",
+    "unauthorized",
+    "authentication",
+    "auth",
+    "connection",
+    "could not start",
+    "could not be started",
+    "failed to start",
+    "no such file",
+    "winerror",
+    "oserror",
+)
+
+
+def _is_task_failure(result: dict[str, Any]) -> bool:
+    """True only when the arm ran and then failed at the task itself.
+
+    The circuit breaker counts this, so the verdict has to hold across calls.
+    A timeout, a rate limit, a provider "Unknown error", an auth or connection
+    problem and a launch OSError say nothing about the brief: they return False,
+    which leaves the breaker untouched and lets the cascade to Kilo run.
+    `_retryable_failure` is not enough here, because it classifies infra
+    retryability, not who owns the failure.
+    """
+    if not result.get("error") or result.get("timed_out"):
+        return False
+    lowered = str(result.get("error")).lower()
+    if any(marker in lowered for marker in _INFRA_FAILURE_MARKERS):
+        return False
+    # The arm has to have run. A failure with no event at all came from the
+    # launch path, so it is not the task that failed.
+    return bool(result.get("events"))
+
+
+def _record_circuit_failure(task_key: str, error_text: str) -> tuple[bool, int]:
+    """Record one task failure; True and the count when the breaker trips.
+
+    The breaker is imported in process, so no exit number crosses the
+    orchestrator boundary: a trip is a flagged result the caller can read.
+    """
+    breaker = _load_sibling("circuit_breaker")
+    try:
+        can_continue, count, message = breaker.check_and_record_failure(
+            task_key, error_text, state_file=breaker.DEFAULT_STATE_FILE
+        )
+    except Exception as exc:  # noqa: BLE001 - the breaker must never break a run
+        _stderr(f"[circuit] unavailable ({type(exc).__name__})")
+        return False, 0
+    _stderr(f"[circuit] {message}")
+    return (not can_continue), count
+
+
+def _record_circuit_success(task_key: str) -> None:
+    """Reset the counter for this brief after a clean pass."""
+    breaker = _load_sibling("circuit_breaker")
+    try:
+        breaker.record_success(task_key, state_file=breaker.DEFAULT_STATE_FILE)
+    except Exception as exc:  # noqa: BLE001 - must never mask the run result
+        _stderr(f"[circuit] could not reset the counter ({type(exc).__name__})")
+
+
 def _run_kilo_fallback(
     prompt: str, args: argparse.Namespace, timeout_s: int | None = None
 ) -> dict[str, Any] | None:
@@ -1337,6 +1406,14 @@ def _run(argv: list[str] | None = None, lease_box: dict[str, int] | None = None)
         "--record-receipt",
         action="store_true",
         help="Record a task receipt to .solocode/task-receipts/",
+    )
+    parser.add_argument(
+        "--task-key",
+        default=None,
+        help=(
+            "stable id the circuit breaker counts this brief under "
+            "(default: a hash of the brief and --directory)"
+        ),
     )
     parser.add_argument(
         "--sandbox",
@@ -1533,6 +1610,18 @@ def _run(argv: list[str] | None = None, lease_box: dict[str, int] | None = None)
         )
         return 2
 
+    # ── Task key for the circuit breaker ──
+    # The brief as given, not the prompt built above: the guardrail and handoff
+    # are per-run decoration, and a key that moved with them would never
+    # accumulate the identical failures the breaker counts.
+    if args.task_key:
+        task_key = args.task_key
+        _stderr(f"[circuit] task key override: {task_key}")
+    else:
+        task_key = _load_sibling("circuit_breaker").task_key(
+            args.prompt, args.directory
+        )
+
     models_to_try = [model] if model else [None]
     if model and ("deepseek-v4.1-flash" in model or model in DEEPSEEK_V41_FLASH_CHAIN):
         if "/" not in model:
@@ -1632,6 +1721,7 @@ def _run(argv: list[str] | None = None, lease_box: dict[str, int] | None = None)
 
     result: dict[str, Any] = {}
     used_model = model
+    circuit_tripped = False
     for idx, candidate_model in enumerate(models_to_try):
         used_model = candidate_model
         _stderr(f"model={used_model}")
@@ -1656,6 +1746,21 @@ def _run(argv: list[str] | None = None, lease_box: dict[str, int] | None = None)
         if not result.get("error"):
             break
         error_msg = str(result.get("error"))
+        if _is_task_failure(result):
+            tripped, failures = _record_circuit_failure(task_key, error_msg)
+            if tripped:
+                circuit_tripped = True
+                result["circuit_tripped"] = True
+                result["error"] = (
+                    "circuit breaker tripped after "
+                    f"{failures} identical task failures ({error_msg})"
+                )
+                _stderr(
+                    "[circuit] tripped after "
+                    f"{failures} identical task failures; "
+                    "report at .solocode/TASK_FAILURE_REPORT.md"
+                )
+                break
         if not _retryable_failure(result) or idx + 1 >= len(models_to_try):
             break
         # A failed model may have written before it died. Rotating onto the same
@@ -1679,7 +1784,11 @@ def _run(argv: list[str] | None = None, lease_box: dict[str, int] | None = None)
             f"[model] {used_model} failed ({error_msg[:80]}), trying {models_to_try[idx + 1]}..."
         )
 
-    if result.get("error") and getattr(args, "cascade", "auto") != "off":
+    if (
+        not circuit_tripped
+        and result.get("error")
+        and getattr(args, "cascade", "auto") != "off"
+    ):
         if not _retryable_failure(result):
             _stderr("[cascade] skipped: policy refusal, not an arm failure")
         else:
@@ -1885,6 +1994,11 @@ def _run(argv: list[str] | None = None, lease_box: dict[str, int] | None = None)
         status = worktree.summary(worktree_created.path)
         _stderr("[worktree] " + (status if status else "no changes"))
         _stderr("[worktree] kept on disk; merge the branch, then remove it")
+
+    # Reset only after the whole run and the scope audit have passed: a scope
+    # violation or a task error returned above and must not clear the budget.
+    if result and not result.get("error") and scope_code == 0:
+        _record_circuit_success(task_key)
 
     return 0
 

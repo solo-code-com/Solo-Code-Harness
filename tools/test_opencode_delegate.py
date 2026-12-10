@@ -3209,3 +3209,313 @@ def test_opencode_does_not_flag_an_untouched_dirty_control_file(
 
     assert opencode_delegate.main(_opencode_control_argv(repo)) == 0
     assert "control-path" not in capsys.readouterr().err
+
+
+# ── circuit breaker wiring ───────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "Timeout after 30s",
+        "429 Too Many Requests",
+        "503 Service Unavailable",
+        "Unknown error",
+        "authentication failed",
+        "could not start",
+    ],
+)
+def test_is_task_failure_ignores_infra_errors(error):
+    """The breaker counts the brief's failures, never the transport's."""
+    result = {**_ok_result(), "events": [{}], "error": error}
+
+    assert opencode_delegate._is_task_failure(result) is False
+
+
+def test_is_task_failure_ignores_a_timed_out_result():
+    result = {
+        **_ok_result(),
+        "events": [{}],
+        "error": "ruff check failed",
+        "timed_out": True,
+    }
+
+    assert opencode_delegate._is_task_failure(result) is False
+
+
+def test_is_task_failure_ignores_a_failure_without_events():
+    """No event at all means the launch path failed, not the task."""
+    result = {
+        "text": "",
+        "session_id": None,
+        "tokens": None,
+        "cost": None,
+        "error": "ruff check failed",
+    }
+
+    assert opencode_delegate._is_task_failure(result) is False
+
+
+def test_is_task_failure_sees_a_failure_after_the_arm_ran():
+    result = {**_ok_result(), "events": [{}], "error": "ruff check failed"}
+
+    assert opencode_delegate._is_task_failure(result) is True
+
+
+def test_clean_pass_resets_the_circuit_counter(monkeypatch, tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "src" / "keep.py").write_text("keep", encoding="utf-8")
+    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
+    _reach_the_wrapper(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        opencode_delegate, "run_opencode_cli", lambda **_kw: _ok_result()
+    )
+
+    successes: list[str] = []
+    monkeypatch.setattr(opencode_delegate, "_record_circuit_success", successes.append)
+
+    assert opencode_delegate.main(_scope_argv(ws)) == 0
+    assert len(successes) == 1
+
+
+def test_scope_violation_does_not_reset_the_circuit_counter(monkeypatch, tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "src" / "keep.py").write_text("keep", encoding="utf-8")
+    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
+    _reach_the_wrapper(monkeypatch, tmp_path)
+
+    def fake_run(**_kwargs):
+        (ws / "docs").mkdir(exist_ok=True)
+        (ws / "docs" / "escaped.md").write_text("x", encoding="utf-8")
+        return _ok_result()
+
+    monkeypatch.setattr(opencode_delegate, "run_opencode_cli", fake_run)
+
+    successes: list[str] = []
+    monkeypatch.setattr(opencode_delegate, "_record_circuit_success", successes.append)
+
+    argv = [*_scope_argv(ws), "--enforce-scope"]
+    assert opencode_delegate.main(argv) == opencode_delegate.SCOPE_ERROR_EXIT_CODE
+    assert successes == []
+
+
+def test_a_task_failure_counts_once_and_never_resets(monkeypatch, tmp_path):
+    """The Kilo arm reports no structured failure, so one run counts at most once."""
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "src" / "keep.py").write_text("keep", encoding="utf-8")
+    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
+    _reach_the_wrapper(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        opencode_delegate,
+        "run_opencode_cli",
+        lambda **_kw: {
+            "text": "",
+            "events": [{}],
+            "session_id": None,
+            "tokens": None,
+            "cost": None,
+            "error": "ruff check failed",
+        },
+    )
+    monkeypatch.setattr(opencode_delegate, "_run_kilo_fallback", lambda *_a, **_k: None)
+
+    failures: list[str] = []
+    successes: list[str] = []
+
+    def fake_failure(task_key, error_text):
+        failures.append(error_text)
+        return False, 1
+
+    monkeypatch.setattr(opencode_delegate, "_record_circuit_failure", fake_failure)
+    monkeypatch.setattr(opencode_delegate, "_record_circuit_success", successes.append)
+
+    code = opencode_delegate.main(
+        ["do it", "--no-guardrail", "--directory", str(ws / "src")]
+    )
+
+    assert code == 2
+    assert len(failures) == 1
+    assert successes == []
+
+
+def test_a_kilo_success_after_an_infra_failure_resets_without_counting(
+    monkeypatch, tmp_path
+):
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "src" / "keep.py").write_text("keep", encoding="utf-8")
+    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
+    _reach_the_wrapper(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        opencode_delegate,
+        "run_opencode_cli",
+        lambda **_kw: {
+            "text": "",
+            "events": [],
+            "session_id": None,
+            "tokens": None,
+            "cost": None,
+            "error": "Timeout after 30s",
+        },
+    )
+    monkeypatch.setattr(
+        opencode_delegate,
+        "_run_kilo_fallback",
+        lambda *_a, **_k: {
+            "text": "ok",
+            "events": [],
+            "session_id": None,
+            "tokens": None,
+            "cost": None,
+            "error": None,
+            "arm": "kilo",
+        },
+    )
+
+    failures: list[str] = []
+    successes: list[str] = []
+
+    def fake_failure(task_key, error_text):
+        failures.append(error_text)
+        return False, 1
+
+    monkeypatch.setattr(opencode_delegate, "_record_circuit_failure", fake_failure)
+    monkeypatch.setattr(opencode_delegate, "_record_circuit_success", successes.append)
+
+    code = opencode_delegate.main(
+        ["do it", "--no-guardrail", "--directory", str(ws / "src")]
+    )
+
+    assert code == 0
+    assert failures == []
+    assert len(successes) == 1
+
+
+def test_record_circuit_failure_delegates_to_the_breaker(monkeypatch, tmp_path):
+    expected_state_file = tmp_path / "cb-state.json"
+    calls: list[tuple[str, str, Path]] = []
+
+    def check_and_record_failure(task_key, error_text, state_file=None):
+        calls.append((task_key, error_text, state_file))
+        return False, 3, "CIRCUIT BREAKER TRIPPED"
+
+    breaker = SimpleNamespace(
+        DEFAULT_STATE_FILE=expected_state_file,
+        check_and_record_failure=check_and_record_failure,
+    )
+    monkeypatch.setattr(opencode_delegate, "_load_sibling", lambda _name: breaker)
+
+    assert opencode_delegate._record_circuit_failure("key-1", "ruff check failed") == (
+        True,
+        3,
+    )
+    assert calls == [("key-1", "ruff check failed", expected_state_file)]
+
+
+def test_record_circuit_failure_swallows_a_broken_breaker(monkeypatch, tmp_path):
+    def check_and_record_failure(*_args, **_kwargs):
+        raise RuntimeError("boom")
+
+    breaker = SimpleNamespace(
+        DEFAULT_STATE_FILE=tmp_path / "cb-state.json",
+        check_and_record_failure=check_and_record_failure,
+    )
+    monkeypatch.setattr(opencode_delegate, "_load_sibling", lambda _name: breaker)
+
+    assert opencode_delegate._record_circuit_failure("key-1", "ruff check failed") == (
+        False,
+        0,
+    )
+
+
+def test_record_circuit_success_delegates_and_swallows_errors(monkeypatch, tmp_path):
+    expected_state_file = tmp_path / "cb-state.json"
+    recorded: list[tuple[str, Path]] = []
+
+    def record_success(task_key, state_file=None):
+        recorded.append((task_key, state_file))
+
+    breaker = SimpleNamespace(
+        DEFAULT_STATE_FILE=expected_state_file, record_success=record_success
+    )
+    monkeypatch.setattr(opencode_delegate, "_load_sibling", lambda _name: breaker)
+
+    opencode_delegate._record_circuit_success("key-1")
+    assert recorded == [("key-1", expected_state_file)]
+
+    def broken_record_success(*_args, **_kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(
+        opencode_delegate,
+        "_load_sibling",
+        lambda _name: SimpleNamespace(
+            DEFAULT_STATE_FILE=expected_state_file,
+            record_success=broken_record_success,
+        ),
+    )
+
+    opencode_delegate._record_circuit_success("key-1")
+
+
+def test_a_trip_stops_the_loop_and_skips_the_cascade(monkeypatch, tmp_path, capsys):
+    """A trip ends the run: no second model, no Kilo arm, no counter reset."""
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "src" / "keep.py").write_text("keep", encoding="utf-8")
+    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
+    _reach_the_wrapper(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        opencode_delegate,
+        "run_opencode_cli",
+        lambda **_kw: {
+            "text": "",
+            "events": [{}],
+            "session_id": None,
+            "tokens": None,
+            "cost": None,
+            "error": "ruff check failed",
+        },
+    )
+    kilo_calls: list[str] = []
+
+    def spy_kilo(prompt, *_args, **_kwargs):
+        kilo_calls.append(prompt)
+        return None
+
+    monkeypatch.setattr(opencode_delegate, "_run_kilo_fallback", spy_kilo)
+    monkeypatch.setattr(
+        opencode_delegate, "_record_circuit_failure", lambda *_a, **_k: (True, 3)
+    )
+    successes: list[str] = []
+    monkeypatch.setattr(opencode_delegate, "_record_circuit_success", successes.append)
+
+    code = opencode_delegate.main(
+        ["do it", "--no-guardrail", "--directory", str(ws / "src")]
+    )
+
+    assert code == 2
+    assert kilo_calls == []
+    assert successes == []
+    assert "[circuit] tripped" in capsys.readouterr().err
+
+
+def test_task_key_override_is_used_for_the_reset(monkeypatch, tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "src" / "keep.py").write_text("keep", encoding="utf-8")
+    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
+    _reach_the_wrapper(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        opencode_delegate, "run_opencode_cli", lambda **_kw: _ok_result()
+    )
+
+    successes: list[str] = []
+    monkeypatch.setattr(opencode_delegate, "_record_circuit_success", successes.append)
+
+    argv = [*_scope_argv(ws), "--task-key", "my-fixed-key"]
+    assert opencode_delegate.main(argv) == 0
+    assert successes == ["my-fixed-key"]

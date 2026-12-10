@@ -37,7 +37,7 @@ Diagnostics go to stderr. Without `--json` the tool prints `[gate] summary`.
 | 1 | operational failure: unreadable input, a missing file, a tool that could not run |
 | 2 | invalid input: bad arguments, mutually exclusive flags, a required option missing |
 | 3 | reviewer answer unusable: verdict rejected, or no finding block |
-| 4 | blocked by a gate: control path, protected path, client tier, executor-mode, missing receipt |
+| 4 | blocked by a gate: control path, protected path, client tier, executor-mode, missing receipt; a tripped circuit breaker (repeated identical task failures) also reports 4 so it is never confused with 5 (indeterminate) |
 | 5 | the gate ran but the answer is indeterminate (for example a timeout) |
 
 An unknown condition is never mapped to 0. A gate that cannot measure says so.

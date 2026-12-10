@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from tools import circuit_breaker
@@ -113,3 +114,29 @@ def test_default_report_path_is_under_solocode():
     assert circuit_breaker.DEFAULT_REPORT_FILE.parent == (
         circuit_breaker.ROOT / ".solocode"
     )
+
+
+def test_task_key_is_stable_for_the_same_prompt_and_directory(tmp_path: Path):
+    first = circuit_breaker.task_key("fix the failing test", tmp_path)
+    second = circuit_breaker.task_key("fix the failing test", tmp_path)
+
+    assert first == second
+
+
+def test_task_key_collapses_the_directory_spelling(tmp_path: Path):
+    """The same tree spelled differently is the same job, so it must collide."""
+    key = circuit_breaker.task_key("fix the failing test", tmp_path)
+
+    trailing = str(tmp_path) + os.sep
+    assert circuit_breaker.task_key("fix the failing test", trailing) == key
+    if os.name == "nt":
+        # normcase folds the drive and letter case; posix paths stay case-sensitive.
+        upper = str(tmp_path).upper()
+        assert circuit_breaker.task_key("fix the failing test", upper) == key
+
+
+def test_task_key_changes_with_the_prompt(tmp_path: Path):
+    first = circuit_breaker.task_key("fix the failing test", tmp_path)
+    second = circuit_breaker.task_key("write the missing test", tmp_path)
+
+    assert first != second
