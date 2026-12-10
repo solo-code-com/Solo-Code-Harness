@@ -692,12 +692,14 @@ _COMMANDCODE_MODELS: dict[str, dict[str, Any]] = {
 # provider POSTs to `<baseURL>/chat/completions`, and Silk serves that route at
 # the host root, so no `/v1` segment belongs in the base URL.
 # Specs verified 2026-11-17 against https://silkcompute.com/llms.txt and each
-# model page: all six ids report a 1,048,576-token context, output caps are
-# 131,072 except hy4 at 65,536, every model accepts reasoning_effort
-# low/high/max and returns reasoning in `reasoning_content`, only
-# kimi-k3.1-pro takes video, and glm-5.3 is text-only. `cost` is omitted on
-# purpose: the docs and the price table disagreed on Kimi by 2x the same day,
-# so any number here would be a guess.
+# model page: all ten ids report a 1,048,576-token context, output caps are
+# 131,072 except hy4 at 65,536 and deepseek-v4.1-flash-1017 at 262,144, every
+# model accepts reasoning_effort low/high/max and returns reasoning in
+# `reasoning_content`, only kimi-k3.1-pro takes video, and glm-5.3 is
+# text-only. The four ids added 2026-12-10 were measured against GET /models
+# and a single tool-calling request: all four return a tool_call. `cost` is
+# omitted on purpose: the docs and the price table disagreed on Kimi by 2x the
+# same day, so any number here would be a guess.
 _SILK_BASE_URL = "https://api.silkcompute.com"
 _SILK_EFFORT_VARIANTS: list[dict[str, Any]] = [
     {"id": "low", "body": {"reasoning_effort": "low"}},
@@ -772,6 +774,54 @@ _SILK_MODELS: dict[str, dict[str, Any]] = {
         "capabilities": {
             "tools": True,
             "input": ["text", "image"],
+            "output": ["text"],
+        },
+        "compatibility": {"reasoningField": "reasoning_content"},
+        "variants": _SILK_EFFORT_VARIANTS,
+    },
+    "deepseek-v4.1-flash-1017": {
+        "modelID": "deepseek-v4.1-flash-1017",
+        "name": "DeepSeek V4.1 Flash 1017 (Silk)",
+        "limit": {"context": 1048576, "output": 262144},
+        "capabilities": {
+            "tools": True,
+            "input": ["text", "image"],
+            "output": ["text"],
+        },
+        "compatibility": {"reasoningField": "reasoning_content"},
+        "variants": _SILK_EFFORT_VARIANTS,
+    },
+    "kimi-k3.1-pro": {
+        "modelID": "kimi-k3.1-pro",
+        "name": "Kimi K3.1 Pro (Silk)",
+        "limit": {"context": 1048576, "output": 131072},
+        "capabilities": {
+            "tools": True,
+            "input": ["text", "image", "video"],
+            "output": ["text"],
+        },
+        "compatibility": {"reasoningField": "reasoning_content"},
+        "variants": _SILK_EFFORT_VARIANTS,
+    },
+    "ergo-1.0-cyber": {
+        "modelID": "ergo-1.0-cyber",
+        "name": "Ergo 1.0 Cyber (Silk)",
+        "limit": {"context": 1048576, "output": 131072},
+        "capabilities": {
+            "tools": True,
+            "input": ["text"],
+            "output": ["text"],
+        },
+        "compatibility": {"reasoningField": "reasoning_content"},
+        "variants": _SILK_EFFORT_VARIANTS,
+    },
+    "qwen4-35b-a3b-uncensored": {
+        "modelID": "qwen4-35b-a3b-uncensored",
+        "name": "Qwen4 35B A3B Uncensored (Silk)",
+        "limit": {"context": 1048576, "output": 131072},
+        "capabilities": {
+            "tools": True,
+            "input": ["text"],
             "output": ["text"],
         },
         "compatibility": {"reasoningField": "reasoning_content"},
