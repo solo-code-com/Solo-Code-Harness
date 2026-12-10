@@ -1781,3 +1781,53 @@ def test_an_unrelated_issue_does_not_match():
     assert not garden._issue_matches_skip(
         "Stale skill (no source): .opencode/skill/foo/", {"bar"}
     )
+
+
+def test_invariant_anchors_unowned_project_is_clean(tmp_path: Path) -> None:
+    assert garden.check_invariant_anchors(tmp_path) == []
+
+
+def test_invariant_anchors_clean_registry(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "contracts" / "invariants.json",
+        json.dumps({"schema": 1, "invariants": [{"id": "a"}, {"id": "b"}]}),
+    )
+    _write(tmp_path / "README.md", "<!-- invariant:a -->\n<!-- invariant:b -->\n")
+    assert garden.check_invariant_anchors(tmp_path) == []
+
+
+def test_invariant_anchor_names_unknown_id(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "contracts" / "invariants.json",
+        json.dumps({"schema": 1, "invariants": [{"id": "a"}]}),
+    )
+    _write(tmp_path / "README.md", "<!-- invariant:a -->\n<!-- invariant:ghost -->\n")
+    issues = garden.check_invariant_anchors(tmp_path)
+    assert any("unknown id: ghost" in issue for issue in issues)
+
+
+def test_invariant_without_anchor_is_reported(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "contracts" / "invariants.json",
+        json.dumps({"schema": 1, "invariants": [{"id": "a"}, {"id": "b"}]}),
+    )
+    _write(tmp_path / "README.md", "<!-- invariant:a -->\n")
+    issues = garden.check_invariant_anchors(tmp_path)
+    assert any("without an anchor: b" in issue for issue in issues)
+
+
+def test_invariant_anchor_repeated_is_reported(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "contracts" / "invariants.json",
+        json.dumps({"schema": 1, "invariants": [{"id": "a"}]}),
+    )
+    _write(tmp_path / "README.md", "<!-- invariant:a -->\n")
+    _write(tmp_path / "SPEC.md", "<!-- invariant:a -->\n")
+    issues = garden.check_invariant_anchors(tmp_path)
+    assert any("repeated: a" in issue for issue in issues)
+
+
+def test_invariant_registry_unreadable_is_reported(tmp_path: Path) -> None:
+    _write(tmp_path / "contracts" / "invariants.json", "{not json")
+    issues = garden.check_invariant_anchors(tmp_path)
+    assert any("unreadable" in issue for issue in issues)
