@@ -9,8 +9,10 @@ tokens). This module enforces a deterministic Stop Rule:
     it TRIPS the circuit breaker
   - Automatically emits .solocode/TASK_FAILURE_REPORT.md containing the failure evidence
   - DOES NOT destructively rollback or delete the user's uncommitted work
-  - Exits with code 5 (CIRCUIT_BREAKER_TRIPPED), stopping further agent writes
-    and escalating to the human engineer
+  - Exits with code 4 (CIRCUIT_BREAKER_TRIPPED): 4 = blocked, the same family as
+    gov_gate's "needs a human decision", stopping further agent writes and
+    escalating to the human engineer. Code 5 is gov_gate's *indeterminate*
+    verdict, so a trip must never use it.
 
 State is kept in `.solocode/circuit-breaker-state.json`.
 """
@@ -20,6 +22,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from datetime import datetime, timezone
@@ -32,7 +35,25 @@ DEFAULT_STATE_FILE = ROOT / ".solocode" / "circuit-breaker-state.json"
 # which .gitignore already excludes, so a tripped breaker never dirties the tree.
 DEFAULT_REPORT_FILE = ROOT / ".solocode" / "TASK_FAILURE_REPORT.md"
 DEFAULT_MAX_ATTEMPTS = 3
-CIRCUIT_BREAKER_EXIT_CODE = 5
+CIRCUIT_BREAKER_EXIT_CODE = 4
+
+
+def task_key(prompt: str, directory: str | Path) -> str:
+    """A short, stable id for one brief aimed at one directory.
+
+    The directory is normalised with normcase and realpath first, because Windows
+    reports the same tree under different drive case and short paths. The key
+    deliberately ignores the per-run session id, so the same brief aimed at the
+    same tree collides across retries and re-runs.
+    """
+    norm_dir = os.path.normcase(os.path.realpath(str(directory)))
+    payload = f"{_normalize_prompt(prompt)}|{norm_dir}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _normalize_prompt(prompt: str) -> str:
+    """Collapse whitespace so line endings and wrapping do not change the key."""
+    return re.sub(r"\s+", " ", prompt).strip()
 
 
 def _normalize_error(error_text: str) -> str:
@@ -89,6 +110,7 @@ def emit_failure_report(
         f"- **Timestamp**: {datetime.now(timezone.utc).isoformat()}",
         f"- **Consecutive Failures**: {attempts} (threshold reached)",
         "- **Action Taken**: Stopped agent iteration loop immediately. Workspace preserved as-is.",
+        "- **Exit Code**: 4 = blocked (a tripped breaker needs a human decision, not a retry)",
         "",
         "## 1. Last Recorded Error",
         "```text",
