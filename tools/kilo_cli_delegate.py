@@ -252,26 +252,34 @@ def _git_porcelain(directory: str) -> str | None:
 
 
 def _report_scope(
-    before: dict[str, str] | None, directory: str, result: dict[str, Any]
+    before: dict[str, str] | None,
+    directory: str,
+    result: dict[str, Any],
+    snapshot_root: Path | None = None,
 ) -> None:
     """Report paths the run changed outside --directory; never changes the exit code.
 
     Report only. These workers are allowed to write, so a run that also touched a
     file above its target still succeeded: the line tells the orchestrator what to
-    inspect, it is not a fence around the write. Never raises: any failure from
-    either snapshot or from the reporting is swallowed, and the after-snapshot is
-    skipped entirely when the run reported an error or no before-snapshot was taken.
+    inspect, it is not a fence around the write. Both snapshots are taken at
+    ``snapshot_root``, which defaults to the repository root but is the worktree root
+    when one was created, so a worktree run is measured where the worker wrote. Never
+    raises: any failure from either snapshot or from the reporting is swallowed, and
+    the after-snapshot is skipped entirely when the run reported an error or no
+    before-snapshot was taken.
     """
     if result.get("error") or before is None:
         return
+    if snapshot_root is None:
+        snapshot_root = ROOT
     try:
         try:
-            prefix = Path(directory).resolve().relative_to(ROOT).as_posix()
+            prefix = Path(directory).resolve().relative_to(snapshot_root).as_posix()
         except ValueError:
-            # The target is outside the repository root, so nothing changed is inside.
+            # The target is outside the snapshot root, so nothing changed is inside.
             prefix = ""
         snapshot = _load_sibling("workspace_snapshot")
-        after = _snapshot(ROOT)
+        after = _snapshot(snapshot_root)
         if after is None:
             return
         changed = snapshot.changed_workspace_paths(before, after)
@@ -729,6 +737,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[worktree] path={worktree_created.path}", file=sys.stderr)
         print(f"[worktree] branch={worktree_created.branch}", file=sys.stderr)
 
+    # The scope report must read the tree the worker actually wrote: a worktree
+    # lives under .solocode/, which the workspace snapshot ignores, so the main
+    # repository root would hide every change made inside it.
+    snapshot_root = worktree_created.path if worktree_created is not None else ROOT
+
     tier_reason = tier_gate.refusal_for_project(args.directory)
     if tier_reason:
         print(f"[tier] refused: {tier_reason}", file=sys.stderr)
@@ -844,7 +857,7 @@ def main(argv: list[str] | None = None) -> int:
     log_start(args.model, len(prompt), run_id)
     start = time.monotonic()
     try:
-        before = _snapshot(ROOT)
+        before = _snapshot(snapshot_root)
     except Exception:  # noqa: BLE001 - report only, never fatal
         before = None
     result = run_kilo_cli(
@@ -858,7 +871,7 @@ def main(argv: list[str] | None = None) -> int:
     elapsed = time.monotonic() - start
 
     log_usage(args.model, len(prompt), elapsed, result, run_id)
-    _report_scope(before, args.directory, result)
+    _report_scope(before, args.directory, result, snapshot_root=snapshot_root)
 
     if not args.allow_control_paths:
         violations = control_paths.new_violations(

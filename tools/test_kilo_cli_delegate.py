@@ -1066,6 +1066,73 @@ def test_worktree_swaps_the_directory(monkeypatch, tmp_path):
     assert handed.is_relative_to(wt_path.resolve())
 
 
+def test_worktree_audit_snapshots_the_worktree_path(monkeypatch, tmp_path):
+    """Both snapshots must read the worktree: ROOT ignores .solocode/worktrees/."""
+    _reach_the_runner(monkeypatch)
+    monkeypatch.setattr(kilo_cli_delegate, "_server_healthy", lambda _url: True)
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    wt_path = ws / ".solocode" / "worktrees" / "task-1"
+    wt_path.mkdir(parents=True)
+    fake_wt = SimpleNamespace(path=wt_path, branch="jev/task-1")
+
+    monkeypatch.setattr(worktree, "dirty_paths", lambda _root: [])
+    monkeypatch.setattr(worktree, "repo_root", lambda _root: ws)
+    monkeypatch.setattr(worktree, "create", lambda *a, **k: fake_wt)
+    monkeypatch.setattr(kilo_cli_delegate, "run_kilo_cli", lambda **_kw: _ok_result())
+
+    seen: list[Path] = []
+
+    def recording_snapshot(root):
+        seen.append(root)
+        return {}
+
+    monkeypatch.setattr(kilo_cli_delegate, "_snapshot", recording_snapshot)
+
+    code = kilo_cli_delegate.main(
+        ["hello", "--no-guardrail", "--worktree", "--directory", str(ws)]
+    )
+
+    assert code == 0
+    assert seen == [wt_path, wt_path]
+
+
+def test_worktree_scope_report_catches_an_out_of_directory_write(
+    monkeypatch, tmp_path, capsys
+):
+    """A write outside --directory inside the worktree is still reported."""
+    _reach_the_runner(monkeypatch)
+    monkeypatch.setattr(kilo_cli_delegate, "_server_healthy", lambda _url: True)
+
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    wt_path = ws / ".solocode" / "worktrees" / "task-1"
+    (wt_path / "src").mkdir(parents=True)
+    (wt_path / "src" / "keep.py").write_text("keep", encoding="utf-8")
+    (wt_path / "docs").mkdir()
+    fake_wt = SimpleNamespace(path=wt_path, branch="jev/task-1")
+
+    monkeypatch.setattr(worktree, "dirty_paths", lambda _root: [])
+    monkeypatch.setattr(worktree, "repo_root", lambda _root: ws)
+    monkeypatch.setattr(worktree, "create", lambda *a, **k: fake_wt)
+
+    def fake_run(**_kwargs):
+        (wt_path / "docs" / "escaped.md").write_text("x", encoding="utf-8")
+        return _ok_result()
+
+    monkeypatch.setattr(kilo_cli_delegate, "run_kilo_cli", fake_run)
+
+    code = kilo_cli_delegate.main(
+        ["hello", "--no-guardrail", "--worktree", "--directory", str(ws / "src")]
+    )
+
+    assert code == 0
+    err = capsys.readouterr().err
+    assert "scope: 1 path(s) changed outside" in err
+    assert "docs/escaped.md" in err
+
+
 # ── pre-flight and post-run gates ────────────────────────────────────────────
 
 

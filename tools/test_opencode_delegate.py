@@ -2220,6 +2220,40 @@ def test_kilo_arm_timeout_returns_none(monkeypatch):
     assert opencode_delegate._run_kilo_fallback("brief", ns) is None
 
 
+def test_cascade_reuses_the_worktree_and_never_nests(monkeypatch, tmp_path):
+    """The kilo arm inherits the outer tree; --worktree there would fork it twice."""
+    monkeypatch.setattr(
+        opencode_delegate, "_run_kilo_fallback", _REAL_RUN_KILO_FALLBACK
+    )
+    wt_path = tmp_path / "wt"
+    wt_path.mkdir()
+
+    seen: dict = {}
+
+    class _FakeSessionControl:
+        @staticmethod
+        def run_with_tree_kill(argv, **kwargs):
+            seen["argv"] = argv
+            return opencode_delegate.subprocess.CompletedProcess(argv, 0, "OK\n", "")
+
+    real_loader = opencode_delegate._load_sibling
+
+    def loader(name):
+        if name == "session_control":
+            return _FakeSessionControl
+        return real_loader(name)
+
+    monkeypatch.setattr(opencode_delegate, "_load_sibling", loader)
+
+    ns = SimpleNamespace(directory=str(wt_path), timeout=42, no_guardrail=False)
+    result = opencode_delegate._run_kilo_fallback("brief", ns)
+
+    assert result is not None and result["text"] == "OK\n"
+    argv = seen["argv"]
+    assert "--worktree" not in argv
+    assert argv[argv.index("--directory") + 1] == str(wt_path)
+
+
 def test_worktree_refuses_a_dirty_tree(monkeypatch, tmp_path, capsys):
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -2273,6 +2307,64 @@ def test_worktree_swaps_the_directory(monkeypatch, tmp_path):
     )
     assert code == 0
     assert seen_dir == [str(wt_path)]
+
+
+def test_main_worktree_cascade_uses_the_created_worktree(monkeypatch, tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
+    _reach_the_wrapper(monkeypatch, tmp_path)
+
+    try:
+        import post_run_checks
+
+        monkeypatch.setattr(post_run_checks, "main", lambda _argv: 0)
+    except ImportError:
+        pass
+
+    wt_path = ws / ".solocode" / "worktrees" / "task-1"
+    (wt_path / "src").mkdir(parents=True)
+    fake_wt = SimpleNamespace(path=wt_path, branch="jev/x")
+    monkeypatch.setattr(worktree, "dirty_paths", lambda _root: [])
+    monkeypatch.setattr(worktree, "create", lambda *a, **k: fake_wt)
+    monkeypatch.setattr(worktree, "summary", lambda _path: "")
+
+    monkeypatch.setattr(
+        opencode_delegate,
+        "run_opencode_cli",
+        lambda **_kw: {
+            "text": "",
+            "events": [],
+            "session_id": None,
+            "tokens": None,
+            "cost": None,
+            "error": "provider exploded",
+        },
+    )
+
+    handed: list[str] = []
+
+    def spy_kilo(_prompt, args, **_kwargs):
+        handed.append(args.directory)
+        return {
+            "text": "ok",
+            "events": [],
+            "session_id": None,
+            "tokens": None,
+            "cost": None,
+            "error": None,
+            "arm": "kilo",
+        }
+
+    monkeypatch.setattr(opencode_delegate, "_run_kilo_fallback", spy_kilo)
+
+    code = opencode_delegate.main(
+        ["do it", "--no-guardrail", "--worktree", "--directory", str(ws / "src")]
+    )
+
+    assert code == 0
+    assert handed == [str(wt_path.resolve())]
+    assert handed[0].count(".solocode") == 1 and "worktrees" in handed[0]
 
 
 def test_worktree_allow_dirty_proceeds(monkeypatch, tmp_path, capsys):
