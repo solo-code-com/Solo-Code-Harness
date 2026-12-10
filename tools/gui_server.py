@@ -25,6 +25,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import queue
 import re
@@ -40,6 +41,11 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+import session_control  # noqa: E402 — needs the path fix above
+
 DOC = Path(__file__).resolve().parent / "gui" / "index.html"
 OPENCODE_JSON = ROOT / ".opencode" / "opencode.json"
 ENV_FILE = ROOT / ".env"
@@ -194,13 +200,14 @@ def run_task(
 ) -> dict[str, Any]:
     argv = build_argv(worker, brief, model, flags)
     try:
-        proc = subprocess.run(  # noqa: S603 — fixed argv, browser cannot inject
+        proc = session_control.run_with_tree_kill(
             argv,
             cwd=ROOT,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_s,
-            check=False,
         )
     except subprocess.TimeoutExpired:
         return {
@@ -282,13 +289,24 @@ _RUNNING: dict[str, Any] = {}
 _RUNNING_LOCK = threading.Lock()
 
 
+def _kill_proc_tree(proc: Any) -> None:
+    """Kill a streamed child's whole tree; fall back to the direct child."""
+    try:
+        session_control.kill_tree(proc.pid)
+    except Exception:  # noqa: BLE001 - a stop must never raise out of the handler
+        with contextlib.suppress(Exception):
+            proc.kill()
+
+
 def stop_run(run_id: str) -> bool:
     """Kill a streamed run by id. False when the id is unknown or already done."""
     with _RUNNING_LOCK:
         proc = _RUNNING.pop(run_id, None)
     if proc is None:
         return False
-    proc.kill()
+    _kill_proc_tree(proc)
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        proc.wait()
     return True
 
 
@@ -298,7 +316,9 @@ def stop_all() -> int:
         procs = list(_RUNNING.values())
         _RUNNING.clear()
     for proc in procs:
-        proc.kill()
+        _kill_proc_tree(proc)
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            proc.wait()
     return len(procs)
 
 
@@ -355,7 +375,7 @@ def stream_task(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 timed_out = True
-                proc.kill()
+                _kill_proc_tree(proc)
                 break
             try:
                 item = lines.get(timeout=min(remaining, 1.0))

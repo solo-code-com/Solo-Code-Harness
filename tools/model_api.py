@@ -45,6 +45,7 @@ from pathlib import Path
 TOOLS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS_DIR))
 import env_file  # noqa: E402
+import session_control  # noqa: E402
 
 ROOT = TOOLS_DIR.parent
 #: provider/model for the direct DeepSeek provider declared in tools/env_file.py.
@@ -447,13 +448,14 @@ def run_tool(
                 *argv,
             ]
         try:
-            proc = subprocess.run(  # noqa: S603 - pinned argv, no shell, allowlisted program
+            proc = session_control.run_with_tree_kill(
                 argv,
                 cwd=ROOT,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=900 if sandbox == "wsl" else 300,
-                check=False,
                 creationflags=_CREATE_NO_WINDOW,
             )
         except subprocess.TimeoutExpired:

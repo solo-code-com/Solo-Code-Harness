@@ -1272,14 +1272,13 @@ def _run_kilo_fallback(
     argv.append("--no-guardrail")
     _stderr(f"[cascade] kilo arm: --model {KILO_FALLBACK_MODEL}")
     try:
-        proc = subprocess.run(  # noqa: S603 - fixed argv, the prompt is data
+        proc = _load_sibling("session_control").run_with_tree_kill(
             argv,
             cwd=str(ROOT),
             text=True,
             encoding="utf-8",
             errors="replace",
             capture_output=True,
-            check=False,
             timeout=effective + 10,
             creationflags=_CREATE_NO_WINDOW,
         )

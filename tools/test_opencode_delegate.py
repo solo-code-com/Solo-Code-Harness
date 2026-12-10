@@ -2035,23 +2035,24 @@ def test_cascade_kilo_empty_stdout_keeps_primary_error(monkeypatch, tmp_path, ca
             recorded.append(kwargs)
             return tmp_path / "receipt.json"
 
+    class _EmptySessionControl:
+        @staticmethod
+        def run_with_tree_kill(argv, **_kwargs):
+            return opencode_delegate.subprocess.CompletedProcess(argv, 0, "   \n", "")
+
     real_load_sibling = opencode_delegate._load_sibling
     monkeypatch.setattr(
         opencode_delegate,
         "_load_sibling",
         lambda name: (
-            _ReceiptModule if name == "task_receipt" else real_load_sibling(name)
+            _ReceiptModule
+            if name == "task_receipt"
+            else _EmptySessionControl
+            if name == "session_control"
+            else real_load_sibling(name)
         ),
     )
 
-    class _EmptyKiloProc:
-        returncode = 0
-        stdout = "   \n"
-        stderr = ""
-
-    monkeypatch.setattr(
-        opencode_delegate.subprocess, "run", lambda *_a, **_k: _EmptyKiloProc()
-    )
     monkeypatch.setattr(
         opencode_delegate,
         "run_opencode_cli",
@@ -2169,21 +2170,21 @@ def test_kilo_arm_never_adds_a_second_guardrail(monkeypatch):
     Measured 2026-11-24: with two preambles the Kilo worker spent its budget
     reading files and timed out on a one-line prompt.
     """
-    seen: dict[str, list[str]] = {}
+    seen: dict = {}
     monkeypatch.setattr(
         opencode_delegate, "_run_kilo_fallback", _REAL_RUN_KILO_FALLBACK
     )
 
-    class Proc:
-        returncode = 0
-        stdout = "OK\n"
-        stderr = ""
+    class _FakeSessionControl:
+        @staticmethod
+        def run_with_tree_kill(argv, **kwargs):
+            seen["argv"] = argv
+            seen["kwargs"] = kwargs
+            return opencode_delegate.subprocess.CompletedProcess(argv, 0, "OK\n", "")
 
-    def fake_run(argv, **_kwargs):
-        seen["argv"] = argv
-        return Proc()
-
-    monkeypatch.setattr(opencode_delegate.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        opencode_delegate, "_load_sibling", lambda _name: _FakeSessionControl
+    )
     ns = SimpleNamespace(directory="src", timeout=42, no_guardrail=False)
     result = opencode_delegate._run_kilo_fallback("brief", ns)
 
@@ -2195,6 +2196,28 @@ def test_kilo_arm_never_adds_a_second_guardrail(monkeypatch):
     assert argv[argv.index("--timeout") + 1] == "42"
     assert argv[argv.index("--directory") + 1] == "src"
     assert "--ensure-server" in argv
+    assert seen["kwargs"]["timeout"] == 52
+
+
+def test_kilo_arm_timeout_returns_none(monkeypatch):
+    """The arm is optional: a timeout must degrade to None, not escape."""
+    monkeypatch.setattr(
+        opencode_delegate, "_run_kilo_fallback", _REAL_RUN_KILO_FALLBACK
+    )
+
+    class _TimeoutSessionControl:
+        @staticmethod
+        def run_with_tree_kill(argv, **kwargs):
+            raise opencode_delegate.subprocess.TimeoutExpired(
+                argv, kwargs.get("timeout")
+            )
+
+    monkeypatch.setattr(
+        opencode_delegate, "_load_sibling", lambda _name: _TimeoutSessionControl
+    )
+    ns = SimpleNamespace(directory="src", timeout=42, no_guardrail=False)
+
+    assert opencode_delegate._run_kilo_fallback("brief", ns) is None
 
 
 def test_worktree_refuses_a_dirty_tree(monkeypatch, tmp_path, capsys):
