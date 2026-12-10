@@ -204,16 +204,23 @@ def coverage_ratchet_check(project_path: Path, affected: bool = False) -> dict |
     )
 
 
+#: Printed by tools/runtime_probe.py on stderr when every failure it saw backed
+#: only advisory invariants. The checklist reads the marker instead of re-parsing
+#: tools/config/runtime-gate.json: its precedence rules live in the probe, and a
+#: second copy here would drift from them. `.github/scripts` is deliberately off
+#: sys.path, so the string is repeated rather than imported.
+RUNTIME_ADVISORY_MARKER = "[runtime_probe] advisory"
+
+
 def runtime_contract_check(project_path: Path) -> dict | None:
     """Run the declared runtime probes when the project has a feature map.
 
-    Advisory by default: the report is always written, but a failing probe is
-    reported and skipped rather than failed, so a new gate does not turn a flaky
-    probe into a red build. tools/config/runtime-gate.json with mode 'enforce'
-    makes it blocking. Returns None when there is no contracts/feature-map.json,
-    so a project without contracts is never governed. The config is parsed here
-    with json rather than importing tools: .github/scripts is deliberately off
-    sys.path, which is why every other gate also shells out to tools/.
+    The probe decides per invariant: it resolves the mode from
+    tools/config/runtime-gate.json and exits nonzero only when a failure blocks.
+    A nonzero exit here is therefore a blocking failure. A zero exit that still
+    printed the advisory marker is downgraded to a warning, so an advisory
+    invariant's failure cannot turn a build red. Returns None when there is no
+    contracts/feature-map.json, so a project without contracts is never governed.
     """
     gate = project_path / "tools" / "runtime_probe.py"
     feature_map = project_path / "contracts" / "feature-map.json"
@@ -222,27 +229,20 @@ def runtime_contract_check(project_path: Path) -> dict | None:
         return None
     result = run_check(
         "Runtime Contract",
-        [sys.executable, str(gate), "--root", str(project_path)],
+        [sys.executable, str(gate), "--root", str(project_path), "--gate"],
         timeout=300,
     )
-    if result["passed"]:
+    if not result["passed"]:
         return result
-    enforce = False
-    config = project_path / "tools" / "config" / "runtime-gate.json"
-    try:
-        payload = json.loads(config.read_text(encoding="utf-8"))
-        enforce = isinstance(payload, dict) and payload.get("mode") == "enforce"
-    except (OSError, json.JSONDecodeError):
-        enforce = False
-    if enforce:
-        return result
-    print_warning("Runtime Contract: advisory mode, probe failure does not block")
-    return {
-        "name": "Runtime Contract",
-        "passed": True,
-        "output": result["output"],
-        "skipped": True,
-    }
+    if RUNTIME_ADVISORY_MARKER in result.get("stderr", ""):
+        print_warning("Runtime Contract: advisory invariant failure, not blocking")
+        return {
+            "name": "Runtime Contract",
+            "passed": True,
+            "output": result["output"],
+            "skipped": True,
+        }
+    return result
 
 
 def pytest_covered_by_ratchet(project_path: Path, fast: bool) -> bool:
@@ -396,7 +396,8 @@ def run_check(
 
     ``required`` separates a mandatory tool from an optional one. A missing
     required tool is a FAILURE — the gate cannot verify what it claims to
-    verify — while a missing optional tool is a clean SKIP.
+    verify — while a missing optional tool is a clean SKIP. Both streams are
+    returned: a gate that reports on stderr is still evidence its caller needs.
     """
     print_step(f"Running: {name}")
     try:
@@ -418,17 +419,36 @@ def run_check(
             "name": name,
             "passed": passed,
             "output": result.stdout,
+            "stderr": result.stderr,
             "skipped": False,
         }
     except subprocess.TimeoutExpired:
         print_error(f"{name}: TIMEOUT")
-        return {"name": name, "passed": False, "output": "", "skipped": False}
+        return {
+            "name": name,
+            "passed": False,
+            "output": "",
+            "stderr": "",
+            "skipped": False,
+        }
     except FileNotFoundError:
         if required:
             print_error(f"{name}: required tool not found on PATH")
-            return {"name": name, "passed": False, "output": "", "skipped": False}
+            return {
+                "name": name,
+                "passed": False,
+                "output": "",
+                "stderr": "",
+                "skipped": False,
+            }
         print_warning(f"{name}: optional tool not installed, skipping")
-        return {"name": name, "passed": True, "output": "", "skipped": True}
+        return {
+            "name": name,
+            "passed": True,
+            "output": "",
+            "stderr": "",
+            "skipped": True,
+        }
 
 
 def print_summary(results: list[dict]) -> bool:

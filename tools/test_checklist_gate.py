@@ -93,7 +93,7 @@ def test_coverage_ratchet_runs_when_budget_present(tmp_path, monkeypatch) -> Non
 
     def fake_run_check(name, command, timeout=120, required=True):
         captured.update(name=name, command=command, timeout=timeout)
-        return {"name": name, "passed": True, "skipped": False}
+        return {"name": name, "passed": True, "stderr": "", "skipped": False}
 
     monkeypatch.setattr(module, "run_check", fake_run_check)
     result = module.coverage_ratchet_check(_budget_project(tmp_path))
@@ -123,7 +123,7 @@ def test_boundary_audit_runs_in_strict_mode(tmp_path, monkeypatch) -> None:
 
     def fake_run_check(name, command, timeout=120, required=True):
         captured.update(name=name, command=command)
-        return {"name": name, "passed": True, "skipped": False}
+        return {"name": name, "passed": True, "stderr": "", "skipped": False}
 
     monkeypatch.setattr(module, "run_check", fake_run_check)
     result = module.boundary_audit_check(tmp_path)
@@ -183,7 +183,7 @@ def test_schema_validation_runs_as_a_required_check(tmp_path, monkeypatch) -> No
 
     def fake_run_check(name, command, timeout=120, required=True):
         captured.update(name=name, command=command, timeout=timeout, required=required)
-        return {"name": name, "passed": True, "skipped": False}
+        return {"name": name, "passed": True, "stderr": "", "skipped": False}
 
     monkeypatch.setattr(module, "run_check", fake_run_check)
     result = module.schema_validation_check(tmp_path)
@@ -203,7 +203,7 @@ def test_schema_validation_is_not_guarded_by_exists(tmp_path, monkeypatch) -> No
 
     def fake_run_check(name, command, timeout=120, required=True):
         captured.update(command=command)
-        return {"name": name, "passed": True, "skipped": False}
+        return {"name": name, "passed": True, "stderr": "", "skipped": False}
 
     monkeypatch.setattr(module, "run_check", fake_run_check)
     module.schema_validation_check(tmp_path)
@@ -566,7 +566,13 @@ def test_the_ratchet_receives_the_affected_flag(tmp_path, monkeypatch):
 
     def fake_run_check(name, command, timeout=120, required=True):
         seen["command"] = command
-        return {"name": name, "passed": True, "output": "", "skipped": False}
+        return {
+            "name": name,
+            "passed": True,
+            "output": "",
+            "stderr": "",
+            "skipped": False,
+        }
 
     monkeypatch.setattr(module, "run_check", fake_run_check)
 
@@ -856,8 +862,9 @@ def test_runtime_contract_advisory_never_fails(tmp_path, monkeypatch):
         "run_check",
         lambda *a, **k: {
             "name": "Runtime Contract",
-            "passed": False,
-            "output": "boom",
+            "passed": True,
+            "output": "",
+            "stderr": checklist.RUNTIME_ADVISORY_MARKER,
             "skipped": False,
         },
     )
@@ -865,24 +872,19 @@ def test_runtime_contract_advisory_never_fails(tmp_path, monkeypatch):
     assert result["passed"] is True and result["skipped"] is True
 
 
-def test_runtime_contract_enforce_keeps_failure(tmp_path, monkeypatch):
+def test_runtime_contract_blocking_failure_returns_it(tmp_path, monkeypatch):
     checklist = _load_checklist()
-    (tmp_path / "tools" / "config").mkdir(parents=True)
+    (tmp_path / "tools").mkdir()
     (tmp_path / "tools" / "runtime_probe.py").write_text("", encoding="utf-8")
-    (tmp_path / "tools" / "config" / "runtime-gate.json").write_text(
-        '{"mode": "enforce"}', encoding="utf-8"
-    )
     (tmp_path / "contracts").mkdir()
     (tmp_path / "contracts" / "feature-map.json").write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(
-        checklist,
-        "run_check",
-        lambda *a, **k: {
-            "name": "Runtime Contract",
-            "passed": False,
-            "output": "boom",
-            "skipped": False,
-        },
-    )
+    blocked = {
+        "name": "Runtime Contract",
+        "passed": False,
+        "output": "boom",
+        "stderr": "",
+        "skipped": False,
+    }
+    monkeypatch.setattr(checklist, "run_check", lambda *a, **k: blocked)
     result = checklist.runtime_contract_check(tmp_path)
-    assert result["passed"] is False
+    assert result == blocked
