@@ -1626,3 +1626,7 @@ Moved verbatim out of `MEMORY.md`; the tooling these bullets name no longer exis
   `None == None` hides everything). `--allow-control-paths` is still refused with `--auto-approve`,
   and `is_harness_repo()` in `control_paths.py` is dead code - never wired into a wrapper, so it is
   NOT what permits maintenance edits; do not assume it fires.
+
+## Pruned 2026-12-10 (runtime contracts: memory headroom)
+
+- **Linux baselines now complete (2026-12-07):** `platforms.linux` held 86 baselines and 43 test counts while `platforms.win32` held 142 and 74, so half the suite was compared only on Windows. `--capture` cannot close that gap, because it returns early once a section exists and a workflow cannot commit. A full `--update` on a copy of HEAD in WSL Ubuntu 24.04.5 recorded 162 baselines and 86 test files with 3005 tests. The run used Python 3.12.3 on ext4, with ruff present and kilo, opencode, agy and gitleaks absent, which is what the ubuntu runner has. The 31 older production baselines rose by up to 34.9 points, which is what three days of drift looks like when nothing refreshes them. CI re-runs the ratchet on ubuntu 3.12 and is the authority on these numbers. The runner then corrected one file: `tools/dispatch.py` measured 85.3 on WSL and 83.0 on ubuntu-latest, so a subprocess-heavy module reads high off-runner.

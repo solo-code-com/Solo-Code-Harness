@@ -11,9 +11,9 @@
 [harness]
 version = "4.3.3"
 source = "solo-code-io/solo-code-cli"
-generated_at = "2026-12-07T09:41:10Z"
+generated_at = "2026-12-10T02:34:35Z"
 mode = "root"
-content_fingerprint = "sha256:d1e2a7a8c0e1de4a0e4204b9d575c1450454eaa4d3f2172d9e194aca29f112ed"
+content_fingerprint = "sha256:06daba8352ab7fb7bb8a88f407c1341d14668d89933eb780f0c876714d5c4b13"
 # sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
 
 # --- ENGINE STATUS (v4.3.3) ---
@@ -102,6 +102,7 @@ paths = [
     "tools/config/model-roles.json",
     "tools/config/prose-budget.json",
     "tools/config/review-policy.json",
+    "tools/config/runtime-gate.json",
     "tools/conftest.py",
     "tools/context_pack.py",
     "tools/control_paths.py",
@@ -149,6 +150,7 @@ paths = [
     "tools/router.py",
     "tools/router_eval.py",
     "tools/run_routing_eval.py",
+    "tools/runtime_probe.py",
     "tools/session_control.py",
     "tools/session_registry.py",
     "tools/shared_state.py",
@@ -226,6 +228,7 @@ paths = [
     "tools/test_router.py",
     "tools/test_router_eval.py",
     "tools/test_run_routing_eval.py",
+    "tools/test_runtime_probe.py",
     "tools/test_secret_patterns.py",
     "tools/test_security_scan_rules.py",
     "tools/test_session_control.py",

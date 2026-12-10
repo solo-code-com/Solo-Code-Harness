@@ -838,3 +838,51 @@ def test_model_catalog_offline_passes_a_resolvable_role(tmp_path, monkeypatch):
     config.write_text(json.dumps({"roles": {"main": good[0]}}), encoding="utf-8")
 
     assert catalog.model_role_issues(config) == []
+
+
+def test_runtime_contract_skips_without_feature_map(tmp_path):
+    checklist = _load_checklist()
+    assert checklist.runtime_contract_check(tmp_path) is None
+
+
+def test_runtime_contract_advisory_never_fails(tmp_path, monkeypatch):
+    checklist = _load_checklist()
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "runtime_probe.py").write_text("", encoding="utf-8")
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "contracts" / "feature-map.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(
+        checklist,
+        "run_check",
+        lambda *a, **k: {
+            "name": "Runtime Contract",
+            "passed": False,
+            "output": "boom",
+            "skipped": False,
+        },
+    )
+    result = checklist.runtime_contract_check(tmp_path)
+    assert result["passed"] is True and result["skipped"] is True
+
+
+def test_runtime_contract_enforce_keeps_failure(tmp_path, monkeypatch):
+    checklist = _load_checklist()
+    (tmp_path / "tools" / "config").mkdir(parents=True)
+    (tmp_path / "tools" / "runtime_probe.py").write_text("", encoding="utf-8")
+    (tmp_path / "tools" / "config" / "runtime-gate.json").write_text(
+        '{"mode": "enforce"}', encoding="utf-8"
+    )
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "contracts" / "feature-map.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(
+        checklist,
+        "run_check",
+        lambda *a, **k: {
+            "name": "Runtime Contract",
+            "passed": False,
+            "output": "boom",
+            "skipped": False,
+        },
+    )
+    result = checklist.runtime_contract_check(tmp_path)
+    assert result["passed"] is False

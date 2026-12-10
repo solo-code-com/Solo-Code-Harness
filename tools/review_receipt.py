@@ -90,11 +90,17 @@ _TOOLS_DIR = Path(__file__).resolve().parent
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 import review_check  # noqa: E402
+import runtime_probe  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 POLICY_PATH = Path("tools") / "config" / "review-policy.json"
-SCHEMA_VERSION = 2
-TOOL_VERSION = "2.0.0"
+SCHEMA_VERSION = 3
+
+#: Schema 2 receipts predate the index tree. They stay valid: a receipt is only
+#: ever matched to the tree it names, and forcing 173 recorded receipts to be
+#: re-authored would erase review history for no gain.
+ACCEPTED_SCHEMAS = frozenset({2, 3})
+TOOL_VERSION = "3.0.0"
 GIT = "git"
 
 # Flags that keep every diff read pure: no configured driver, no filters, no
@@ -429,8 +435,15 @@ def _valid_receipt(stored: object, tree_hash: str) -> bool:
     """
     if not isinstance(stored, dict):
         return False
-    if isinstance(stored.get("schema"), bool) or stored.get("schema") != SCHEMA_VERSION:
+    if (
+        isinstance(stored.get("schema"), bool)
+        or stored.get("schema") not in ACCEPTED_SCHEMAS
+    ):
         return False
+    if stored.get("schema") == 3:
+        index_tree = stored.get("index_tree")
+        if not isinstance(index_tree, str) or not index_tree.strip():
+            return False
     if stored.get("tree_hash") != tree_hash:
         return False
     if stored.get("code_hash") != tree_hash:
@@ -574,6 +587,12 @@ def record_receipt(
     policy = load_policy(root)
     change = compute_change_set(root, git)
     tree_hash = str(change["tree_hash"])
+    try:
+        index_tree = runtime_probe.current_index_tree(root, git)
+    except RuntimeError as exc:
+        raise ReceiptError(
+            f"cannot record a receipt without an index tree: {exc}"
+        ) from exc
 
     if requires_receipt(policy, change) and findings_path is None:
         raise ReceiptError(
@@ -604,6 +623,7 @@ def record_receipt(
         "schema": SCHEMA_VERSION,
         "tree_hash": tree_hash,
         "code_hash": tree_hash,
+        "index_tree": index_tree,
         "guard_hash": guard_hash(root),
         "guard_files": _guard_file_hashes(root),
         "tests_meta": tests_meta(root, git),
@@ -630,6 +650,37 @@ def record_receipt(
     except OSError as exc:
         raise ReceiptError(f"could not write receipt ({path}): {exc}") from exc
     return path, receipt
+
+
+def _runtime_evidence(
+    root: Path, stored: dict[str, object], git: str
+) -> tuple[str, str, str]:
+    """Return (status, reason, index_tree) for contract-backed runtime evidence.
+
+    'absent' when the project carries no feature map, 'pass' when a passing report
+    covers the index tree, 'fail' when it does not, 'error' when the index tree
+    cannot be read. Only the caller decides whether a non-pass blocks.
+    """
+    if not (Path(root) / "contracts" / "feature-map.json").is_file():
+        return "absent", "", ""
+    try:
+        index_tree = str(runtime_probe.current_index_tree(root, git))
+    except RuntimeError as exc:
+        return "error", str(exc), ""
+    recorded = stored.get("index_tree")
+    if isinstance(recorded, str) and recorded and recorded != index_tree:
+        return (
+            "fail",
+            f"receipt index_tree {recorded} does not match {index_tree}",
+            index_tree,
+        )
+    if runtime_probe.report_ok(runtime_probe.read_report(root, index_tree)):
+        return "pass", "", index_tree
+    return (
+        "fail",
+        f"no passing runtime report for index tree {index_tree}; run python tools/runtime_probe.py",
+        index_tree,
+    )
 
 
 def verify(root: Path = ROOT, git: str = GIT) -> dict[str, object]:
@@ -730,11 +781,28 @@ def verify(root: Path = ROOT, git: str = GIT) -> dict[str, object]:
         )
         return result
 
+    runtime_status, runtime_reason, index_tree = _runtime_evidence(root, stored, git)
+    mode = runtime_probe.gate_mode(root)
+    result["runtime"] = {"status": runtime_status, "mode": mode}
+    if index_tree:
+        result["index_tree"] = index_tree
+    runtime_note = ""
+    if runtime_status in ("fail", "error"):
+        if mode == "enforce":
+            result["exit_code"] = 1
+            result["reason"] = (
+                f"review required: {measured} - runtime evidence not satisfied "
+                f"for tree {index_tree or 'unknown'}: {runtime_reason}"
+            )
+            return result
+        runtime_note = f" - runtime advisory: {runtime_reason}"
+
     result["receipt"] = str(path)
     result["reason"] = (
         f"review recorded for tree {tree_hash} by {stored.get('reviewer')} / "
         f"{stored.get('model')} at {stored.get('recorded_at')}"
     )
+    result["reason"] += runtime_note
     if isinstance(rationale, str) and rationale.strip():
         result["reason"] += f" - rationale: {rationale}"
     return result

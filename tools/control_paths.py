@@ -27,6 +27,7 @@ from pathlib import Path
 #: stale `.harness.lock.bak` is not read as the lock file itself.
 CONTROL_PATHS: tuple[str, ...] = (
     "tools/",
+    "contracts/",
     ".github/scripts/",
     ".kilo/hooks/",
     ".claude/hooks/",

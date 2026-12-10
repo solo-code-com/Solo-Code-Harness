@@ -192,3 +192,10 @@ def test_new_violations_reports_a_file_that_appeared_and_one_that_vanished(tmp_p
     assert control_paths.new_violations(
         before, after, before_digests=digests, root=tmp_path
     ) == ["tools/b.py"]
+
+
+def test_contracts_directory_is_a_control_path():
+    assert "contracts/" in control_paths.CONTROL_PATHS
+    assert control_paths.violations_in(["contracts/feature-map.json"]) == [
+        "contracts/feature-map.json"
+    ]

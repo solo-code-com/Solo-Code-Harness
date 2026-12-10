@@ -562,3 +562,11 @@ Kho chính thức: <https://github.com/solo-code-com/Solo-Code-Harness> (MIT).
 ## Giấy phép
 
 MIT.
+
+<!-- Behavioural invariants: each id below must exist in contracts/invariants.json. -->
+<!-- invariant:tier-gate-fail-closed -->
+<!-- invariant:tier-gate-tier-set -->
+<!-- invariant:context-pack-defaults -->
+<!-- invariant:context-pack-read-missing-is-empty -->
+<!-- invariant:control-paths-fence -->
+<!-- invariant:control-paths-shape -->

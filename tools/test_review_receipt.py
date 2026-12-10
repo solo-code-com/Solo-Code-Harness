@@ -67,6 +67,7 @@ RECEIPT_FIELDS = {
     "schema",
     "tree_hash",
     "code_hash",
+    "index_tree",
     "guard_hash",
     "guard_files",
     "tests_meta",
@@ -183,6 +184,57 @@ def _accepted_report(tmp_path: Path) -> Path:
         encoding="utf-8",
     )
     return report
+
+
+def _feature_map(root: Path) -> None:
+    path = root / "contracts" / "feature-map.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "features": {
+                    "demo": {
+                        "module": "tools/base.py",
+                        "risk": "high",
+                        "probes": [
+                            {
+                                "id": "p1",
+                                "command": ["@python", "-c", "raise SystemExit(0)"],
+                            }
+                        ],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _runtime_config(root: Path, mode: str) -> None:
+    path = root / "tools" / "config" / "runtime-gate.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"schema": 1, "mode": mode}), encoding="utf-8")
+
+
+def _runtime_report(root: Path, index_tree: str, ok: bool = True) -> None:
+    path = root / ".solocode" / "runtime" / f"{index_tree}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "index_tree": index_tree,
+                "summary": {
+                    "total": 1,
+                    "pass": 1 if ok else 0,
+                    "fail": 0 if ok else 1,
+                    "ok": ok,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
 
 
 def test_same_tree_hashes_identically(tmp_path: Path) -> None:
@@ -391,7 +443,7 @@ def test_receipt_json_has_exactly_the_documented_fields(tmp_path: Path) -> None:
     stored = json.loads(path.read_text(encoding="utf-8"))
 
     assert set(stored) == RECEIPT_FIELDS | {"findings"}
-    assert stored["schema"] == 2
+    assert stored["schema"] == 3
     assert isinstance(stored["schema"], int) and not isinstance(stored["schema"], bool)
     assert len(stored["tree_hash"]) == 64
     assert stored["code_hash"] == stored["tree_hash"]
@@ -1024,6 +1076,137 @@ def test_verify_large_change_receipt_with_findings_ok(tmp_path: Path) -> None:
     assert decision["exit_code"] == 0
     assert decision["receipt"] is not None
     assert tool.main(["verify"], root=root) == 0
+
+
+# --- runtime evidence --------------------------------------------------------
+
+
+def test_verify_accepts_a_schema_two_receipt(tmp_path: Path) -> None:
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _over_threshold(root)
+    path, _ = tool.record_receipt(
+        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
+    )
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    stored["schema"] = 2
+    stored.pop("index_tree", None)
+    path.write_text(json.dumps(stored, indent=2) + "\n", encoding="utf-8")
+    assert tool.main(["verify"], root=root) == 0
+
+
+def test_verify_rejects_schema_three_without_index_tree(tmp_path: Path) -> None:
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _over_threshold(root)
+    path, _ = tool.record_receipt(
+        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
+    )
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    stored["index_tree"] = ""
+    path.write_text(json.dumps(stored, indent=2) + "\n", encoding="utf-8")
+    assert tool.main(["verify"], root=root) == 2
+
+
+def test_verify_runtime_absent_without_feature_map(tmp_path: Path) -> None:
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _over_threshold(root)
+    tool.record_receipt(
+        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
+    )
+    result = tool.verify(root)
+    assert result["runtime"]["status"] == "absent"
+    assert "runtime" not in result["reason"]
+    assert tool.main(["verify"], root=root) == 0
+
+
+def test_verify_runtime_advisory_fails_open(tmp_path: Path) -> None:
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _over_threshold(root)
+    tool.record_receipt(
+        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
+    )
+    _feature_map(root)
+    result = tool.verify(root)
+    assert result["runtime"]["status"] == "fail"
+    assert "runtime advisory" in result["reason"]
+    assert tool.main(["verify"], root=root) == 0
+
+
+def test_verify_runtime_enforce_blocks_without_report(tmp_path: Path) -> None:
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _over_threshold(root)
+    tool.record_receipt(
+        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
+    )
+    _feature_map(root)
+    _runtime_config(root, "enforce")
+    result = tool.verify(root)
+    assert result["exit_code"] == 1
+    assert "runtime evidence not satisfied" in result["reason"]
+    assert tool.main(["verify"], root=root) == 1
+
+
+def test_verify_runtime_enforce_passes_with_report(tmp_path: Path) -> None:
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _over_threshold(root)
+    tool.record_receipt(
+        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
+    )
+    _feature_map(root)
+    _runtime_config(root, "enforce")
+    index_tree = tool.runtime_probe.current_index_tree(root)
+    _runtime_report(root, index_tree)
+    assert tool.main(["verify"], root=root) == 0
+
+
+def test_runtime_evidence_reports_index_tree_mismatch(
+    tmp_path: Path, monkeypatch
+) -> None:
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _feature_map(root)
+    monkeypatch.setattr(
+        tool.runtime_probe, "current_index_tree", lambda *a, **k: "cafebabe"
+    )
+    status, reason, _ = tool._runtime_evidence(root, {"index_tree": "deadbeef"}, "git")
+    assert status == "fail"
+    assert "does not match" in reason
+
+
+def test_record_without_index_tree_raises(tmp_path: Path, monkeypatch) -> None:
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _over_threshold(root)
+
+    def _boom(*a, **k):
+        raise RuntimeError("no git")
+
+    monkeypatch.setattr(tool.runtime_probe, "current_index_tree", _boom)
+    with pytest.raises(tool.ReceiptError):
+        tool.record_receipt(
+            "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
+        )
+
+
+def test_runtime_evidence_error_when_index_tree_unreadable(
+    tmp_path: Path, monkeypatch
+) -> None:
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _feature_map(root)
+
+    def _boom(*a, **k):
+        raise RuntimeError("no git")
+
+    monkeypatch.setattr(tool.runtime_probe, "current_index_tree", _boom)
+    status, reason, _ = tool._runtime_evidence(root, {}, "git")
+    assert status == "error"
+    assert "no git" in reason
 
 
 # --- code-only hash, guard set and test strength -----------------------------

@@ -37,6 +37,7 @@ WHITELIST = (
     "tools/review_check.py",
     "tools/review_pack.py",
     "tools/review_receipt.py",
+    "tools/runtime_probe.py",
     "tools/tier_gate.py",
     "tools/validate_schemas.py",
     "tools/workspace_snapshot.py",

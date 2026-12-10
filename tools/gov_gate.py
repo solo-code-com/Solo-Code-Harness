@@ -229,6 +229,36 @@ def verify(mode: str, root: Path) -> dict[str, object]:
     )
 
 
+def _runtime_block(root: Path) -> dict[str, object] | None:
+    """Return a blocking envelope when enforce mode lacks passing runtime evidence.
+
+    None means "proceed": no feature map, advisory mode, or a passing report for
+    the current index tree. Refusing here keeps a receipt from attesting to a tree
+    whose probes were never run.
+    """
+    if not (root / "contracts" / "feature-map.json").is_file():
+        return None
+    from tools import runtime_probe
+
+    if runtime_probe.gate_mode(root) != "enforce":
+        return None
+    try:
+        index_tree = runtime_probe.current_index_tree(root)
+    except RuntimeError as exc:
+        return _envelope(
+            "record-single-shot", 2, f"runtime check unavailable: {exc}", {}
+        )
+    if runtime_probe.report_ok(runtime_probe.read_report(root, index_tree)):
+        return None
+    return _envelope(
+        "record-single-shot",
+        5,
+        f"no passing runtime evidence for index tree {index_tree}; "
+        "run python tools/runtime_probe.py",
+        {"index_tree": index_tree},
+    )
+
+
 def record_single_shot(
     answer: Path,
     reviewer: str | None,
@@ -244,6 +274,9 @@ def record_single_shot(
             "--reviewer and --model are both required",
             {},
         )
+    blocked = _runtime_block(root)
+    if blocked is not None:
+        return blocked
     if not answer.is_file():
         return _envelope(gate, 1, f"answer not found: {answer}", {})
 

@@ -204,6 +204,47 @@ def coverage_ratchet_check(project_path: Path, affected: bool = False) -> dict |
     )
 
 
+def runtime_contract_check(project_path: Path) -> dict | None:
+    """Run the declared runtime probes when the project has a feature map.
+
+    Advisory by default: the report is always written, but a failing probe is
+    reported and skipped rather than failed, so a new gate does not turn a flaky
+    probe into a red build. tools/config/runtime-gate.json with mode 'enforce'
+    makes it blocking. Returns None when there is no contracts/feature-map.json,
+    so a project without contracts is never governed. The config is parsed here
+    with json rather than importing tools: .github/scripts is deliberately off
+    sys.path, which is why every other gate also shells out to tools/.
+    """
+    gate = project_path / "tools" / "runtime_probe.py"
+    feature_map = project_path / "contracts" / "feature-map.json"
+    if not (gate.exists() and feature_map.exists()):
+        print_warning("No runtime contracts, skipping Runtime Contract")
+        return None
+    result = run_check(
+        "Runtime Contract",
+        [sys.executable, str(gate), "--root", str(project_path)],
+        timeout=300,
+    )
+    if result["passed"]:
+        return result
+    enforce = False
+    config = project_path / "tools" / "config" / "runtime-gate.json"
+    try:
+        payload = json.loads(config.read_text(encoding="utf-8"))
+        enforce = isinstance(payload, dict) and payload.get("mode") == "enforce"
+    except (OSError, json.JSONDecodeError):
+        enforce = False
+    if enforce:
+        return result
+    print_warning("Runtime Contract: advisory mode, probe failure does not block")
+    return {
+        "name": "Runtime Contract",
+        "passed": True,
+        "output": result["output"],
+        "skipped": True,
+    }
+
+
 def pytest_covered_by_ratchet(project_path: Path, fast: bool) -> bool:
     """True when coverage_gate.py runs the suite, so a second run is wasted.
 
@@ -699,6 +740,11 @@ def main():
     )
     if coverage_result is not None:
         results.append(coverage_result)
+
+    # Runtime Contract — executable evidence for governed modules, advisory first
+    runtime_result = runtime_contract_check(project_path)
+    if runtime_result is not None:
+        results.append(runtime_result)
 
     if npm.exists():
         results.append(
