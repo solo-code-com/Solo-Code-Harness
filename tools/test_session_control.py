@@ -30,6 +30,19 @@ _SLEEP_CHILD = (
     "time.sleep(120)\n"
 )
 
+#: Same tree, but both pids are written: run_with_tree_kill raises before it can
+#: hand back the direct child, so the child reports its own pid from inside.
+_SLEEP_CHILD_BOTH_PIDS = (
+    "import os, subprocess, sys, time\n"
+    "grand = subprocess.Popen(\n"
+    "    [sys.executable, '-c', 'import time; time.sleep(120)'],\n"
+    "    stdout=subprocess.DEVNULL,\n"
+    "    stderr=subprocess.DEVNULL,\n"
+    ")\n"
+    "open(sys.argv[1], 'w', encoding='utf-8').write(f'{os.getpid()} {grand.pid}')\n"
+    "time.sleep(120)\n"
+)
+
 
 def _load(name: str, path: Path):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -319,6 +332,64 @@ def test_posix_descendant_walk_is_a_no_op_where_ps_is_absent(mods, monkeypatch):
     _, control = mods
     monkeypatch.setattr(control.subprocess, "run", _no_ps)
     assert control._descendant_pids_windows_free(os.getpid()) == []
+
+
+# ── run_with_tree_kill ───────────────────────────────────────────────────────
+
+
+def test_run_with_tree_kill_happy_path_returns_completed_process(mods):
+    _, control = mods
+    argv = [sys.executable, "-c", "print('ok')"]
+
+    result = control.run_with_tree_kill(argv, timeout=30)
+
+    assert result.returncode == 0
+    assert result.stdout.strip() == "ok"
+    assert result.args == argv
+
+
+def test_run_with_tree_kill_timeout_kills_the_whole_tree(mods, tmp_path):
+    """The grandchild is the witness: a kill that stops at the child leaves it."""
+    _, control = mods
+    pid_file = tmp_path / "both.pid"
+    argv = [sys.executable, "-c", _SLEEP_CHILD_BOTH_PIDS, str(pid_file)]
+    child_pid = 0
+    grandchild_pid = 0
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            control.run_with_tree_kill(argv, timeout=3)
+
+        child_pid, grandchild_pid = [
+            int(part) for part in pid_file.read_text(encoding="utf-8").split()
+        ]
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and (
+            control.session_registry.pid_alive(child_pid)
+            or control.session_registry.pid_alive(grandchild_pid)
+        ):
+            time.sleep(0.05)
+        assert control.session_registry.pid_alive(child_pid) is False
+        assert control.session_registry.pid_alive(grandchild_pid) is False
+    finally:
+        _force_cleanup(control, [child_pid, grandchild_pid])
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Job Objects are Windows-only")
+def test_win_job_kill_on_close_terminates_the_process(mods):
+    _, control = mods
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    job, handle = 0, 0
+    try:
+        job, handle = control._assign_to_win_job(proc.pid)
+        assert job != 0 and handle != 0
+        control._close_win_job(job, handle)
+        job, handle = 0, 0
+        proc.wait(timeout=15)
+        assert control.session_registry.pid_alive(proc.pid) is False
+    finally:
+        if job or handle:
+            control._close_win_job(job, handle)
+        _force_cleanup(control, [proc.pid])
 
 
 # ── prune / forget ───────────────────────────────────────────────────────────

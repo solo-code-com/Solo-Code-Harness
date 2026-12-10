@@ -358,20 +358,78 @@ def test_executor_mode_endpoint_toggles(server, monkeypatch):
 # ── stop ─────────────────────────────────────────────────────────────────────
 
 
-def test_stop_run_and_stop_all():
+def test_stop_run_and_stop_all(monkeypatch):
     mod = _load()
-    killed: list[int] = []
+    signalled: list[int] = []
+    fell_back: list[int] = []
+    waited: list[int] = []
+
+    def spy_kill_tree(pid):
+        signalled.append(pid)
+        return [pid]
+
+    monkeypatch.setattr(mod.session_control, "kill_tree", spy_kill_tree)
 
     class FakeProc:
-        def kill(self):
-            killed.append(1)
+        def __init__(self, pid):
+            self.pid = pid
 
-    mod._RUNNING["a"] = FakeProc()
-    mod._RUNNING["b"] = FakeProc()
+        def kill(self):
+            fell_back.append(self.pid)
+
+        def wait(self, timeout=None):
+            waited.append(self.pid)
+
+    mod._RUNNING["a"] = FakeProc(4242)
+    mod._RUNNING["b"] = FakeProc(4243)
     assert mod.stop_run("a") is True
     assert mod.stop_run("a") is False  # already gone
     assert mod.stop_all() == 1
-    assert len(killed) == 2
+    assert signalled == [4242, 4243]
+    assert waited == [4242, 4243]
+    assert fell_back == []
+
+
+def test_stop_run_falls_back_to_the_direct_child(monkeypatch):
+    """A tree kill that refuses must still stop the child, not raise out of stop."""
+
+    def failing_kill_tree(pid):
+        raise RuntimeError(f"cannot kill tree {pid}")
+
+    mod = _load()
+    monkeypatch.setattr(mod.session_control, "kill_tree", failing_kill_tree)
+    killed: list[int] = []
+
+    class FakeProc:
+        pid = 4242
+
+        def kill(self):
+            killed.append(self.pid)
+
+        def wait(self, timeout=None):
+            return None
+
+    mod._RUNNING["a"] = FakeProc()
+    assert mod.stop_run("a") is True
+    assert killed == [4242]
+
+
+def test_run_task_reports_a_timeout(monkeypatch):
+    mod = _load()
+    monkeypatch.setattr(mod, "build_argv", lambda *a, **k: ["worker"])
+
+    def fake_run_with_tree_kill(argv, **kwargs):
+        raise mod.subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+
+    monkeypatch.setattr(
+        mod.session_control, "run_with_tree_kill", fake_run_with_tree_kill
+    )
+
+    result = mod.run_task("opencode", "brief", None, {}, 30)
+
+    assert result["returncode"] is None
+    assert result["stdout"] == ""
+    assert result["stderr"] == "timeout after 30s"
 
 
 def test_stop_endpoint_unknown_run(server):

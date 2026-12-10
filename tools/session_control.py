@@ -21,6 +21,8 @@ Two rules shape the design:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import ctypes
 import json
 import os
 import subprocess  # noqa: S404 — fixed argv, no shell
@@ -103,6 +105,124 @@ def wait_for_exit(pid: int, timeout_s: float = _KILL_TIMEOUT_S) -> bool:
             return True
         time.sleep(_POLL_INTERVAL_S)
     return not session_registry.pid_alive(pid)
+
+
+def _assign_to_win_job(pid: int) -> tuple[int, int]:
+    """Put ``pid`` in a kill-on-close Job Object; (0, 0) when Windows says no.
+
+    A plain child kill leaves any grandchild a worker spawned alive, so the job
+    handle is held for the caller to close: ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE``
+    then takes the whole tree down with it. Every failure is best-effort — the run
+    itself must not fail because the fence could not be built.
+    """
+    if sys.platform == "win32":  # pragma: no cover - Windows-only Job Object path
+        job = 0
+        proc_handle = 0
+        try:
+            import win_sandbox
+
+            k32, _adv = win_sandbox._bindings()
+            k32.OpenProcess.argtypes = [
+                ctypes.c_uint32,
+                ctypes.c_int,
+                ctypes.c_uint32,
+            ]
+            k32.OpenProcess.restype = ctypes.c_void_p
+            job = k32.CreateJobObjectW(None, None) or 0
+            if not job:
+                return (0, 0)
+            limits = win_sandbox.JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            limits.BasicLimitInformation.LimitFlags = (
+                win_sandbox.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            )
+            if (
+                k32.SetInformationJobObject(
+                    job,
+                    win_sandbox.JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    ctypes.byref(limits),
+                    ctypes.sizeof(limits),
+                )
+                == 0
+            ):
+                raise OSError("SetInformationJobObject failed")
+            # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+            proc_handle = k32.OpenProcess(0x0100 | 0x0001, False, pid) or 0
+            if not proc_handle:
+                raise OSError("OpenProcess failed")
+            if k32.AssignProcessToJobObject(job, proc_handle) == 0:
+                raise OSError("AssignProcessToJobObject failed")
+            return (job, proc_handle)
+        except Exception:  # noqa: BLE001 - a fence that cannot be built is not fatal
+            _close_win_job(job, proc_handle)
+            return (0, 0)
+    return (0, 0)
+
+
+def _close_win_job(job_handle: int, proc_handle: int) -> None:
+    """Close the Job Object and process handles; never raises.
+
+    Closing the job is the kill: with ``KILL_ON_JOB_CLOSE`` set, any process still
+    in it — a grandchild that outlived the direct child — is terminated here.
+    """
+    if sys.platform == "win32":  # pragma: no cover - Windows-only Job Object path
+        try:
+            import win_sandbox
+
+            k32, _adv = win_sandbox._bindings()
+            for handle in (job_handle, proc_handle):
+                if handle:
+                    k32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001 - teardown must not mask the real result
+            return None
+    return None
+
+
+def run_with_tree_kill(
+    argv: list[str],
+    *,
+    timeout: float | None = None,
+    cwd: str | os.PathLike[str] | None = None,
+    env: dict[str, str] | None = None,
+    text: bool = True,
+    encoding: str = "utf-8",
+    errors: str = "replace",
+    creationflags: int = 0,
+    capture_output: bool = True,
+) -> subprocess.CompletedProcess:
+    """Run ``argv`` like ``subprocess.run`` and kill the whole tree on timeout.
+
+    ``subprocess.run(timeout=...)`` kills only the direct child, so a worker that
+    spawned helpers of its own left them running. On ``TimeoutExpired`` this kills
+    the tree, reaps the direct child, then raises a fresh ``TimeoutExpired``: every
+    caller already handles that exception, and a sentinel return would hide which
+    command timed out.
+    """
+    streams = subprocess.PIPE if capture_output else None
+    proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
+        argv,
+        cwd=cwd,
+        env=env,
+        stdout=streams,
+        stderr=streams,
+        text=text,
+        encoding=encoding,
+        errors=errors,
+        creationflags=creationflags,
+    )
+    job_handle, proc_handle = _assign_to_win_job(proc.pid)
+    try:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(Exception):
+                kill_tree(proc.pid)
+            stdout, stderr = proc.communicate()
+            raise subprocess.TimeoutExpired(
+                argv, timeout, output=stdout, stderr=stderr
+            ) from None
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+    finally:
+        _close_win_job(job_handle, proc_handle)
 
 
 def interrupt(

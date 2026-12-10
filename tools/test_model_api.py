@@ -559,3 +559,24 @@ def test_truncate_output_writes_no_spill_for_a_credential_path(spill_dir, monkey
     monkeypatch.setattr(model_api, "SPILL_DIR", spill_dir)
     model_api.truncate_output("A" * 9000, budget=2000, label=".env")
     assert list(spill_dir.glob("*.txt")) == []
+
+
+def test_run_command_timeout_returns_the_timeout_string(monkeypatch):
+    """The model reads the timeout as text; the exact wording is the contract."""
+
+    def fake_run_with_tree_kill(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+
+    monkeypatch.setattr(
+        model_api.session_control, "run_with_tree_kill", fake_run_with_tree_kill
+    )
+
+    result = model_api.run_tool(
+        "run_command",
+        {"argv": ["python3", "-c", "pass"]},
+        allow_dirs=[],
+        allow_programs={"python3"},
+        sandbox="",
+    )
+
+    assert result == "error: the command timed out after 300s"
