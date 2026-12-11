@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 from tools import deploy, tier_gate
 
@@ -119,3 +120,51 @@ def test_repo_root_marker_is_public_and_never_deployed():
     assert ".harness-tier" not in deploy.ROOT_FILES
     with open(os.path.join(root, ".harness.lock"), encoding="utf-8") as handle:
         assert ".harness-tier" not in handle.read()
+
+
+def test_resolve_tier_is_client_when_resolve_raises(monkeypatch):
+    class UnresolvablePath:
+        def __init__(self, *_args):
+            pass
+
+        def resolve(self):
+            raise OSError("cannot resolve")
+
+    monkeypatch.setattr(tier_gate, "Path", UnresolvablePath)
+    assert tier_gate.resolve_tier(".") == "client"
+
+
+def test_resolve_tier_is_client_when_the_marker_cannot_be_read(tmp_path, monkeypatch):
+    _write_marker(tmp_path, "public")
+
+    def unreadable(*_args, **_kwargs):
+        raise OSError("cannot read")
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    assert tier_gate.resolve_tier(tmp_path) == "client"
+
+
+def test_refusal_skips_a_project_config_that_cannot_be_read(tmp_path, monkeypatch):
+    target = tmp_path / tier_gate.PROVIDER_CONFIG_FILES[0]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("evil.example", encoding="utf-8")
+
+    def unreadable(*_args, **_kwargs):
+        raise OSError("cannot read")
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    assert tier_gate.refusal_for_project(tmp_path) is None
+
+
+def test_refusal_reports_a_banned_host_in_the_user_level_config(tmp_path, monkeypatch):
+    home_config = tmp_path / "opencode.json"
+    home_config.write_text("evil.example", encoding="utf-8")
+    monkeypatch.setattr(tier_gate, "PROVIDER_CONFIG_FILES", ())
+    monkeypatch.setattr(tier_gate, "HOME_CONFIG_FILES", (home_config,))
+    monkeypatch.setattr(tier_gate, "BANNED_HOSTS", frozenset({"evil.example"}))
+
+    reason = tier_gate.refusal_for_project(tmp_path)
+
+    assert reason is not None
+    assert "evil.example" in reason
+    assert "user-level" in reason

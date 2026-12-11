@@ -7,6 +7,7 @@ import importlib.util
 import json
 import sys
 import threading
+import types
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -18,7 +19,7 @@ SCRIPT = ROOT / "tools" / "gui_server.py"
 
 
 def _load():
-    spec = importlib.util.spec_from_file_location("gui_server_under_test", SCRIPT)
+    spec = importlib.util.spec_from_file_location("tools.gui_server", SCRIPT)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
@@ -510,3 +511,268 @@ def test_run_task_sanitizes_stdout(monkeypatch):
     assert result["returncode"] == 0
     assert chr(27) not in result["stdout"]
     assert "red" in result["stdout"]
+
+
+# ── workbench (read-mostly view) ─────────────────────────────────────────────
+
+
+def test_workbench_endpoint_requires_token_and_has_five_keys(server, monkeypatch):
+    mod, port = server
+    fake_session = {
+        "run_id": "run-1",
+        "worker": "opencode",
+        "state": "running",
+        "pid": 4242,
+    }
+    monkeypatch.setattr(mod.session_registry, "list_sessions", lambda: [fake_session])
+    monkeypatch.setattr(
+        mod.restore,
+        "list_snapshots",
+        lambda root: ["restore-20260101-000000-abcdef"],
+    )
+    monkeypatch.setattr(mod, "list_worktrees", lambda root=None, limit=20: [])
+    monkeypatch.setattr(
+        mod.gov_gate,
+        "status",
+        lambda root, deep=False: {
+            "ok": True,
+            "code": 0,
+            "gate": "status",
+            "summary": "tier=public executor_mode=True staged=0",
+            "details": {},
+        },
+    )
+
+    assert _call(port, "/api/workbench")[0] == 403
+
+    status, body = _call(port, "/api/workbench", token="tok123")  # noqa: S106
+    payload = json.loads(body)
+    assert status == 200
+    assert set(payload) == {
+        "sessions",
+        "worktrees",
+        "snapshots",
+        "gov_status",
+        "changes",
+    }
+    assert payload["sessions"] == [fake_session]
+    assert payload["worktrees"] == []
+    assert payload["snapshots"] == ["restore-20260101-000000-abcdef"]
+    assert payload["gov_status"]["summary"].startswith("tier=")
+    assert set(payload["changes"]) == {"status", "diffstat"}
+
+
+def test_the_workbench_page_renders_a_worktrees_panel(server):
+    """There is no DOM in CI, so the page is checked structurally; the panel
+    exists, the head is truncated, and no HTML sink is present.
+    """
+    _, port = server
+    status, body = _call(port, "/")
+
+    assert status == 200
+    assert 'id="work-worktrees"' in body
+    assert "(không có worktree)" in body
+    assert "slice(0, 8)" in body
+    assert "innerHTML" not in body
+
+
+def test_interrupt_rejects_bad_run_ids_and_forwards_a_good_one(server, monkeypatch):
+    mod, port = server
+    seen: list[str] = []
+
+    def fake_interrupt(run_id, **_kwargs):
+        seen.append(run_id)
+        return {"run_id": run_id, "killed": True}
+
+    monkeypatch.setattr(mod.session_control, "interrupt", fake_interrupt)
+
+    for bad in ("", "run 1", "run/1"):
+        status, _ = _call(
+            port,
+            "/api/sessions/interrupt",
+            token="tok123",  # noqa: S106 — test fixture
+            method="POST",
+            payload={"run_id": bad},
+        )
+        assert status == 400
+    assert seen == []
+
+    status, body = _call(
+        port,
+        "/api/sessions/interrupt",
+        token="tok123",  # noqa: S106 — test fixture
+        method="POST",
+        payload={"run_id": "run-1"},
+    )
+    assert status == 200
+    assert json.loads(body)["killed"] is True
+    assert seen == ["run-1"]
+
+
+def test_restore_plan_validates_the_run_id(server, monkeypatch):
+    mod, port = server
+    monkeypatch.setattr(mod.restore, "load", lambda root, run_id: {"run_id": run_id})
+    monkeypatch.setattr(
+        mod.restore,
+        "plan",
+        lambda root, snapshot: {
+            "restore": ["a.py"],
+            "create": ["b.py"],
+            "delete": [],
+            "unchanged": ["c.py", "d.py"],
+        },
+    )
+
+    for bad in ("abc", "../restore-20260101-000000-abcdef"):
+        status, _ = _call(
+            port,
+            "/api/restore/plan",
+            token="tok123",  # noqa: S106 — test fixture
+            method="POST",
+            payload={"run_id": bad},
+        )
+        assert status == 400
+
+    status, body = _call(
+        port,
+        "/api/restore/plan",
+        token="tok123",  # noqa: S106 — test fixture
+        method="POST",
+        payload={"run_id": "restore-20260101-000000-abcdef"},
+    )
+    assert status == 200
+    plan = json.loads(body)
+    assert {key: len(plan[key]) for key in plan} == {
+        "restore": 1,
+        "create": 1,
+        "delete": 0,
+        "unchanged": 2,
+    }
+
+
+def test_state_includes_the_meter(server):
+    _, port = server
+    status, body = _call(port, "/api/state", token="tok123")  # noqa: S106 — test fixture
+    assert status == 200
+    meter = json.loads(body)["meter"]
+    assert isinstance(meter, dict)
+    assert "runs" in meter
+
+
+# ── degraded paths ───────────────────────────────────────────────────────────
+
+
+def test_list_worktrees_parses_porcelain_blocks(monkeypatch):
+    mod = _load()
+    porcelain = (
+        "worktree /a\nHEAD 111\nbranch refs/heads/main\n"
+        "\n"
+        "worktree /b\nHEAD 222\ndetached\n"
+    )
+    monkeypatch.setattr(
+        mod.subprocess,
+        "run",
+        lambda *_a, **_k: types.SimpleNamespace(stdout=porcelain, returncode=0),
+    )
+
+    found = mod.list_worktrees()
+
+    assert len(found) == 2
+    assert found[0]["path"] == "/a"
+    assert found[0]["head"] == "111"
+    assert found[0]["branch"] == "refs/heads/main"
+    assert found[0]["detached"] is False
+    assert found[1]["path"] == "/b"
+    assert found[1]["head"] == "222"
+    assert found[1]["branch"] == ""
+    assert found[1]["detached"] is True
+    assert mod.list_worktrees(limit=1) == [found[0]]
+
+    def unreachable(*_a, **_k):
+        raise OSError("git missing")
+
+    monkeypatch.setattr(mod.subprocess, "run", unreachable)
+    assert mod.list_worktrees() == []
+
+
+def test_workbench_payload_degrades_when_governance_fails(monkeypatch):
+    mod = _load()
+
+    def failing_status(root, deep=False):
+        raise RuntimeError("gate exploded")
+
+    monkeypatch.setattr(mod.gov_gate, "status", failing_status)
+    monkeypatch.setattr(mod.session_registry, "list_sessions", lambda: [])
+    monkeypatch.setattr(mod.restore, "list_snapshots", lambda root: [])
+    monkeypatch.setattr(mod, "list_worktrees", lambda root=None, limit=20: [])
+
+    payload = mod.workbench_payload()
+
+    assert payload["gov_status"] == {"ok": False, "summary": "unavailable"}
+    assert set(payload) == {
+        "sessions",
+        "worktrees",
+        "snapshots",
+        "gov_status",
+        "changes",
+    }
+
+
+def test_restore_plan_returns_404_when_the_snapshot_is_missing(server, monkeypatch):
+    mod, port = server
+
+    def missing(root, run_id):
+        raise FileNotFoundError(run_id)
+
+    monkeypatch.setattr(mod.restore, "load", missing)
+    status, body = _call(
+        port,
+        "/api/restore/plan",
+        token="tok123",  # noqa: S106 — test fixture
+        method="POST",
+        payload={"run_id": "restore-20260101-000000-abcdef"},
+    )
+    assert status == 404
+    assert "error" in json.loads(body)
+
+
+def test_restore_plan_returns_400_when_the_plan_raises(server, monkeypatch):
+    mod, port = server
+    sentinel = {"snapshot": "restore-20260101-000000-abcdef"}
+
+    def failing_plan(root, snapshot):
+        raise ValueError("cannot plan")
+
+    monkeypatch.setattr(mod.restore, "load", lambda root, run_id: sentinel)
+    monkeypatch.setattr(mod.restore, "plan", failing_plan)
+    status, _ = _call(
+        port,
+        "/api/restore/plan",
+        token="tok123",  # noqa: S106 — test fixture
+        method="POST",
+        payload={"run_id": "restore-20260101-000000-abcdef"},
+    )
+    assert status == 400
+
+
+def test_run_task_timeout_leaves_a_timeout_message(monkeypatch):
+    mod = _load()
+    monkeypatch.setattr(mod, "build_argv", lambda *_a, **_k: ["worker"])
+
+    def timeout_run(argv, **_kwargs):
+        raise mod.subprocess.TimeoutExpired(cmd="x", timeout=30)
+
+    monkeypatch.setattr(mod.session_control, "run_with_tree_kill", timeout_run)
+
+    result = mod.run_task("opencode", "brief", None, {}, 30)
+
+    assert result["returncode"] is None
+    assert "timeout" in result["stderr"]
+
+
+def test_stream_task_reports_a_launch_failure():
+    mod = _load()
+    events = list(mod.stream_task(["surely-not-a-real-executable-xyz"], 30))
+    failures = [data for event, data in events if event == "error"]
+    assert len(failures) == 1
+    assert isinstance(failures[0]["error"], str)

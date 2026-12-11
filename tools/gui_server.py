@@ -44,8 +44,14 @@ ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 import compaction  # noqa: E402 — needs the path fix above
+import gov_gate  # noqa: E402 — needs the path fix above
+import meter  # noqa: E402 — needs the path fix above
+import restore  # noqa: E402 — needs the path fix above
 import session_control  # noqa: E402 — needs the path fix above
+import session_registry  # noqa: E402 — needs the path fix above
 
 DOC = Path(__file__).resolve().parent / "gui" / "index.html"
 OPENCODE_JSON = ROOT / ".opencode" / "opencode.json"
@@ -53,6 +59,10 @@ ENV_FILE = ROOT / ".env"
 
 MAX_BODY = 64 * 1024
 MAX_BRIEF = 20_000
+
+#: Run id accepted by POST /api/sessions/interrupt. Narrower than the registry's
+#: own ids so no path-like value ever reaches its file lookup.
+_SAFE_RUN_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
 
 # (id, label, cli, wrapper, note). `wrapper` is relative to the repo root.
 _WORKER_SPEC: list[tuple[str, str, str, str, str | None]] = [
@@ -211,11 +221,13 @@ def run_task(
             timeout=timeout_s,
         )
     except subprocess.TimeoutExpired:
+        stdout = ""
+        stderr = f"timeout after {timeout_s}s"
         return {
             "argv": argv,
             "returncode": None,
-            "stdout": compaction.strip_control_sequences(""),
-            "stderr": compaction.strip_control_sequences(f"timeout after {timeout_s}s"),
+            "stdout": compaction.strip_control_sequences(stdout),
+            "stderr": compaction.strip_control_sequences(stderr),
         }
     stdout = proc.stdout
     stderr = proc.stderr
@@ -248,6 +260,70 @@ def change_summary(root: Path = ROOT) -> dict[str, str]:
         return proc.stdout.strip()
 
     return {"status": _git("status", "--porcelain"), "diffstat": _git("diff", "--stat")}
+
+
+def list_worktrees(root: Path = ROOT, limit: int = 20) -> list[dict[str, Any]]:
+    """Parsed `git worktree list --porcelain`; [] when root is not a repo."""
+    try:
+        proc = subprocess.run(  # noqa: S603 — fixed argv (git + constants)
+            ["git", "-C", str(root), "worktree", "list", "--porcelain"],  # noqa: S607 — fixed argv
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    blocks: list[list[str]] = [[]]
+    for line in proc.stdout.splitlines():
+        if line.strip():
+            blocks[-1].append(line)
+        elif blocks[-1]:
+            blocks.append([])
+    found: list[dict[str, Any]] = []
+    for block in blocks:
+        path = head = branch = ""
+        bare = detached = False
+        for line in block:
+            if line.startswith("worktree "):
+                path = line[len("worktree ") :]
+            elif line.startswith("HEAD "):
+                head = line[len("HEAD ") :]
+            elif line.startswith("branch "):
+                branch = line[len("branch ") :]
+            elif line.strip() == "bare":
+                bare = True
+            elif line.strip() == "detached":
+                detached = True
+        if not path:
+            continue
+        found.append(
+            {
+                "path": path,
+                "head": head,
+                "branch": branch,
+                "bare": bare,
+                "detached": detached,
+            }
+        )
+        if len(found) >= limit:
+            break
+    return found
+
+
+def workbench_payload(root: Path = ROOT) -> dict[str, Any]:
+    """Read-mostly view: sessions, worktrees, snapshots, governance, changes."""
+    try:
+        gov_status: dict[str, Any] = gov_gate.status(root, deep=False)
+    except Exception:  # noqa: BLE001 — the view degrades, it never fails
+        gov_status = {"ok": False, "summary": "unavailable"}
+    return {
+        "sessions": session_registry.list_sessions()[:30],
+        "worktrees": list_worktrees(root, limit=20),
+        "snapshots": restore.list_snapshots(root)[:10],
+        "gov_status": gov_status,
+        "changes": change_summary(root),
+    }
 
 
 # ── executor mode (mirrors .claude/hooks/guard.py) ───────────────────────────
@@ -459,8 +535,15 @@ class Handler(BaseHTTPRequestHandler):
                     "executor_mode": executor_mode_enabled(),
                     "sandboxes": _SANDBOX,
                     "default_timeout": self.timeout_default,
+                    "meter": meter.summarize_usage(ROOT, window_hours=24.0),
                 }
             )
+            return
+        if self.path == "/api/workbench":
+            if not self._authorized():
+                self._json({"error": "forbidden"}, 403)
+                return
+            self._json(workbench_payload())
             return
         self._send(404, "text/plain; charset=utf-8", b"not found")
 
@@ -470,6 +553,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/run/stream",
             "/api/stop",
             "/api/executor-mode",
+            "/api/sessions/interrupt",
+            "/api/restore/plan",
         ):
             self._send(404, "text/plain; charset=utf-8", b"not found")
             return
@@ -490,6 +575,30 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/executor-mode":
             executor_mode_set(bool(payload.get("on")))
             self._json({"executor_mode": executor_mode_enabled()})
+            return
+        if self.path == "/api/sessions/interrupt":
+            raw_run_id = payload.get("run_id")
+            run_id = raw_run_id if isinstance(raw_run_id, str) else ""
+            if not _SAFE_RUN_ID.fullmatch(run_id) or run_id in {".", ".."}:
+                self._json({"error": "bad run id"}, 400)
+                return
+            self._json(session_control.interrupt(run_id))
+            return
+        if self.path == "/api/restore/plan":
+            raw_run_id = payload.get("run_id")
+            run_id = raw_run_id if isinstance(raw_run_id, str) else ""
+            if not restore._RUN_ID_PATTERN.fullmatch(run_id):
+                self._json({"error": "bad run id"}, 400)
+                return
+            try:
+                restore_plan = restore.plan(ROOT, restore.load(ROOT, run_id))
+            except FileNotFoundError:
+                self._json({"error": "snapshot not found"}, 404)
+                return
+            except (ValueError, OSError, json.JSONDecodeError):
+                self._json({"error": "cannot plan restore"}, 400)
+                return
+            self._json(restore_plan)
             return
 
         catalog = providers()

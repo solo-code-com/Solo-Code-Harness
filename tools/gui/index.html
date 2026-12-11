@@ -13,7 +13,13 @@
   header { padding:14px 18px; border-bottom:1px solid var(--line); display:flex; gap:12px; align-items:baseline; }
   header h1 { font-size:16px; margin:0; }
   header .muted { color:var(--muted); font-size:12px; }
-  main { display:grid; grid-template-columns: 360px 1fr; gap:14px; padding:14px 18px; }
+  .meter { padding:8px 18px; border-bottom:1px solid var(--line); color:var(--muted); font-size:12px; }
+  .tabs { display:flex; gap:8px; padding:10px 18px 0; }
+  main { padding:14px 18px; }
+  [hidden] { display:none !important; }
+  #view-run { display:grid; grid-template-columns: 360px 1fr; gap:14px; }
+  .tab { background:transparent; border:1px solid var(--line); color:var(--muted); margin-top:0; }
+  .tab.active { background:var(--accent); border-color:var(--accent); color:#0b0d12; }
   .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; }
   .panel h2 { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:0 0 8px; }
   label { display:block; color:var(--muted); font-size:12px; margin:10px 0 4px; }
@@ -32,6 +38,10 @@
   .kv { display:flex; justify-content:space-between; gap:8px; font-size:12px; }
   .muted { color:var(--muted); }
   .hint { font-size:12px; color:var(--muted); margin-top:6px; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th, td { text-align:left; padding:4px 6px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:600; }
+  .snapshot-row { display:flex; gap:10px; align-items:center; justify-content:space-between; padding:4px 0; }
 </style>
 </head>
 <body>
@@ -39,7 +49,13 @@
   <h1>Solo-Code Orchestrator Console</h1>
   <span class="muted">localhost-only · token bảo vệ · chỉ gọi wrapper trong allowlist</span>
 </header>
+<div id="meter" class="meter">meter: (chưa tải)</div>
+<nav class="tabs">
+  <button id="tab-run" class="tab active" type="button">Run Task</button>
+  <button id="tab-work" class="tab" type="button">Workbench</button>
+</nav>
 <main>
+  <div id="view-run">
   <section>
     <div class="panel">
       <h2>Worker phát hiện trên máy</h2>
@@ -86,12 +102,49 @@
     <div id="status" class="hint"></div>
     <div id="result" style="margin-top:12px"></div>
   </section>
+  </div>
+
+  <div id="view-work" hidden>
+    <div class="row">
+      <button id="work-refresh" type="button">Refresh</button>
+      <div id="work-error" class="bad"></div>
+    </div>
+    <div class="panel" style="margin-top:14px">
+      <h2>Sessions</h2>
+      <table id="work-sessions">
+        <thead>
+          <tr><th>run_id</th><th>worker</th><th>state</th><th>pid</th><th></th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+      <div class="hint">Interrupt chỉ hiện với session đang <code>running</code> hoặc <code>stale</code>.</div>
+    </div>
+    <div class="panel" style="margin-top:14px">
+      <h2>Worktrees</h2>
+      <table id="work-worktrees">
+        <thead>
+          <tr><th>path</th><th>branch</th><th>head</th><th>flags</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="panel" style="margin-top:14px">
+      <h2>Governance</h2>
+      <pre id="work-gov"></pre>
+    </div>
+    <div class="panel" style="margin-top:14px">
+      <h2>Restore snapshots</h2>
+      <div id="work-snapshots" class="muted">(chưa tải)</div>
+      <div class="hint">Preview Plan chỉ đọc — không có nút apply restore.</div>
+    </div>
+  </div>
 </main>
 
 <script>
 const TOKEN = "__TOKEN__";
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "");
+const fmtNum = (v) => Number(v || 0).toLocaleString();
 
 async function api(path, opts = {}) {
   const res = await fetch(path, { ...opts, headers: { "X-Token": TOKEN, ...(opts.headers || {}) } });
@@ -104,6 +157,11 @@ let CURRENT_RUN = null;
 
 function renderState(s) {
   STATE = s;
+  const m = s.meter || {};
+  $("meter").textContent = "runs=" + Number(m.runs || 0) +
+    " - tokens=" + fmtNum(m.total_tokens) +
+    " - cache=" + Number(m.cache_hit_pct || 0).toFixed(1) + "%" +
+    " - cost=$" + Number(m.cost_usd || 0).toFixed(4);
   const w = $("workers"); w.textContent = "";
   s.workers.forEach(x => {
     const line = document.createElement("div");
@@ -224,6 +282,137 @@ async function run() {
   put("stderr", out.stderr || "(rỗng)", out.returncode === 0 ? "" : "bad");
 }
 
+// ── workbench (read-mostly) ──────────────────────────────────────────────────
+let WORK_LOADED = false;
+
+function workError(status, body) {
+  const msg = body && body.error ? ": " + body.error : "";
+  $("work-error").textContent = "lỗi " + status + msg;
+}
+
+function showTab(which) {
+  const run = which === "run";
+  $("view-run").hidden = !run;
+  $("view-work").hidden = run;
+  $("tab-run").classList.toggle("active", run);
+  $("tab-work").classList.toggle("active", !run);
+  if (!run && !WORK_LOADED) loadWorkbench();
+}
+
+async function interruptSession(runId) {
+  const r = await api("/api/sessions/interrupt", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ run_id: runId })
+  });
+  if (!r.ok) { workError(r.status, r.body); return; }
+  await loadWorkbench();
+}
+
+async function previewPlan(runId, target, button) {
+  button.disabled = true;
+  const r = await api("/api/restore/plan", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ run_id: runId })
+  });
+  button.disabled = false;
+  if (!r.ok) { workError(r.status, r.body); return; }
+  const p = r.body || {};
+  target.textContent = "restore=" + (p.restore || []).length +
+    " create=" + (p.create || []).length +
+    " delete=" + (p.delete || []).length +
+    " unchanged=" + (p.unchanged || []).length;
+}
+
+function renderWorktrees(wts) {
+  const tbody = $("work-worktrees").querySelector("tbody");
+  tbody.textContent = "";
+  if (!wts.length) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 4;
+    td.textContent = "(không có worktree)";
+    tr.append(td);
+    tbody.append(tr);
+    return;
+  }
+  wts.forEach(wt => {
+    const tr = document.createElement("tr");
+    const path = document.createElement("td");
+    path.textContent = String(wt.path || "");
+    const branch = document.createElement("td");
+    branch.textContent = String(wt.branch || "");
+    const head = document.createElement("td");
+    head.textContent = String(wt.head || "").slice(0, 8);
+    const flags = document.createElement("td");
+    flags.textContent = ["bare", "detached"].filter(k => wt[k] === true).join(",");
+    tr.append(path, branch, head, flags);
+    tbody.append(tr);
+  });
+}
+
+function renderWorkbench(w) {
+  const tbody = $("work-sessions").querySelector("tbody");
+  tbody.textContent = "";
+  (w.sessions || []).forEach(s => {
+    const tr = document.createElement("tr");
+    [s.run_id, s.worker, s.state, s.pid].forEach(v => {
+      const td = document.createElement("td");
+      td.textContent = v === null || v === undefined ? "" : String(v);
+      tr.append(td);
+    });
+    const td = document.createElement("td");
+    if (s.state === "running" || s.state === "stale") {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = "Interrupt";
+      b.style.marginTop = "0";
+      b.addEventListener("click", () => interruptSession(String(s.run_id)));
+      td.append(b);
+    }
+    tr.append(td);
+    tbody.append(tr);
+  });
+
+  renderWorktrees(w.worktrees || []);
+
+  const g = w.gov_status || {};
+  const c = w.changes || {};
+  $("work-gov").textContent =
+    "gov_status.summary: " + String(g.summary || "(không có)") + "\n\n" +
+    "changes.status:\n" + String(c.status || "(sạch)") + "\n\n" +
+    "changes.diffstat:\n" + String(c.diffstat || "(rỗng)");
+
+  const box = $("work-snapshots");
+  box.textContent = "";
+  (w.snapshots || []).forEach(runId => {
+    const row = document.createElement("div");
+    row.className = "snapshot-row";
+    const name = document.createElement("span");
+    name.textContent = runId;
+    const right = document.createElement("span");
+    const counts = document.createElement("span");
+    counts.className = "muted";
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = "Preview Plan";
+    b.style.marginTop = "0";
+    b.addEventListener("click", () => previewPlan(runId, counts, b));
+    right.append(counts, b);
+    row.append(name, right);
+    box.append(row);
+  });
+  if (!(w.snapshots || []).length) box.textContent = "(không có snapshot)";
+}
+
+async function loadWorkbench() {
+  $("work-error").textContent = "";
+  const r = await api("/api/workbench");
+  if (!r.ok) { workError(r.status, r.body); return; }
+  WORK_LOADED = true;
+  renderWorkbench(r.body);
+}
+
+$("tab-run").addEventListener("click", () => showTab("run"));
+$("tab-work").addEventListener("click", () => showTab("work"));
+$("work-refresh").addEventListener("click", loadWorkbench);
 $("run").addEventListener("click", run);
 $("stop").addEventListener("click", async () => {
   $("status").textContent = "đang dừng…";
