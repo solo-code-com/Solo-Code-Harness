@@ -11,9 +11,9 @@
 [harness]
 version = "4.4.0"
 source = "solo-code-io/solo-code-cli"
-generated_at = "2026-12-10T13:32:27Z"
+generated_at = "2026-12-11T14:26:46Z"
 mode = "root"
-content_fingerprint = "sha256:072851b44bea24c9271886f494d7672d6e5e7919ced5cb180749f18c12f05bdf"
+content_fingerprint = "sha256:8e5e44945e925b29bd3f68ee34841b70d5d95f566a3dde751586b233a69823cb"
 # sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
 
 # --- ENGINE STATUS (v4.4.0) ---
@@ -132,6 +132,7 @@ paths = [
     "tools/jev_decide.py",
     "tools/kilo_cli_delegate.py",
     "tools/kilo_server_manager.py",
+    "tools/meter.py",
     "tools/mirror_manifest.py",
     "tools/model_api.py",
     "tools/opencode-skip-skills.txt",
@@ -208,6 +209,7 @@ paths = [
     "tools/test_kilo_server_manager.py",
     "tools/test_kilo_skill_router.py",
     "tools/test_memory_manager_hook.py",
+    "tools/test_meter.py",
     "tools/test_mirror_manifest.py",
     "tools/test_model_api.py",
     "tools/test_model_roles.py",
