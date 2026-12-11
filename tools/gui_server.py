@@ -44,6 +44,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
+import compaction  # noqa: E402 — needs the path fix above
 import session_control  # noqa: E402 — needs the path fix above
 
 DOC = Path(__file__).resolve().parent / "gui" / "index.html"
@@ -213,14 +214,20 @@ def run_task(
         return {
             "argv": argv,
             "returncode": None,
-            "stdout": "",
-            "stderr": f"timeout after {timeout_s}s",
+            "stdout": compaction.strip_control_sequences(""),
+            "stderr": compaction.strip_control_sequences(f"timeout after {timeout_s}s"),
         }
+    stdout = proc.stdout
+    stderr = proc.stderr
     return {
         "argv": argv,
         "returncode": proc.returncode,
-        "stdout": proc.stdout,
-        "stderr": proc.stderr,
+        "stdout": compaction.strip_control_sequences(stdout)
+        if isinstance(stdout, str)
+        else stdout,
+        "stderr": compaction.strip_control_sequences(stderr)
+        if isinstance(stderr, str)
+        else stderr,
     }
 
 
@@ -353,7 +360,7 @@ def stream_task(
             errors="replace",
         )
     except OSError as exc:
-        yield ("error", {"error": str(exc)})
+        yield ("error", {"error": compaction.strip_control_sequences(str(exc))})
         return
     if run_id is not None:
         with _RUNNING_LOCK:
@@ -385,7 +392,10 @@ def stream_task(
                 continue
             if item is None:
                 break
-            yield ("chunk", {"line": item.rstrip("\n")})
+            yield (
+                "chunk",
+                {"line": compaction.strip_control_sequences(item.rstrip("\n"))},
+            )
         code = proc.wait()
     finally:
         if run_id is not None:

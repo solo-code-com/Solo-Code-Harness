@@ -476,3 +476,37 @@ def test_workers_includes_the_orchestrator_agent(monkeypatch):
     by_id = {w["id"]: w for w in mod.workers()}
     assert by_id["solocode-orchestrator"]["ready"] is True
     assert by_id["solocode-orchestrator"]["cli"] == "opencode"
+
+
+# ── control-sequence sanitizing ──────────────────────────────────────────────
+
+
+def test_stream_task_sanitizes_a_chunk():
+    mod = _load()
+    argv = [
+        sys.executable,
+        "-c",
+        "print(chr(27) + '[31mred' + chr(27) + '[0m')",
+    ]
+    events = list(mod.stream_task(argv, 30))
+    lines = [data["line"] for event, data in events if event == "chunk"]
+    assert lines  # the child produced output
+    assert all(chr(27) not in line for line in lines)
+    assert any("red" in line for line in lines)
+
+
+def test_run_task_sanitizes_stdout(monkeypatch):
+    mod = _load()
+    monkeypatch.setattr(
+        mod,
+        "build_argv",
+        lambda *_a, **_k: [
+            sys.executable,
+            "-c",
+            "print(chr(27) + '[31mred' + chr(27) + '[0m')",
+        ],
+    )
+    result = mod.run_task("opencode", "brief", None, {}, 30)
+    assert result["returncode"] == 0
+    assert chr(27) not in result["stdout"]
+    assert "red" in result["stdout"]

@@ -24,8 +24,15 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
+import re
 import sys
 from dataclasses import dataclass
+from pathlib import Path
+
+_CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_OSC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_C0 = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 @dataclass(frozen=True)
@@ -50,6 +57,68 @@ class Budget:
             if char_len > self.char_limit:
                 return True, f"char budget {char_len}/{self.char_limit}"
         return False, ""
+
+
+def strip_control_sequences(text: str) -> str:
+    """Remove ANSI CSI sequences, OSC sequences and C0 control characters.
+
+    Tab, newline and carriage return are kept. Only ASCII control code points are
+    matched, so multibyte text such as Vietnamese is unchanged.
+    """
+    return _C0.sub("", _OSC.sub("", _CSI.sub("", text)))
+
+
+def _safe_run_id(run_id: str) -> str:
+    """Return run_id when it is a safe report file name, else raise ValueError."""
+    if (
+        not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", run_id)
+        or run_id in (".", "..")
+        or ".." in run_id
+    ):
+        raise ValueError(f"unsafe run id: {run_id!r}")
+    return run_id
+
+
+def spill_output(
+    text: str,
+    run_id: str,
+    root: Path,
+    *,
+    spill_chars: int = 20_000,
+    head_chars: int = 1_500,
+    tail_chars: int = 1_500,
+    report_dir: Path = Path(".solocode") / "reports",
+) -> tuple[str, Path | None]:
+    """Keep a short answer as is, and spill a long one to a report file.
+
+    Returns (preview, path). The path is None when the sanitized text fits in
+    spill_chars. The report file holds the full sanitized text.
+    """
+    clean = strip_control_sequences(text)
+    if len(clean) <= spill_chars:
+        return (clean, None)
+    safe = _safe_run_id(run_id)
+    directory = Path(root) / report_dir
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / (safe + ".md")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(clean, encoding="utf-8")
+    os.replace(tmp, path)
+    head = min(head_chars, len(clean))
+    tail = min(tail_chars, max(0, len(clean) - head))
+    omitted = len(clean) - head - tail
+    preview = (
+        clean[:head]
+        + "\n... ["
+        + str(omitted)
+        + " characters omitted] ...\n"
+        + (clean[-tail:] if tail else "")
+        + "\n[report] "
+        + str(len(clean))
+        + " characters; full output at "
+        + str(path)
+    )
+    return (preview, path)
 
 
 def _self_test() -> None:

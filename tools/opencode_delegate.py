@@ -199,15 +199,17 @@ def _stderr(msg: str) -> None:
 
 def _emit_result(text: str, run_id: str, root: Path) -> None:
     """Print a short answer whole, and a long one as a preview plus a file path."""
-    if len(text) <= SPILL_CHARS:
-        print(text)
-        return
-    directory = root / REPORT_DIR
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{run_id}.md"
-    path.write_text(text, encoding="utf-8")
-    print(text[:PREVIEW_CHARS])
-    print(f"[report] {len(text)} characters; full output at {path}")
+    compaction = _load_sibling("compaction")
+    preview, _path = compaction.spill_output(
+        text,
+        run_id,
+        root,
+        spill_chars=SPILL_CHARS,
+        head_chars=PREVIEW_CHARS,
+        tail_chars=500,
+        report_dir=REPORT_DIR,
+    )
+    print(preview)
 
 
 def _load_sibling(module_name: str):
