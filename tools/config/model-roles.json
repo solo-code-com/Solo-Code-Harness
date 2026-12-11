@@ -32,5 +32,14 @@
   "routing_brains": [
     "opencode-go/deepseek-v4.1-flash",
     "opencode-go/deepseek-v4-pro"
-  ]
+  ],
+  "harness_profiles": {
+    "default": "strict",
+    "by_family": {
+      "deepseek": "strict",
+      "chatgpt": "lean",
+      "claude": "lean",
+      "gemini": "lean"
+    }
+  }
 }

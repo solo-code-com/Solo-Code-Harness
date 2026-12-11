@@ -43,6 +43,7 @@ CONTRACT_KEYS = {
     "reason",
     "budget",
     "evidence",
+    "harness_profile",
 }
 LEDGER_KEYS = {
     "task_type",
@@ -101,6 +102,7 @@ def test_route_returns_the_full_contract():
     assert set(decision) == CONTRACT_KEYS
     assert set(decision["budget"]) == {"max_seconds", "max_prompt_chars"}
     assert decision["worker"] in router.DECLARED_WORKERS
+    assert decision["harness_profile"] in router.HARNESS_PROFILES
 
 
 def test_reason_is_written_from_the_task():
@@ -1184,3 +1186,117 @@ def test_every_early_stop_clears_the_model(monkeypatch):
     decision = _router.decide_route("review the auth module")
     assert decision["worker"] == "none"
     assert decision["model"] is None
+    assert decision["harness_profile"] == "strict"
+
+
+def test_harness_profile_is_strict_for_the_deepseek_family():
+    """DeepSeek is the one family the config holds to the strict profile."""
+    deepseek_id = "opencode-go/deepseek-v4.1-flash"
+
+    assert router.resolve_harness_profile("cli:opencode", deepseek_id) == "strict"
+    assert router.resolve_harness_profile("cli:kilo", deepseek_id) == "strict"
+
+
+def test_harness_profile_is_lean_for_the_other_families():
+    assert router.resolve_harness_profile("cli:antigravity", None) == "lean"
+    assert (
+        router.resolve_harness_profile("cli:antigravity", "gemini-4-hydrogen-high")
+        == "lean"
+    )
+    assert router.resolve_harness_profile("cli:claude", "claude-sonnet-5-5") == "lean"
+    assert router.resolve_harness_profile("cli:chatgpt", "gpt-6-sol") == "lean"
+
+
+def test_harness_profile_fails_safe_to_strict():
+    """An unknown worker, model or family must not be handed the looser profile."""
+    assert router.resolve_harness_profile("cli:mystery", "unknown-model") == "strict"
+    assert router.resolve_harness_profile("none", None) == "strict"
+
+
+def test_harness_profile_reads_an_explicit_roles_data_override():
+    data = {"harness_profiles": {"default": "lean", "by_family": {"deepseek": "lean"}}}
+
+    assert (
+        router.resolve_harness_profile(
+            "cli:opencode", "opencode-go/deepseek-v4.1-flash", data
+        )
+        == "lean"
+    )
+    assert router.resolve_harness_profile("cli:mystery", None, data) == "lean"
+
+
+def test_harness_profile_rejects_a_malformed_profile_name():
+    """A profile name outside HARNESS_PROFILES is worse than no answer: fail strict."""
+    data = {
+        "harness_profiles": {"default": "wrong", "by_family": {"deepseek": "bogus"}}
+    }
+
+    assert (
+        router.resolve_harness_profile(
+            "cli:opencode", "opencode-go/deepseek-v4.1-flash", data
+        )
+        == "strict"
+    )
+
+
+def test_two_task_types_each_carry_a_harness_profile():
+    for task_type in ("review", "complex"):
+        profile = router.route(CASES[task_type])["harness_profile"]
+        assert profile in router.HARNESS_PROFILES, task_type
+
+
+def test_harness_profile_prefers_a_named_model_over_the_worker():
+    """A model id wins over the worker map, so one worker can resolve two profiles."""
+    assert router.resolve_harness_profile("cli:opencode", "claude-sonnet-5-5") == "lean"
+    assert (
+        router.resolve_harness_profile(
+            "cli:antigravity", "opencode-go/deepseek-v4.1-flash"
+        )
+        == "strict"
+    )
+
+
+def test_harness_profile_reads_a_provider_prefixed_model():
+    """The provider prefix is stripped, so a Claude or GPT id routed through an
+    aggregator still gets its family, and an unknown id still fails safe to strict.
+    """
+    assert (
+        router.resolve_harness_profile("cli:opencode", "openrouter/claude-sonnet-5-5")
+        == "lean"
+    )
+    assert router.resolve_harness_profile("cli:opencode", "openai/gpt-6-sol") == "lean"
+    assert (
+        router.resolve_harness_profile(
+            "cli:antigravity", "google/gemini-4-hydrogen-high"
+        )
+        == "lean"
+    )
+    assert (
+        router.resolve_harness_profile("cli:opencode", "deepseek/deepseek-flash")
+        == "strict"
+    )
+    assert (
+        router.resolve_harness_profile(
+            "cli:opencode", "commandcode/deepseek/deepseek-v4.1-flash"
+        )
+        == "strict"
+    )
+    assert (
+        router.resolve_harness_profile("cli:opencode", "openrouter/unknown-model")
+        == "strict"
+    )
+    assert (
+        router._worker_lane_mismatch("cli:opencode", "deepseek/deepseek-flash") is True
+    )
+
+
+def test_accept_worker_refreshes_the_harness_profile():
+    """The advisor's choice changes the family, so the profile must follow it."""
+    decision = router.route(CASES["complex"])
+    assert decision["model"] == "opencode-go/deepseek-v4.1-flash"
+    assert decision["harness_profile"] == "strict"
+
+    updated, _note = router._accept_worker(decision, "cli:antigravity")
+
+    assert updated["model"] is None
+    assert updated["harness_profile"] == "lean"

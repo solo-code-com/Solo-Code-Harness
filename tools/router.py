@@ -66,6 +66,9 @@ DECLARED_WORKERS = frozenset(
     }
 )
 
+#: The only adaptive harness profiles a family may be assigned.
+HARNESS_PROFILES = frozenset({"strict", "lean"})
+
 #: Ordered classification rules; the first match wins. The verbs that stop work
 #: come first, then the ones that read the whole repo, then the rest -- so
 #: "explain where else this appears" surveys instead of answering in place.
@@ -217,6 +220,15 @@ SHADOW_QUESTIONS = {
 }
 
 
+def _config() -> dict:
+    """The parsed model-roles.json document; empty when unreadable or not an object."""
+    with contextlib.suppress(OSError, json.JSONDecodeError):
+        config = json.loads(MODEL_ROLES_PATH.read_text(encoding="utf-8"))
+        if isinstance(config, dict):
+            return config
+    return {}
+
+
 def _roles() -> dict[str, str]:
     """The role -> model-id map from model-roles.json; empty when unreadable."""
     with contextlib.suppress(OSError, json.JSONDecodeError):
@@ -293,6 +305,54 @@ _VENDOR_PREFIX = {
     "claude": ("claude-",),
     "chatgpt": ("gpt-",),
 }
+#: Lane checking needs the exact ids a worker can run, while family detection
+#: must also recognize a provider-prefixed id such as
+#: `openrouter/claude-sonnet-5-5`.
+_FAMILY_PREFIX = {
+    "deepseek": ("opencode-go/deepseek-", "deepseek-"),
+    "gemini": ("gemini-",),
+    "claude": ("claude-",),
+    "chatgpt": ("gpt-",),
+}
+
+
+def _family_for(worker: str, model: str | None) -> str | None:
+    """The model family a worker serves; a named model wins over the worker.
+
+    A provider prefix is stripped before the family check, so an aggregator id
+    such as `openrouter/claude-sonnet-5-5` still resolves to its family.
+    """
+    if not (isinstance(model, str) and model):
+        return _WORKER_VENDOR.get(worker)
+    bare = model.rsplit("/", 1)[-1]
+    for family, prefixes in _FAMILY_PREFIX.items():
+        if any(
+            model.startswith(prefix) or bare.startswith(prefix) for prefix in prefixes
+        ):
+            return family
+    return None
+
+
+def resolve_harness_profile(
+    worker: str, model: str | None, roles_data: dict | None = None
+) -> str:
+    """The harness profile for a routed worker and model.
+
+    The profile is a property of the family the worker serves, so a named model
+    wins over the worker when both are known: `cli:claude` with a `claude-` id
+    is the Claude family whatever the worker map says. Any unknown or malformed
+    value fails safe to `strict`, never to the looser `lean`.
+    """
+    data = roles_data if isinstance(roles_data, dict) else _config()
+    raw_profiles = data.get("harness_profiles")
+    profiles = raw_profiles if isinstance(raw_profiles, dict) else {}
+    family = _family_for(worker, model)
+    raw_by_family = profiles.get("by_family")
+    by_family = raw_by_family if isinstance(raw_by_family, dict) else {}
+    candidate = by_family.get(family) if family is not None else None
+    if candidate not in HARNESS_PROFILES:
+        candidate = profiles.get("default")
+    return candidate if candidate in HARNESS_PROFILES else "strict"
 
 
 def _worker_lane_mismatch(worker: str, model: str | None) -> bool:
@@ -325,6 +385,7 @@ def _accept_worker(decision: dict, choice: str) -> tuple[dict, str]:
     if _worker_lane_mismatch(choice, updated.get("model")):
         updated["model"] = None
         note = f"; {choice} serves a different vendor, so the rule table's model was dropped"
+    updated["harness_profile"] = resolve_harness_profile(choice, updated.get("model"))
     return updated, note
 
 
@@ -358,6 +419,7 @@ def route(task: str, *, force_worker: str | None = None) -> dict:
         "reason": _reason(task, task_type, match),
         "budget": {"max_seconds": max_seconds, "max_prompt_chars": max_prompt_chars},
         "evidence": _evidence(),
+        "harness_profile": resolve_harness_profile(worker, model),
     }
 
 
@@ -580,6 +642,7 @@ def decide_route(
             "worker": "none",
             "brain": "none",
             "model": None,
+            "harness_profile": resolve_harness_profile("none", None),
             "jev_note": "; ".join(failures),
             "advisor": None,
         }
@@ -593,6 +656,7 @@ def decide_route(
             "worker": "none",
             "brain": "none",
             "model": None,
+            "harness_profile": resolve_harness_profile("none", None),
             "jev_note": f"undeclared worker {choice!r}{suffix}",
             "advisor": answers,
         }
@@ -602,6 +666,7 @@ def decide_route(
             "worker": "none",
             "brain": "none",
             "model": None,
+            "harness_profile": resolve_harness_profile("none", None),
             "jev_note": (
                 f"low intent confidence {group_confidence:.2f} < "
                 f"{min_confidence:.2f} label {confidence:.2f}{suffix}"
@@ -614,6 +679,7 @@ def decide_route(
             "worker": "none",
             "brain": "none",
             "model": None,
+            "harness_profile": resolve_harness_profile("none", None),
             "jev_note": f"unsafe noul {noul:.2f} < {_DECIDE_UNSAFE_NOUL:.2f}{suffix}",
             "advisor": answers,
         }
