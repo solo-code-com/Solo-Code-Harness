@@ -1,10 +1,11 @@
 """Tests for tools/hook_runner.py - the concurrent local-gate runner.
 
-The runner exists because six sequential pre-commit entries cost their sum.
+The runner exists because sequential pre-commit entries cost their sum.
 These tests pin what makes the concurrency safe to trust: the gates really
 overlap, the report keeps gate order regardless of completion order, a filter
 that matches nothing is a skip, and a gate that writes or raises fails the run
-instead of the process. Fake gates only - the real six are never executed here.
+instead of the process. Fake gates only - the real always-run gates are never
+executed here.
 
 Usage:
     python -m pytest tools/test_hook_runner.py -v
@@ -204,12 +205,13 @@ def test_a_gate_that_raises_becomes_a_failure(capsys):
     assert "kaboom" in out
 
 
-def test_build_gates_returns_the_four_always_run_ids_in_order(tmp_path):
+def test_build_gates_returns_the_five_always_run_ids_in_order(tmp_path):
     assert [gate.id for gate in hook_runner.build_gates()] == [
         "garden-drift",
         "security-scan",
         "review-advisory",
         "review-receipt",
+        "prose-lint",
     ]
     assert all(
         gate.skip_reason is not None for gate in hook_runner.build_gates(tmp_path)

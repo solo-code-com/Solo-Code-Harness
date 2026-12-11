@@ -40,10 +40,10 @@ repos:
 
   - repo: local
     hooks:
-      # Four local entries. tools/hook_runner.py holds the four gates that run on
-      # every commit - garden-drift, security-scan, review-advisory,
-      # review-receipt - and runs them concurrently, printing one line per gate
-      # where pre-commit ran them one after another and the wait was their sum.
+      # Three local entries. tools/hook_runner.py holds the always-run gates -
+      # garden-drift, security-scan, review-advisory, review-receipt, prose-lint
+      # - and runs them concurrently, printing one line per gate where pre-commit
+      # ran them one after another and the wait was their sum.
       # The file-writing hooks above must stay above this block: a scanner that
       # reads a file while ruff --fix rewrites it reports drift that is not there.
       #
@@ -83,7 +83,7 @@ repos:
         # 689 of them exceed the Windows command-line limit, pre-commit splits the
         # list into 12 batches, and each batch would run every gate again (21.0 s
         # measured, slower than the separate entries this replaces). With no
-        # filenames the runner treats the run as a full one and runs its four
-        # always-run gates once, in 4.1 s.
+        # filenames the runner treats the run as a full one and runs its
+        # always-run gates once, in about 5 s.
         pass_filenames: false
         always_run: true

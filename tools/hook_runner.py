@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-Hook Runner - the four always-run gates, run concurrently
+Hook Runner - the five always-run gates, run concurrently
 =========================================================
 `.pre-commit-config.yaml` declares its local gates, and pre-commit runs them one
-after another, so the wait is their sum. This runner executes the four gates
+after another, so the wait is their sum. This runner executes the five gates
 that run on every commit in one pre-commit entry, in parallel, and prints a
 report that is identical between runs.
 
-This runner holds the four gates that run on every commit: garden-drift,
-security-scan, review-advisory, review-receipt. validate-schemas and eslint are
-separate pre-commit entries because their filters need the staged filename list,
-which this runner does not receive when pre-commit calls it with
+This runner holds the five gates that run on every commit: garden-drift,
+security-scan, review-advisory, review-receipt, prose-lint. validate-schemas
+and eslint are separate pre-commit entries because their filters need the staged
+filename list, which this runner does not receive when pre-commit calls it with
 `pass_filenames: false`.
 
 The file-writing hooks stay in pre-commit and must run first. trailing-
@@ -109,7 +109,7 @@ def _command_gate(
 
 
 def build_gates(root: Path = ROOT) -> list[Gate]:
-    """The four gates that always run, in the order the local block declares them.
+    """The five gates that always run, in the order they are reported.
 
     `validate-schemas` and `eslint` are deliberately absent: their behaviour
     depends on whether the staged file list matches a filter, and a runner
@@ -133,6 +133,7 @@ def build_gates(root: Path = ROOT) -> list[Gate]:
         _command_gate(
             "review-receipt", "tools/review_receipt.py", ("verify",), root=root
         ),
+        _command_gate("prose-lint", "tools/prose_lint.py", root=root),
     ]
 
 
