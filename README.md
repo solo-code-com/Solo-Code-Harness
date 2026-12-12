@@ -10,6 +10,36 @@ document version (`SPEC.md`, currently `4.4.0`) — two axes, not drift.
 
 ---
 
+## What it does, in plain language
+
+You give it a job. It splits the job, hands it to the right AI, and checks the result before the
+result reaches your project.
+
+| Step | What happens |
+|---|---|
+| 1. Classify | It reads the request and decides the kind of work, the worker, the model and the budget. |
+| 2. Split | The orchestrator writes a self-contained brief. It cannot edit code itself. |
+| 3. Fence | It checks the data tier, blocks destructive commands, and snapshots the tree so a write can be undone. |
+| 4. Do | An AI worker performs the task. If the primary lane fails, another lane takes over. |
+| 5. Clean | Control codes are stripped from the output. |
+| 6. Spill | A long result is saved to a report file. The screen keeps the head and the tail. |
+| 7. Verify | Five local gates and ten CI jobs run. A large change needs a review receipt. |
+| 8. Measure | One line reports runs, tokens, cache share and estimated cost. |
+| 9. Remember | Decisions and review receipts are stored for the next session. |
+
+### New in this version
+
+| Feature | What it gives you |
+|---|---|
+| Usage meter | One line of runs, tokens, cache share and cost, built from every run log. |
+| Head and tail spill | A long answer keeps its beginning and its end. The full text goes to a report file. |
+| Local workbench | A localhost page for sessions, worktrees, governance, git changes and a restore preview. |
+| Adaptive profile | Each model family gets a discipline level. DeepSeek is strict. The others are lean. |
+
+The loop closes: the meter tag and the stored decisions become input for the next routing decision.
+
+---
+
 ## What problem it solves
 
 An AI agent with write access to your repository is a very fast, very confident intern. Left alone it
@@ -326,6 +356,35 @@ Repository: <https://github.com/solo-code-com/Solo-Code-Harness> (MIT).
 > ship rules, skills, hooks và verification gates, rồi nối chúng vào Kilo Code, OpenCode và
 > Antigravity IDE. Mục tiêu không phải chạy một chương trình, mà là để agent làm việc trong repo của
 > bạn không thể âm thầm làm điều sai.
+
+## Nó làm gì, nói đơn giản
+
+Bạn giao một việc. Hệ thống chia việc, giao cho AI phù hợp, rồi kiểm tra kết quả trước khi kết quả vào dự án.
+
+| Bước | Việc xảy ra |
+|---|---|
+| 1. Phân loại | Đọc yêu cầu và quyết định loại việc, người làm, model và ngân sách. |
+| 2. Chia việc | Orchestrator viết bản hướng dẫn đầy đủ. Nó không được tự sửa code. |
+| 3. Dựng hàng rào | Kiểm mức dữ liệu, chặn lệnh phá hoại, và chụp ảnh thư mục để hoàn tác được. |
+| 4. Thực hiện | Worker AI làm việc. Nếu làn chính lỗi, làn khác tiếp nhận. |
+| 5. Làm sạch | Bỏ mã điều khiển khỏi output. |
+| 6. Cất phần dài | Kết quả dài được lưu ra file báo cáo. Màn hình giữ đoạn đầu và đoạn cuối. |
+| 7. Kiểm chứng | Năm cổng cục bộ và mười job CI chạy. Thay đổi lớn cần biên bản review. |
+| 8. Đo lường | Một dòng báo số lượt, token, tỉ lệ cache và chi phí ước tính. |
+| 9. Ghi nhớ | Quyết định và biên bản review được lưu cho phiên sau. |
+
+### Mới trong phiên bản này
+
+| Tính năng | Nó cho bạn gì |
+|---|---|
+| Đồng hồ sử dụng | Một dòng gồm số lượt, token, tỉ lệ cache và chi phí, gom từ mọi nhật ký chạy. |
+| Giữ đầu và đuôi | Câu trả lời dài giữ phần đầu và phần cuối. Toàn bộ văn bản vào một file báo cáo. |
+| Bảng điều khiển cục bộ | Trang localhost cho phiên, worktree, governance, thay đổi git và xem trước khôi phục. |
+| Mức kỷ luật thích ứng | Mỗi nhóm model có một mức. DeepSeek là strict. Các nhóm khác là lean. |
+
+Vòng lặp khép lại: thẻ đo lường và quyết định đã lưu trở thành đầu vào cho lần định tuyến sau.
+
+---
 
 ## Nó giải quyết vấn đề gì
 
