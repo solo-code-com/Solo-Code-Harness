@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -140,3 +141,199 @@ def test_task_key_changes_with_the_prompt(tmp_path: Path):
     second = circuit_breaker.task_key("write the missing test", tmp_path)
 
     assert first != second
+
+
+def test_oscillation_trips_even_when_the_fingerprint_changes(tmp_path: Path):
+    state_file = tmp_path / "cb-state.json"
+    task_id = "oscillating-task"
+    errors = ["error A: lint failed", "error B: test failed"] * 2
+
+    results = [
+        circuit_breaker.check_and_record_failure(
+            task_id, error, max_attempts=3, state_file=state_file
+        )
+        for error in errors
+    ]
+
+    assert [can_continue for can_continue, _count, _msg in results[:3]] == [
+        True,
+        True,
+        True,
+    ]
+    can_continue, _count, msg = results[3]
+    assert can_continue is False
+    assert "oscillation" in msg
+
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert state[task_id]["trip_reason"] == "oscillation"
+
+
+def test_stalled_loop_trips_when_the_error_count_does_not_fall(tmp_path: Path):
+    state_file = tmp_path / "cb-state.json"
+    task_id = "stalled-equal-task"
+    errors = ["first failure text", "second failure text", "third failure text"]
+    counts = [5, 5, 5]
+
+    results = [
+        circuit_breaker.check_and_record_failure(
+            task_id,
+            error,
+            max_attempts=3,
+            state_file=state_file,
+            failure_count=count,
+        )
+        for error, count in zip(errors, counts, strict=True)
+    ]
+
+    assert [can_continue for can_continue, _count, _msg in results] == [
+        True,
+        True,
+        False,
+    ]
+    assert "stalled" in results[-1][2]
+
+
+def test_stalled_loop_trips_when_the_error_count_rises(tmp_path: Path):
+    state_file = tmp_path / "cb-state.json"
+    task_id = "stalled-rising-task"
+    errors = ["failure one", "failure two", "failure three"]
+    counts = [4, 5, 6]
+
+    results = [
+        circuit_breaker.check_and_record_failure(
+            task_id,
+            error,
+            max_attempts=3,
+            state_file=state_file,
+            failure_count=count,
+        )
+        for error, count in zip(errors, counts, strict=True)
+    ]
+
+    assert [can_continue for can_continue, _count, _msg in results] == [
+        True,
+        True,
+        False,
+    ]
+    assert "stalled" in results[-1][2]
+
+
+def test_falling_error_count_does_not_trip(tmp_path: Path):
+    state_file = tmp_path / "cb-state.json"
+    task_id = "recovering-task"
+    errors = ["failure one", "failure two", "failure three"]
+    counts = [5, 3, 2]
+
+    results = [
+        circuit_breaker.check_and_record_failure(
+            task_id,
+            error,
+            max_attempts=3,
+            state_file=state_file,
+            failure_count=count,
+        )
+        for error, count in zip(errors, counts, strict=True)
+    ]
+
+    assert [can_continue for can_continue, _count, _msg in results] == [
+        True,
+        True,
+        True,
+    ]
+    assert circuit_breaker.is_tripped(task_id, state_file=state_file) is False
+
+
+def test_max_total_attempts_trips_on_unrelated_errors(tmp_path: Path):
+    state_file = tmp_path / "cb-state.json"
+    task_id = "max-total-task"
+    errors = [f"distinct failure {index}" for index in range(6)]
+
+    results = [
+        circuit_breaker.check_and_record_failure(
+            task_id, error, max_attempts=3, state_file=state_file
+        )
+        for error in errors
+    ]
+
+    assert [can_continue for can_continue, _count, _msg in results[:5]] == [True] * 5
+    can_continue, _count, msg = results[-1]
+    assert can_continue is False
+    assert "max_total_attempts" in msg
+
+
+def test_old_state_schema_is_upgraded_in_place(tmp_path: Path):
+    state_file = tmp_path / "cb-state.json"
+    task_id = "legacy-task"
+    state_file.write_text(
+        json.dumps(
+            {
+                task_id: {
+                    "consecutive_count": 1,
+                    "last_fingerprint": "abcdef123456",
+                    "last_error": "legacy error",
+                    "tripped": False,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    can_continue, _count, _msg = circuit_breaker.check_and_record_failure(
+        task_id, "brand new error", max_attempts=3, state_file=state_file
+    )
+    assert can_continue is True
+
+    task_data = json.loads(state_file.read_text(encoding="utf-8"))[task_id]
+    assert task_data["total_attempts"] == 1
+    assert task_data["recent_fingerprints"]
+    assert task_data["failure_counts"] == []
+    assert task_data["trip_reason"] is None
+
+
+def test_cli_forwards_failure_count_and_max_total_attempts(tmp_path: Path, monkeypatch):
+    """The flags reach the breaker, and a trip still exits with the block code."""
+    monkeypatch.setattr(
+        circuit_breaker, "DEFAULT_STATE_FILE", tmp_path / "cb-state.json"
+    )
+    task_id = "cli-max-total-task"
+    report_file = tmp_path / "CLI_MAX_TOTAL_REPORT.md"
+
+    code = circuit_breaker.main(
+        [
+            "check",
+            "--task",
+            task_id,
+            "--error",
+            "first distinct error",
+            "--failure-count",
+            "5",
+            "--max-total-attempts",
+            "2",
+            "--report-path",
+            str(report_file),
+        ]
+    )
+    assert code == 0
+
+    code = circuit_breaker.main(
+        [
+            "check",
+            "--task",
+            task_id,
+            "--error",
+            "second distinct error",
+            "--failure-count",
+            "5",
+            "--max-total-attempts",
+            "2",
+            "--report-path",
+            str(report_file),
+        ]
+    )
+    assert code == circuit_breaker.CIRCUIT_BREAKER_EXIT_CODE
+
+    report_text = report_file.read_text(encoding="utf-8")
+    assert "Trip Reason" in report_text
+    assert "max_total_attempts" in report_text
+
+    circuit_breaker.main(["reset", "--task", task_id])

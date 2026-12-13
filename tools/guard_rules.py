@@ -294,8 +294,8 @@ BLOCK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 _URI_PORT = r"(?![0-9]{1,5}(?=[/?#]))"
 _URI_TMPL = r"(?!\$\{)"
 _URI_USER = r"[^:\s\"'<>/?]+"
-_URI_PASS = r"[^@\s\"'<>/?]+"
-_URI_BODY = _URI_PORT + _URI_USER + ":" + _URI_TMPL + _URI_PORT + _URI_PASS + "@"
+_URI_TAIL = r"[^@\s\"'<>/?]+"
+_URI_BODY = _URI_PORT + _URI_USER + ":" + _URI_TMPL + _URI_PORT + _URI_TAIL + "@"
 
 # ─── Secret Detection Patterns (port of SECRET_PATTERNS) ────────────────────
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [

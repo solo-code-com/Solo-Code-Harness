@@ -75,6 +75,21 @@ def _error_fingerprint(error_text: str) -> str:
     ]  # noqa: S324
 
 
+def _is_oscillating(fingerprints: list[str]) -> bool:
+    """True for a flip-flop loop: the last four fingerprints alternate A, B, A, B."""
+    return (
+        len(fingerprints) >= 4
+        and fingerprints[-1] == fingerprints[-3]
+        and fingerprints[-2] == fingerprints[-4]
+        and fingerprints[-1] != fingerprints[-2]
+    )
+
+
+def _is_stalled(counts: list[int]) -> bool:
+    """True for a stalled loop: the last three reported error counts never fall."""
+    return len(counts) >= 3 and counts[-1] >= counts[-2] >= counts[-3]
+
+
 def _load_state(state_file: Path = DEFAULT_STATE_FILE) -> dict[str, Any]:
     if not state_file.is_file():
         return {}
@@ -101,6 +116,7 @@ def emit_failure_report(
     attempts: int,
     last_error: str,
     output_path: Path | None = None,
+    trip_reason: str = "consecutive_identical",
 ) -> Path:
     """Generate a clean TASK_FAILURE_REPORT.md for human review."""
     target = output_path or DEFAULT_REPORT_FILE
@@ -109,6 +125,7 @@ def emit_failure_report(
         f"- **Task ID**: `{task_id}`",
         f"- **Timestamp**: {datetime.now(timezone.utc).isoformat()}",
         f"- **Consecutive Failures**: {attempts} (threshold reached)",
+        f"- **Trip Reason**: {trip_reason}",
         "- **Action Taken**: Stopped agent iteration loop immediately. Workspace preserved as-is.",
         "- **Exit Code**: 4 = blocked (a tripped breaker needs a human decision, not a retry)",
         "",
@@ -134,14 +151,20 @@ def check_and_record_failure(
     error_text: str,
     *,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
-    state_file: Path = DEFAULT_STATE_FILE,
+    state_file: Path | None = None,
     report_path: Path | None = None,
+    failure_count: int | None = None,
+    max_total_attempts: int | None = None,
 ) -> tuple[bool, int, str]:
     """Record a failure and check whether the circuit breaker trips.
+
+    Trips on the first matching reason, in this order: ``consecutive_identical``,
+    ``oscillation``, ``stalled``, ``max_total_attempts``.
 
     Returns:
         (can_continue, current_attempt_count, message)
     """
+    state_file = state_file or DEFAULT_STATE_FILE
     state = _load_state(state_file)
     task_data = state.get(
         task_id,
@@ -150,15 +173,27 @@ def check_and_record_failure(
             "last_fingerprint": None,
             "last_error": None,
             "tripped": False,
+            "total_attempts": 0,
+            "recent_fingerprints": [],
+            "failure_counts": [],
+            "trip_reason": None,
         },
     )
 
     if task_data.get("tripped"):
-        return (
-            False,
-            task_data["consecutive_count"],
-            "Circuit breaker is already TRIPPED for this task.",
-        )
+        reason = task_data.get("trip_reason")
+        msg = "Circuit breaker is already TRIPPED for this task."
+        if reason:
+            msg = (
+                f"Circuit breaker is already TRIPPED for this task (reason: {reason})."
+            )
+        return False, task_data["consecutive_count"], msg
+
+    effective_max_total = (
+        max_total_attempts
+        if max_total_attempts is not None
+        else max(max_attempts * 2, 5)
+    )
 
     current_fp = _error_fingerprint(error_text)
     last_fp = task_data.get("last_fingerprint")
@@ -169,19 +204,48 @@ def check_and_record_failure(
     else:
         consecutive = 1
 
+    total_attempts = task_data.get("total_attempts", 0) + 1
+    recent_fingerprints = list(task_data.get("recent_fingerprints", []))
+    recent_fingerprints.append(current_fp)
+    failure_counts = list(task_data.get("failure_counts", []))
+    if failure_count is not None:
+        failure_counts.append(failure_count)
+
     task_data["consecutive_count"] = consecutive
     task_data["last_fingerprint"] = current_fp
     task_data["last_error"] = error_text[:1000]
     task_data["updated_at"] = datetime.now(timezone.utc).isoformat()
+    task_data["total_attempts"] = total_attempts
+    task_data["recent_fingerprints"] = recent_fingerprints[-6:]
+    task_data["failure_counts"] = failure_counts[-6:]
+    task_data.setdefault("trip_reason", None)
 
+    trip_reason: str | None = None
     if consecutive >= max_attempts:
+        trip_reason = "consecutive_identical"
+    elif _is_oscillating(task_data["recent_fingerprints"]):
+        trip_reason = "oscillation"
+    elif _is_stalled(task_data["failure_counts"]):
+        trip_reason = "stalled"
+    elif total_attempts >= effective_max_total:
+        trip_reason = "max_total_attempts"
+
+    if trip_reason is not None:
         task_data["tripped"] = True
+        task_data["trip_reason"] = trip_reason
         state[task_id] = task_data
         _save_state(state, state_file)
         report_path = emit_failure_report(
-            task_id, consecutive, error_text, output_path=report_path
+            task_id,
+            consecutive,
+            error_text,
+            output_path=report_path,
+            trip_reason=trip_reason,
         )
-        msg = f"CIRCUIT BREAKER TRIPPED after {consecutive} failures. Report written to {report_path.name}."
+        msg = (
+            f"CIRCUIT BREAKER TRIPPED ({trip_reason}) after {total_attempts} failures. "
+            f"Report written to {report_path.name}."
+        )
         return False, consecutive, msg
 
     state[task_id] = task_data
@@ -190,16 +254,18 @@ def check_and_record_failure(
     return True, consecutive, msg
 
 
-def record_success(task_id: str, state_file: Path = DEFAULT_STATE_FILE) -> None:
+def record_success(task_id: str, state_file: Path | None = None) -> None:
     """Reset the failure budget upon successful completion."""
+    state_file = state_file or DEFAULT_STATE_FILE
     state = _load_state(state_file)
     if task_id in state:
         state.pop(task_id, None)
         _save_state(state, state_file)
 
 
-def reset_circuit_breaker(task_id: str, state_file: Path = DEFAULT_STATE_FILE) -> bool:
+def reset_circuit_breaker(task_id: str, state_file: Path | None = None) -> bool:
     """Explicitly reset a tripped circuit breaker."""
+    state_file = state_file or DEFAULT_STATE_FILE
     state = _load_state(state_file)
     if task_id in state:
         state.pop(task_id, None)
@@ -208,8 +274,9 @@ def reset_circuit_breaker(task_id: str, state_file: Path = DEFAULT_STATE_FILE) -
     return False
 
 
-def is_tripped(task_id: str, state_file: Path = DEFAULT_STATE_FILE) -> bool:
+def is_tripped(task_id: str, state_file: Path | None = None) -> bool:
     """Check if the circuit breaker is currently tripped for a task."""
+    state_file = state_file or DEFAULT_STATE_FILE
     state = _load_state(state_file)
     return bool(state.get(task_id, {}).get("tripped", False))
 
@@ -236,6 +303,18 @@ def build_parser() -> argparse.ArgumentParser:
     check_cmd.add_argument(
         "--report-path", default=None, help="Custom output path for failure report"
     )
+    check_cmd.add_argument(
+        "--failure-count",
+        type=int,
+        default=None,
+        help="Total error count reported by the caller (stall detection)",
+    )
+    check_cmd.add_argument(
+        "--max-total-attempts",
+        type=int,
+        default=None,
+        help="Absolute failure budget regardless of fingerprint",
+    )
 
     reset_cmd = sub.add_parser("reset", help="Reset circuit breaker for a task")
     reset_cmd.add_argument("--task", required=True, help="Task or session ID")
@@ -257,6 +336,8 @@ def main(argv: list[str] | None = None) -> int:
             args.error,
             max_attempts=args.max_attempts,
             report_path=report_target,
+            failure_count=args.failure_count,
+            max_total_attempts=args.max_total_attempts,
         )
         print(f"[{'OK' if can_continue else 'STOP'}] {msg}")
         return 0 if can_continue else CIRCUIT_BREAKER_EXIT_CODE

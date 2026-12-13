@@ -176,9 +176,9 @@ const BLOCK_PATTERNS = [
 const URI_PORT = "(?![0-9]{1,5}(?=[/?#]))";
 const URI_TMPL = "(?!\\$\\{)";
 const URI_USER = "[^:\\s\"'<>/?]+";
-const URI_PASS = "[^@\\s\"'<>/?]+";
+const URI_TAIL = "[^@\\s\"'<>/?]+";
 const URI_BODY =
-  URI_PORT + URI_USER + ":" + URI_TMPL + URI_PORT + URI_PASS + "@";
+  URI_PORT + URI_USER + ":" + URI_TMPL + URI_PORT + URI_TAIL + "@";
 
 const SECRET_PATTERNS = [
   { name: 'aws_access_key', pattern: /(?:AKIA|ASIA)[A-Z0-9]{16}/ },
