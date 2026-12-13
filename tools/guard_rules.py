@@ -287,6 +287,16 @@ BLOCK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ),
 ]
 
+# URI userinfo, tightened so an ordinary URL is not read as a password:
+#   a port is 1-5 digits immediately before a delimiter, never before `@`;
+#   a leading `${` is a template, not a literal;
+#   `#` stays inside the password, because only `/` and `?` end the authority.
+_URI_PORT = r"(?![0-9]{1,5}(?=[/?#]))"
+_URI_TMPL = r"(?!\$\{)"
+_URI_USER = r"[^:\s\"'<>/?]+"
+_URI_PASS = r"[^@\s\"'<>/?]+"
+_URI_BODY = _URI_PORT + _URI_USER + ":" + _URI_TMPL + _URI_PORT + _URI_PASS + "@"
+
 # ─── Secret Detection Patterns (port of SECRET_PATTERNS) ────────────────────
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("aws_access_key", re.compile(r"(?:AKIA|ASIA)[A-Z0-9]{16}")),
@@ -319,7 +329,7 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "env_assignment_secret",
         re.compile(
-            r"(?:api[_-]?key|secret|token|password|passwd|credential)[a-z_-]*\s*[:=]\s*(?![^\s\"']*(?:x{3}|\*{3}))[^\s\"'$][^\s\"']{15,}",
+            r"(?:api[_-]?key|secret|token|password|passwd|credential)[a-z_-]*\s*[:=]\s*(?![a-z][a-z0-9+.\-]*://)(?![^\s\"']*(?:x{3}|\*{3}))[^\s\"'$][^\s\"']{15,}",
             re.I,
         ),
     ),
@@ -341,9 +351,9 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("google_api_key", re.compile(r"AIza[0-9A-Za-z_-]{35}")),
     ("slack_token", re.compile(r"xox[baprs]-[0-9A-Za-z-]{10,}")),
     ("stripe_key", re.compile(r"(?:sk|pk)_(?:test|live)_[0-9a-zA-Z]{24,}")),
-    ("mongodb_uri", re.compile(r"mongodb(?:\+srv)?://[^:]+:[^@]+@")),
-    ("postgres_uri", re.compile(r"postgres(?:ql)?://[^:]+:[^@]+@")),
-    ("redis_uri", re.compile(r"redis://[^:]+:[^@]+@")),
+    ("mongodb_uri", re.compile(r"mongodb(?:\+srv)?://" + _URI_BODY)),
+    ("postgres_uri", re.compile(r"postgres(?:ql)?://" + _URI_BODY)),
+    ("redis_uri", re.compile(r"rediss?://" + _URI_BODY)),
     (
         "hardcoded_token",
         re.compile(
@@ -356,7 +366,7 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
             r"https://discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]+", re.I
         ),
     ),
-    ("basic_auth", re.compile(r"https?://[^:]+:[^@]+@")),
+    ("basic_auth", re.compile(r"https?://" + _URI_BODY)),
     # Prefixed-token formats. `generic_api_key` only fires on a QUOTED value,
     # so bare `KEY=sk-ant-...` shell/env forms passed straight through -- this
     # project's own Anthropic key format included. Length floors sit above

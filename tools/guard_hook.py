@@ -610,11 +610,64 @@ def find_destructive(command: str, depth: int = 0) -> str | None:
     return None
 
 
+def blank_quoted_spans(text: str) -> str:
+    """Replace every quoted span with an empty quoted span.
+
+    A command that merely ASSIGNS a call result inside quotes
+    (``python -c "token = compute_token(x)"``) must not read as a secret
+    literal. Only ``env_assignment_secret`` runs against this form. Every
+    other pattern keeps scanning the raw text, because a key quoted inside
+    ``curl -H "authorization: bearer ..."`` is still a leak.
+
+    The pairing is escape-aware on purpose: the same defect that shifted
+    ``mask_separator_quotes`` (an escaped quote read as the span's end) would
+    otherwise blank the wrong region here.
+    """
+    out: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char not in "'\"":
+            out.append(char)
+            index += 1
+            continue
+        end = index + 1
+        while end < len(text):
+            if text[end] != char:
+                end += 1
+                continue
+            run = 0
+            cursor = end - 1
+            while cursor >= 0 and text[cursor] == "\\":
+                run += 1
+                cursor -= 1
+            if run % 2 == 0:
+                break
+            if end + 1 < len(text) and text[end + 1] == char:
+                end += 1
+                continue
+            break
+        if end >= len(text):
+            out.append("''")
+            break
+        out.append("''")
+        index = end + 1
+    return "".join(out)
+
+
 def find_secret(text: str) -> str | None:
+    """Name the first secret shape in ``text``, or None.
+
+    Quoted spans are blanked for ``env_assignment_secret`` only, so an
+    assignment inside a one-liner is not read as a literal while every other
+    pattern still sees the raw command.
+    """
     if not text:
         return None
+    masked = blank_quoted_spans(text)
     for name, pattern in SECRET_PATTERNS:
-        if pattern.search(text):
+        target = masked if name == "env_assignment_secret" else text
+        if pattern.search(target):
             return name
     return None
 

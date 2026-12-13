@@ -635,19 +635,6 @@ OVER_BLOCKED_COMMANDS = [
 ]
 
 
-# Known gap (2026-11-28). These cases are CORRECT and must not be deleted: they
-# encode what the guard should do. A fix was implemented, reviewed over three
-# rounds, and reverted because each round found a new defect. `gate-guard.js` and
-# `tools/guard_rules.py` are back at HEAD, so these fail against current code.
-# Delete this skip in the same commit that lands the fix.
-_GUARD_FIX_PENDING = pytest.mark.skipif(
-    True,
-    reason="known gap: secrets in command text over-block; fix designed, not landed "
-    "(see .solocode/audit/guard-design-decision.md)",
-)
-
-
-@_GUARD_FIX_PENDING
 @pytest.mark.parametrize("command", OVER_BLOCKED_COMMANDS)
 def test_ordinary_command_allowed_by_both_engines(command):
     """A guard that refuses a plain debug one-liner gets switched off."""

@@ -169,23 +169,34 @@ const BLOCK_PATTERNS = [
 // its fixed 44-entry parity with guard.py's destructive set, and the secrets
 // are counted on their own so that parity does not move. The scan runs on the
 // raw command string; file contents stay secret-scan.js's territory (a warning).
+// URI userinfo, tightened so an ordinary URL is not read as a password:
+//   a port is 1-5 digits immediately before a delimiter, never before `@`;
+//   a leading `${` is a template, not a literal;
+//   `#` stays inside the password, because only `/` and `?` end the authority.
+const URI_PORT = "(?![0-9]{1,5}(?=[/?#]))";
+const URI_TMPL = "(?!\\$\\{)";
+const URI_USER = "[^:\\s\"'<>/?]+";
+const URI_PASS = "[^@\\s\"'<>/?]+";
+const URI_BODY =
+  URI_PORT + URI_USER + ":" + URI_TMPL + URI_PORT + URI_PASS + "@";
+
 const SECRET_PATTERNS = [
   { name: 'aws_access_key', pattern: /(?:AKIA|ASIA)[A-Z0-9]{16}/ },
   { name: 'aws_secret_key', pattern: /(?:aws|amazon).{0,20}(?:secret|key|token).{0,10}[:=]\s*["'][A-Za-z0-9\/+=]{20,}/i },
   { name: 'generic_api_key', pattern: /(?:api[_-]?key|apikey|secret|password)\s*[:=]\s*["'](?!\$)[^"']{8,}["']/i },
-  { name: 'env_assignment_secret', pattern: /(?:api[_-]?key|secret|token|password|passwd|credential)[a-z_-]*\s*[:=]\s*(?![^\s"']*(?:x{3}|\*{3}))[^\s"'$][^\s"']{15,}/i },
+  { name: 'env_assignment_secret', pattern: /(?:api[_-]?key|secret|token|password|passwd|credential)[a-z_-]*\s*[:=]\s*(?![a-z][a-z0-9+.\-]*:\/\/)(?![^\s"']*(?:x{3}|\*{3}))[^\s"'$][^\s"']{15,}/i },
   { name: 'private_key_pem', pattern: /-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----/ },
   { name: 'jwt_token', pattern: /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/ },
   { name: 'github_token', pattern: /(?:gh[pousr]_|github[_-]?pat[_-]?|github[_-]?token[_-]?)[A-Za-z0-9_]{20,}/i },
   { name: 'google_api_key', pattern: /AIza[0-9A-Za-z_-]{35}/ },
   { name: 'slack_token', pattern: /xox[baprs]-[0-9A-Za-z-]{10,}/ },
   { name: 'stripe_key', pattern: /(?:sk|pk)_(?:test|live)_[0-9a-zA-Z]{24,}/ },
-  { name: 'mongodb_uri', pattern: /mongodb(?:\+srv)?:\/\/[^:]+:[^@]+@/ },
-  { name: 'postgres_uri', pattern: /postgres(?:ql)?:\/\/[^:]+:[^@]+@/ },
-  { name: 'redis_uri', pattern: /redis:\/\/[^:]+:[^@]+@/ },
+  { name: 'mongodb_uri', pattern: new RegExp('mongodb(?:\\+srv)?://' + URI_BODY) },
+  { name: 'postgres_uri', pattern: new RegExp('postgres(?:ql)?://' + URI_BODY) },
+  { name: 'redis_uri', pattern: new RegExp('rediss?://' + URI_BODY) },
   { name: 'hardcoded_token', pattern: /(?:token|bearer)\s*[:=]\s*["'][A-Za-z0-9._\-+\/=]{20,}["']/i },
   { name: 'discord_webhook', pattern: /https:\/\/discord(?:app)?\.com\/api\/webhooks\/\d+\/[A-Za-z0-9_-]+/i },
-  { name: 'basic_auth', pattern: /https?:\/\/[^:]+:[^@]+@/ },
+  { name: 'basic_auth', pattern: new RegExp('https?://' + URI_BODY) },
   { name: 'anthropic_key', pattern: /sk-ant-[A-Za-z0-9\-_]{24,}/ },
   { name: 'openai_project_key', pattern: /sk-proj-[A-Za-z0-9\-_]{20,}/ },
   { name: 'npm_token', pattern: /npm_[A-Za-z0-9]{36}/ },
@@ -593,6 +604,58 @@ function maskSeparatorQuotes(command) {
   return out;
 }
 
+// Blank every quoted span. Only env_assignment_secret runs against this form:
+// a one-liner that assigns a call result inside quotes is not a literal secret,
+// while a key quoted inside an Authorization header is still a leak.
+function blankQuotedSpans(command) {
+  if (!command || typeof command !== 'string') return '';
+  let out = '';
+  let index = 0;
+  while (index < command.length) {
+    const char = command[index];
+    if (char !== "'" && char !== '"') {
+      out += char;
+      index += 1;
+      continue;
+    }
+    let end = index + 1;
+    while (end < command.length) {
+      if (command[end] !== char) {
+        end += 1;
+        continue;
+      }
+      let run = 0;
+      let cursor = end - 1;
+      while (cursor >= 0 && command[cursor] === '\\') {
+        run += 1;
+        cursor -= 1;
+      }
+      if (run % 2 === 0) break;
+      if (end + 1 < command.length && command[end + 1] === char) {
+        end += 1;
+        continue;
+      }
+      break;
+    }
+    if (end >= command.length) {
+      out += "''";
+      break;
+    }
+    out += "''";
+    index = end + 1;
+  }
+  return out;
+}
+
+function checkSecretPatterns(command) {
+  const masked = blankQuotedSpans(command);
+  for (const { name, pattern } of SECRET_PATTERNS) {
+    const target = name === 'env_assignment_secret' ? masked : command;
+    if (pattern.test(target)) return { name };
+  }
+  return null;
+}
+
 function checkPatterns(patterns, command) {
   for (const { name, pattern, message } of patterns) {
     try {
@@ -781,7 +844,7 @@ process.stdin.on('end', () => {
     //     find_secret() on the raw command: a key pasted onto a command line is
     //     the same leak as one written to a file, and Kilo used not to scan
     //     commands at all. File contents stay secret-scan.js's job (a warning).
-    const secret = checkPatterns(SECRET_PATTERNS, command);
+    const secret = checkSecretPatterns(command);
     if (secret) {
       process.stderr.write(
         `\n[GateGuard] BLOCKED: possible secret '${secret.name}' in command. ` +
