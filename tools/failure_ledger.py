@@ -30,10 +30,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,13 @@ from tools.harness_fingerprint import (  # noqa: E402
 )
 
 RECENT_FAILURE_LIMIT = 10
+
+# A repeated reason differs per occurrence only by its timestamp and its memory
+# address, so both are folded away before two failures can share one pattern.
+_ISO_TIMESTAMP_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?"
+)
+_HEX_ADDRESS_RE = re.compile(r"0x[0-9a-f]+")
 
 SESSION_LOG_COLUMNS = (
     "timestamp",
@@ -335,6 +343,58 @@ def _failure_sort_key(entry: dict[str, Any]) -> tuple[bool, datetime]:
     return (parsed is not None, parsed or datetime.min.replace(tzinfo=timezone.utc))
 
 
+def _normalize_failure_pattern(reason: str) -> str:
+    """Fold one failure reason into a pattern two occurrences can share."""
+    text = " ".join(reason.split()).lower()
+    text = _ISO_TIMESTAMP_RE.sub("<time>", text)
+    text = _HEX_ADDRESS_RE.sub("0x...", text)
+    return text[:120]
+
+
+def _classify_failure_layer(pattern: str) -> tuple[str, str]:
+    """Name the harness layer a pattern points at, plus one change to make."""
+    text = pattern.lower()
+    if any(
+        keyword in text
+        for keyword in (
+            "timeout",
+            "loop",
+            "circuit",
+            "stalled",
+            "oscillat",
+            "retry",
+            "budget",
+            "quota",
+            "rate limit",
+            "429",
+        )
+    ):
+        return (
+            "Loop",
+            "Review retry/timeout bounds, circuit-breaker thresholds, "
+            "or fallback arm ordering.",
+        )
+    if any(
+        keyword in text
+        for keyword in (
+            "route",
+            "dispatch",
+            "worktree",
+            "parallel",
+            "duplicate",
+            "overlap",
+        )
+    ):
+        return (
+            "Graph",
+            "Check routing rules, step dependencies, or worktree/idempotency guards.",
+        )
+    return (
+        "Harness",
+        "Tighten a lint rule, guard hook, contract path check, or project map entry.",
+    )
+
+
 def _read_sessions(
     root: Path, notes: list[str]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -377,8 +437,12 @@ def _read_usage(root: Path, notes: list[str]) -> list[tuple[str, dict[str, Any]]
     return rows
 
 
-def collect(root: Path) -> dict[str, Any]:
-    """Aggregate sessions, failures, and cost for one repository root."""
+def collect(root: Path, *, _include_all_failures: bool = False) -> dict[str, Any]:
+    """Aggregate sessions, failures, and cost for one repository root.
+
+    ``_include_all_failures`` adds the uncapped ``all_failures`` list for
+    ``propose_fix``; the shipped report keeps only the recent ten.
+    """
     root = Path(root)
     notes: list[str] = []
 
@@ -515,7 +579,7 @@ def collect(root: Path) -> dict[str, Any]:
         :RECENT_FAILURE_LIMIT
     ]
 
-    return {
+    report = {
         "root": str(root),
         "sessions": {
             "total": len(log_rows),
@@ -563,6 +627,9 @@ def collect(root: Path) -> dict[str, Any]:
         "unpaired": dict(sorted(unpaired.items())),
         "notes": notes,
     }
+    if _include_all_failures:
+        report["all_failures"] = failures
+    return report
 
 
 def print_report(report: dict[str, Any]) -> None:
@@ -658,6 +725,103 @@ def print_report(report: dict[str, Any]) -> None:
             print(f"  - {note}")
     else:
         print("  - none")
+
+
+def propose_fix(
+    root: Path, *, days: int = 7, now: datetime | None = None
+) -> dict[str, Any]:
+    """Propose one harness change from the window's most common failure pattern.
+
+    Read-only: it re-reads the same sources with the failure cap lifted, so a
+    proposal can be produced from evidence alone and nothing is written.
+    """
+    root = Path(root)
+    report = collect(root, _include_all_failures=True)
+    failures = report.get("all_failures", [])
+
+    if days > 0:
+        cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=days)
+        window = [
+            entry
+            for entry in failures
+            if (stamp := _parse_iso(entry.get("timestamp"))) is not None
+            and stamp >= cutoff
+        ]
+    else:
+        window = list(failures)
+
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for entry in window:
+        key = (
+            str(entry.get("worker") or "unknown"),
+            _normalize_failure_pattern(str(entry.get("reason") or "")),
+        )
+        groups.setdefault(key, []).append(entry)
+
+    notes: list[str] = []
+    top_pattern: dict[str, Any] | None = None
+    if groups:
+        (worker, pattern), members = min(
+            groups.items(), key=lambda item: (-len(item[1]), item[0][0], item[0][1])
+        )
+        layer, suggested_change = _classify_failure_layer(pattern)
+        evidence = sorted(members, key=_failure_sort_key, reverse=True)
+        top_pattern = {
+            "worker": worker,
+            "pattern": pattern,
+            "count": len(members),
+            "layer": layer,
+            "suggested_change": suggested_change,
+            "evidence_samples": [
+                {
+                    "timestamp": entry.get("timestamp"),
+                    "worker": entry.get("worker"),
+                    "model": entry.get("model"),
+                    "source": entry.get("source"),
+                    "reason": entry.get("reason"),
+                }
+                for entry in evidence[:5]
+            ],
+        }
+    elif days > 0:
+        notes.append(f"no failures in the last {days} day(s)")
+    else:
+        notes.append("no failures recorded")
+
+    return {
+        "root": str(root),
+        "days": days,
+        "total_failures_in_window": len(window),
+        "top_pattern": top_pattern,
+        "notes": notes,
+    }
+
+
+def print_proposal(proposal: dict[str, Any]) -> None:
+    """Print a fix proposal as a short human-readable block."""
+    days = proposal.get("days", 0)
+    window = f"last {days} day(s)" if days > 0 else "all recorded failures"
+    print(f"Fix proposal — {proposal.get('root')}")
+    print(f"  window: {window}")
+    print(f"  failures in window: {proposal.get('total_failures_in_window', 0)}")
+
+    top = proposal.get("top_pattern")
+    if top is None:
+        print("  no failures to propose a fix for")
+        return
+
+    print(f"  worker: {top['worker']}  count: {top['count']}")
+    print(f"  pattern: {top['pattern']}")
+    print(f"  layer: {top['layer']}")
+    print(f"  suggested change: {top['suggested_change']}")
+    print("  evidence:")
+    for sample in top["evidence_samples"]:
+        model = sample.get("model") or "-"
+        print(
+            f"    {_short_stamp(sample.get('timestamp'))}  "
+            f"{str(sample.get('worker') or '-'):>14}  "
+            f"{str(model):<28}  {sample.get('reason')}"
+        )
 
 
 def _lock_version(lock_path: Path) -> str | None:
@@ -807,6 +971,17 @@ def main(argv: list[str] | None = None) -> int:
         metavar="PATH",
         help="Walk PATH for .harness.lock files and report per project",
     )
+    parser.add_argument(
+        "--propose-fix",
+        action="store_true",
+        help="Group every failure and propose one harness change",
+    )
+    parser.add_argument(
+        "--days",
+        type=int,
+        default=7,
+        help="Lookback window in days for --propose-fix (default: 7)",
+    )
 
     args = parser.parse_args(argv)
 
@@ -827,6 +1002,14 @@ def main(argv: list[str] | None = None) -> int:
             )
         else:
             print_sweep(projects, Path(args.sweep), skipped_duplicates)
+        return 0
+
+    if args.propose_fix:
+        proposal = propose_fix(Path(args.root), days=args.days)
+        if args.json:
+            print(json.dumps(proposal, indent=2))
+        else:
+            print_proposal(proposal)
         return 0
 
     report = collect(Path(args.root))

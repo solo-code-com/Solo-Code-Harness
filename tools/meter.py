@@ -168,6 +168,34 @@ def _read_rows(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _count_verified_tasks(solocode: Path, cutoff: datetime | None) -> int:
+    """Count VERIFIED task receipts in the window; 0 when the directory is absent.
+
+    A torn receipt, a non-object JSON document and an unparsable created_at are
+    skipped, never fatal: the meter must still answer when one write was lost.
+    """
+    directory = solocode / "task-receipts"
+    if not directory.is_dir():
+        return 0
+
+    count = 0
+    for path in sorted(directory.glob("*.json")):
+        try:
+            row = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(row, dict):
+            continue
+        if row.get("status") != "VERIFIED":
+            continue
+        if cutoff is not None:
+            created = _parse_ts(row.get("created_at"))
+            if created is None or created < cutoff:
+                continue
+        count += 1
+    return count
+
+
 def _zero_bucket() -> dict[str, Any]:
     """A fresh per-worker accumulator."""
     return {
@@ -184,6 +212,8 @@ def _empty_summary(window_hours: float) -> dict[str, Any]:
     """The summary shape with every counter at zero."""
     summary = {"window_hours": window_hours, **_zero_bucket()}
     summary["cache_hit_pct"] = 0.0
+    summary["verified_tasks"] = 0
+    summary["cost_per_success_usd"] = None
     summary["by_worker"] = {}
     return summary
 
@@ -205,6 +235,7 @@ def summarize_usage(root: Path = ROOT, *, window_hours: float = 24.0) -> dict[st
         else None
     )
     pricing = load_pricing()
+    verified_tasks = _count_verified_tasks(solocode, cutoff)
 
     runs = 0
     input_tokens = 0
@@ -263,6 +294,10 @@ def summarize_usage(root: Path = ROOT, *, window_hours: float = 24.0) -> dict[st
         if input_tokens + cached_tokens > 0
         else 0.0,
         "cost_usd": round(cost_usd, 6),
+        "verified_tasks": verified_tasks,
+        "cost_per_success_usd": (
+            round(cost_usd / verified_tasks, 6) if verified_tasks > 0 else None
+        ),
         "by_worker": by_worker,
     }
 
@@ -296,7 +331,14 @@ def _human_lines(summary: dict[str, Any]) -> list[str]:
         f"total_tokens: {summary.get('total_tokens', 0)}",
         f"cache_hit_pct: {summary.get('cache_hit_pct', 0.0):.1f}",
         f"cost: {summary.get('cost_usd', 0.0):.6f} {HUMAN_UNITS}",
+        f"verified_tasks: {summary.get('verified_tasks', 0)}",
     ]
+    cost_per_success = summary.get("cost_per_success_usd")
+    lines.append(
+        "cost_per_success: n/a"
+        if cost_per_success is None
+        else f"cost_per_success: {cost_per_success:.6f} {HUMAN_UNITS}"
+    )
     for worker, bucket in sorted((summary.get("by_worker") or {}).items()):
         lines.append(
             f"{worker}: runs={bucket.get('runs', 0)}"

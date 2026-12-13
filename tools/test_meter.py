@@ -35,6 +35,17 @@ def _write_usage(root: Path, worker: str, rows: list[dict]) -> Path:
     return path
 
 
+def _write_receipt(root: Path, name: str, status: str, hours_ago: float = 0.0) -> Path:
+    """Write one task receipt under ``root``/.solocode/task-receipts."""
+    receipts = root / ".solocode" / "task-receipts"
+    receipts.mkdir(parents=True, exist_ok=True)
+    path = receipts / f"{name}.json"
+    path.write_text(
+        json.dumps({"status": status, "created_at": _ts(hours_ago)}), encoding="utf-8"
+    )
+    return path
+
+
 def _tokens(bucket: dict) -> tuple[int, int, int, int]:
     """The four token counters of one bucket, in a fixed order."""
     return (
@@ -429,3 +440,53 @@ def test_cli_prints_json_and_tag(tmp_path: Path):
     )
     assert as_tag.returncode == 0
     assert as_tag.stdout.strip().startswith("<harness meter")
+
+
+def test_missing_receipts_directory_reports_no_verified_tasks(tmp_path: Path):
+    _write_usage(tmp_path, "opencode", [{"ts": _ts(), "cost": 0.02}])
+
+    summary = meter.summarize_usage(tmp_path)
+    assert summary["verified_tasks"] == 0
+    assert summary["cost_per_success_usd"] is None
+    assert "cost_per_success: n/a" in meter._human_lines(summary)
+
+
+def test_only_verified_receipts_inside_the_window_are_counted(tmp_path: Path):
+    _write_usage(tmp_path, "opencode", [{"ts": _ts(), "cost": 0.02}])
+    _write_receipt(tmp_path, "fresh-a", "VERIFIED", hours_ago=1)
+    _write_receipt(tmp_path, "fresh-b", "VERIFIED", hours_ago=2)
+    _write_receipt(tmp_path, "rejected", "FAILED", hours_ago=3)
+    _write_receipt(tmp_path, "old", "VERIFIED", hours_ago=72)
+    torn = tmp_path / ".solocode" / "task-receipts" / "torn.json"
+    torn.write_text("{not json", encoding="utf-8")
+
+    summary = meter.summarize_usage(tmp_path)
+    assert summary["verified_tasks"] == 2
+    assert summary["cost_usd"] == 0.02
+    assert summary["cost_per_success_usd"] == round(summary["cost_usd"] / 2, 6)
+    assert summary["cost_per_success_usd"] == 0.01
+
+
+def test_zero_window_counts_every_verified_receipt(tmp_path: Path):
+    _write_usage(tmp_path, "opencode", [{"ts": _ts(), "cost": 0.02}])
+    _write_receipt(tmp_path, "fresh-a", "VERIFIED", hours_ago=1)
+    _write_receipt(tmp_path, "fresh-b", "VERIFIED", hours_ago=2)
+    _write_receipt(tmp_path, "old", "VERIFIED", hours_ago=72)
+
+    assert meter.summarize_usage(tmp_path, window_hours=24)["verified_tasks"] == 2
+    assert meter.summarize_usage(tmp_path, window_hours=0)["verified_tasks"] == 3
+
+
+def test_format_meter_tag_ignores_the_success_counters():
+    summary = {
+        "window_hours": 24.0,
+        "runs": 12,
+        "total_tokens": 48200,
+        "cache_hit_pct": 35.0,
+        "cost_usd": 0.0412,
+        "verified_tasks": 3,
+        "cost_per_success_usd": 0.013733,
+    }
+    assert meter.format_meter_tag(summary) == (
+        '<harness meter window="24h" runs="12" tokens="48200" cache="35.0%" cost="$0.0412" />'
+    )

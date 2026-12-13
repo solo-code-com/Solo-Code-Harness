@@ -2,11 +2,14 @@
 
 import json
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
 from tools.failure_ledger import (
+    _classify_failure_layer,
     _unpaired_summary,
     collect,
     main,
+    propose_fix,
     sweep,
 )
 
@@ -746,3 +749,109 @@ def test_sweep_reports_unknown_fingerprint_when_absent(tmp_path):
 
     assert entries[0]["content_fingerprint"] is None
     assert entries[0]["fingerprint_matches"] is None
+
+
+def _now(hours_ago=0.0):
+    """An ISO UTC timestamp relative to now."""
+    return (datetime.now(timezone.utc) - timedelta(hours=hours_ago)).isoformat()
+
+
+def _timeout_rows(count):
+    """``count`` failed rows differing only by timestamp and hex address."""
+    return [
+        {
+            "ts": _now(hours_ago=index / 2),
+            "model": "model/a",
+            "error": f"timeout at {_now(hours_ago=index / 2)} address 0x{index + 1:x}",
+        }
+        for index in range(count)
+    ]
+
+
+def test_propose_fix_reports_an_empty_window(tmp_path, capsys):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+
+    proposal = propose_fix(empty)
+    assert proposal["top_pattern"] is None
+    assert proposal["total_failures_in_window"] == 0
+
+    assert main([str(empty), "--propose-fix"]) == 0
+    out = capsys.readouterr().out
+    assert "window: last 7 day(s)" in out
+    assert "no failures to propose a fix for" in out
+
+
+def test_proposal_reads_every_failure_not_the_capped_ten(tmp_path):
+    """The report keeps ten recent failures; the proposal must see all twelve."""
+    root = tmp_path / "repo"
+    _write_usage(root, "opencode", _timeout_rows(12))
+
+    report = collect(root)
+    assert report["failures"]["total"] == 12
+    assert len(report["failures"]["recent"]) == 10
+
+    top = propose_fix(root, days=7)["top_pattern"]
+    assert top is not None
+    assert top["count"] == 12
+    assert top["layer"] == "Loop"
+    assert len(top["evidence_samples"]) == 5
+    assert top["pattern"] == "error: timeout at <time> address 0x..."
+
+
+def test_days_window_drops_a_failure_older_than_the_window(tmp_path):
+    root = tmp_path / "repo"
+    rows = _timeout_rows(12)
+    rows.append(
+        {"ts": _now(hours_ago=30 * 24), "model": "model/b", "error": "worktree lock"}
+    )
+    _write_usage(root, "opencode", rows)
+
+    assert propose_fix(root, days=7)["total_failures_in_window"] == 12
+    assert propose_fix(root, days=0)["total_failures_in_window"] == 13
+
+
+def test_classification_names_the_layer_and_one_change():
+    assert _classify_failure_layer("timeout") == (
+        "Loop",
+        "Review retry/timeout bounds, circuit-breaker thresholds, "
+        "or fallback arm ordering.",
+    )
+    assert _classify_failure_layer("worktree") == (
+        "Graph",
+        "Check routing rules, step dependencies, or worktree/idempotency guards.",
+    )
+    assert _classify_failure_layer("lint rule") == (
+        "Harness",
+        "Tighten a lint rule, guard hook, contract path check, or project map entry.",
+    )
+
+
+def _snapshot(root):
+    """Every path under ``root`` with its size, to prove a run wrote nothing."""
+    return sorted(
+        (path.relative_to(root).as_posix(), path.stat().st_size)
+        for path in root.rglob("*")
+    )
+
+
+def test_cli_propose_fix_json_is_read_only(tmp_path, capsys):
+    root = tmp_path / "repo"
+    _write_usage(
+        root,
+        "opencode",
+        [
+            {
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "model": "model/a",
+                "error": "timeout at 0x1",
+            }
+        ],
+    )
+    before = _snapshot(root)
+
+    assert main([str(root), "--propose-fix", "--days", "7", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["days"] == 7
+    assert payload["top_pattern"]["count"] == 1
+    assert _snapshot(root) == before
