@@ -223,3 +223,65 @@ def test_allow_test_edits_opts_out_of_the_protection(tmp_path):
 def test_a_directory_that_is_not_a_git_repo_reports_no_findings(tmp_path):
     """A workspace git cannot read must not raise, and must not block."""
     assert checks.existing_test_issues(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        ("tests/test_a.py", True),
+        ("pkg/tests/test_b.py", True),
+        ("tools/test_c.py", True),
+        ("test_d.py", True),
+        ("e_test.py", True),
+        ("src/app.test.js", True),
+        ("src/app.spec.tsx", True),
+        ("tools\\test_win.py", True),
+        ("tools/app.py", False),
+        ("docs/test_guide.md", False),
+        ("src/latest.py", False),
+    ],
+)
+def test_is_test_path_shapes(path, expected):
+    """Every documented test shape is recognised, and a lookalike is not."""
+    assert checks.is_test_path(path) is expected
+
+
+@requires_git
+def test_a_non_test_change_is_not_a_finding(tmp_path):
+    """The diff may name files that are not tests; they must be skipped."""
+    root = _git_repo(tmp_path)
+    (root / "notes.txt").write_text("first\n", encoding="utf-8")
+    _git(root, "add", "notes.txt")
+    _git(root, "commit", "-q", "-m", "notes")
+    (root / "notes.txt").write_text("second\n", encoding="utf-8")
+
+    assert checks.existing_test_issues(root) == []
+
+
+def test_a_git_failure_is_not_an_error(tmp_path, monkeypatch):
+    """No git on PATH, or a broken repository, must read as no findings."""
+
+    def boom(*_args, **_kwargs):
+        raise OSError("git is not available")
+
+    monkeypatch.setattr(checks.subprocess, "run", boom)
+
+    assert checks.existing_test_issues(tmp_path) == []
+
+
+@requires_git
+def test_a_cat_file_failure_is_not_a_finding(tmp_path, monkeypatch):
+    """A diff entry whose base version cannot be read is skipped, not reported."""
+    root = _git_repo(tmp_path)
+    (root / "tests" / "test_existing.py").write_text(
+        "def test_ok():\n    assert False\n", encoding="utf-8"
+    )
+
+    def fake_run(argv, **_kwargs):
+        if "diff" in argv:
+            return SimpleNamespace(returncode=0, stdout="tests/test_existing.py\n")
+        raise OSError("cat-file is not available")
+
+    monkeypatch.setattr(checks.subprocess, "run", fake_run)
+
+    assert checks.existing_test_issues(root) == []
