@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import posixpath
 import subprocess  # noqa: S404 — fixed argv
 import sys
 import uuid
@@ -29,6 +30,12 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_RECEIPT_DIR = ROOT / ".solocode" / "task-receipts"
+
+#: Porcelain puts a one- or two-character status code before the path column.
+_PORCELAIN_STATUS_CHARS = "MADRCU?!"
+
+#: Porcelain spells a rename as `<old> -> <new>` in the path column.
+_RENAME_ARROW = " -> "
 
 
 def _git_diff_stat(root: Path = ROOT) -> str:
@@ -65,6 +72,99 @@ def _git_status_porcelain(root: Path = ROOT) -> list[str]:
     return []
 
 
+def _normalize_rel_path(path: str) -> str:
+    """The path as a repo-relative, slash-separated spelling.
+
+    Folds the quirks porcelain emits: backslash separators on Windows,
+    double quotes around a name holding a special character, and one or more
+    leading `./` segments. `.` means the repo root rather than a file, so it
+    comes back as an empty string.
+    """
+    candidate = path.replace("\\", "/")
+    if len(candidate) > 1 and candidate[0] == '"' and candidate[-1] == '"':
+        candidate = candidate[1:-1]
+    while candidate.startswith("./"):
+        candidate = candidate[2:]
+    normalised = posixpath.normpath(candidate)
+    return "" if normalised == "." else normalised
+
+
+def _strip_status_prefix(entry: str) -> str:
+    """The path column of a porcelain entry, or the entry itself when bare.
+
+    Porcelain gives two status columns before the path: `M tools/a.py` holds one
+    letter and a space, `MM tools/a.py` two letters, and `R  old -> new` one
+    letter and two spaces. A bare path starts with neither shape, so it is
+    returned untouched.
+    """
+    for width in (2, 1):
+        if (
+            len(entry) > width
+            and entry[width].isspace()
+            and all(char in _PORCELAIN_STATUS_CHARS for char in entry[:width])
+        ):
+            return entry[width:].lstrip()
+    return entry
+
+
+def _split_on_rename_arrow(column: str) -> list[str]:
+    """The one or two path tokens in a porcelain path column.
+
+    The arrow separates a rename's two names only OUTSIDE double quotes, so a
+    quoted name holding the arrow sequence stays one token. Quoted names come
+    back still quoted: `_normalize_rel_path` strips the quotes after the split,
+    because unquoting first would put the arrow back into the text.
+    """
+    tokens: list[str] = []
+    start = 0
+    index = 0
+    in_quote = False
+    while index < len(column):
+        char = column[index]
+        if char == '"':
+            in_quote = not in_quote
+        elif not in_quote and column.startswith(_RENAME_ARROW, index):
+            tokens.append(column[start:index])
+            index += len(_RENAME_ARROW)
+            start = index
+            continue
+        index += 1
+    tokens.append(column[start:])
+    return tokens
+
+
+def _extract_porcelain_paths(entry: str) -> list[str]:
+    """Normalised paths named by one entry, old then new for a rename.
+
+    The entry may be a porcelain line (`M tools/a.py`, `?? tools/new.py`,
+    `R  tools/old.py -> tools/new.py`) or a bare path, because callers pass
+    `git status --porcelain` output and plain path lists alike.
+    """
+    paths: list[str] = []
+    for token in _split_on_rename_arrow(_strip_status_prefix(entry)):
+        normalised = _normalize_rel_path(token)
+        if normalised:
+            paths.append(normalised)
+    return paths
+
+
+def find_scope_violations(
+    changed_files: list[str], allowed_files: list[str]
+) -> list[str]:
+    """Changed paths outside `allowed_files`, normalised and sorted.
+
+    `changed_files` entries are porcelain lines or bare paths, and a rename
+    names two files: leaving the old path counts as touching it.
+    """
+    allowed_set = {_normalize_rel_path(path) for path in allowed_files if path.strip()}
+    violations: list[str] = []
+    for entry in changed_files:
+        for path in _extract_porcelain_paths(entry):
+            if path and path not in allowed_set:
+                violations.append(path)
+    return sorted(set(violations))
+
+
 def format_receipt_markdown(receipt: dict[str, Any]) -> str:
     """Format a structured task receipt into human-readable markdown."""
     status_icon = (
@@ -86,6 +186,13 @@ def format_receipt_markdown(receipt: dict[str, Any]) -> str:
         "",
         "## 2. Changes Detected",
     ]
+    scope_violations = receipt.get("scope_violations", [])
+    if scope_violations:
+        lines.append("### Scope Violations:")
+        for item in scope_violations:
+            lines.append(f"- `{item}`")
+        lines.append("")
+
     changed_files = receipt.get("changed_files", [])
     if changed_files:
         lines.append("### Modified Paths:")
@@ -113,6 +220,12 @@ def format_receipt_markdown(receipt: dict[str, Any]) -> str:
     else:
         lines.append("*(No automated verification recorded)*")
 
+    rejected_attempts = receipt.get("rejected_attempts", [])
+    if rejected_attempts:
+        lines.extend(["", "## 4. Rejected Attempts"])
+        for attempt in rejected_attempts:
+            lines.append(f"- {attempt}")
+
     lines.append("")
     return "\n".join(lines)
 
@@ -128,6 +241,8 @@ def record_task_receipt(
     verifications: list[dict[str, Any]] | None = None,
     receipt_dir: Path | None = None,
     root: Path = ROOT,
+    allowed_files: list[str] | None = None,
+    rejected_attempts: list[str] | None = None,
 ) -> Path:
     """Create and persist a task receipt file.
 
@@ -156,6 +271,19 @@ def record_task_receipt(
         "diffstat": diffstat,
         "verifications": verifications or [],
     }
+
+    if allowed_files is not None:
+        data["allowed_files"] = sorted(
+            {_normalize_rel_path(path) for path in allowed_files if path.strip()}
+        )
+        data["scope_violations"] = find_scope_violations(changed_files, allowed_files)
+        if data["scope_violations"] and status in ("PENDING", "VERIFIED"):
+            data["status"] = "SCOPE_VIOLATION"
+
+    if rejected_attempts:
+        data["rejected_attempts"] = [
+            item.strip() for item in rejected_attempts if item.strip()
+        ]
 
     filename = f"{timestamp}_{run_id}.json"
     target_path = receipt_dir / filename
@@ -207,6 +335,20 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["PENDING", "VERIFIED", "FAILED", "SCOPE_VIOLATION"],
     )
     record_cmd.add_argument("--run-id", default=None, help="Explicit run ID")
+    record_cmd.add_argument(
+        "--allowed-file",
+        action="append",
+        default=None,
+        dest="allowed_files",
+        help="File the task may touch; may be repeated. Any other change is a scope violation",
+    )
+    record_cmd.add_argument(
+        "--rejected",
+        action="append",
+        default=None,
+        dest="rejected_attempts",
+        help="Approach a reviewer already rejected; may be repeated",
+    )
 
     sub.add_parser("list", help="List recorded receipts")
 
@@ -228,6 +370,8 @@ def main(argv: list[str] | None = None) -> int:
             allowed_directory=args.scope,
             status=args.status,
             run_id=args.run_id,
+            allowed_files=args.allowed_files,
+            rejected_attempts=args.rejected_attempts,
         )
         print(f"Receipt recorded: {path}")
         return 0

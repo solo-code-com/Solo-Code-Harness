@@ -213,3 +213,208 @@ def test_module_entry_point_exits_through_main(monkeypatch):
         runpy.run_path(str(ROOT / "tools" / "task_receipt.py"), run_name="__main__")
 
     assert exc_info.value.code == 0
+
+
+def test_find_scope_violations_reads_porcelain_entries():
+    allowed = ["tools/a.py", "tools/b.py"]
+
+    # Status prefixes, `??`, a Windows separator and a quoted name all fold.
+    assert (
+        task_receipt.find_scope_violations(
+            ["M tools/a.py", "?? tools/b.py", "tools\\a.py", 'M "tools/a.py"'], allowed
+        )
+        == []
+    )
+    assert task_receipt.find_scope_violations(
+        ["M tools/a.py", "?? tools/c.py"], allowed
+    ) == ["tools/c.py"]
+    assert task_receipt.find_scope_violations(
+        ["R  tools/old.py -> tools/new.py"], ["tools/new.py"]
+    ) == ["tools/old.py"]
+    assert task_receipt.find_scope_violations(["M ./tools/a.py"], ["tools/a.py"]) == []
+    assert task_receipt.find_scope_violations(["tools/a.py"], ["./tools/a.py"]) == []
+
+
+def test_find_scope_violations_keeps_a_quoted_name_holding_the_arrow_together():
+    """The arrow inside a quoted name is content, not a rename separator."""
+    assert task_receipt.find_scope_violations(
+        ['R  "tools/a -> b.py" -> tools/new.py'], ["tools/new.py"]
+    ) == ["tools/a -> b.py"]
+
+
+def test_record_task_receipt_flags_a_scope_violation(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(
+        task_receipt,
+        "_git_status_porcelain",
+        lambda *args, **kwargs: ["M tools/other.py"],
+    )
+    monkeypatch.setattr(task_receipt, "_git_diff_stat", lambda *args, **kwargs: "")
+    receipt_dir = tmp_path / "receipts"
+
+    path = task_receipt.record_task_receipt(
+        task="Stay inside the declared files",
+        worker="opencode",
+        model="deepseek-v4.1",
+        status="VERIFIED",
+        allowed_files=["tools/task_receipt.py"],
+        run_id="scope0001",
+        receipt_dir=receipt_dir,
+        root=tmp_path,
+    )
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["status"] == "SCOPE_VIOLATION"
+    assert data["allowed_files"] == ["tools/task_receipt.py"]
+    assert data["scope_violations"] == ["tools/other.py"]
+    md_text = path.with_suffix(".md").read_text(encoding="utf-8")
+    assert "### Scope Violations:" in md_text
+    assert "- `tools/other.py`" in md_text
+
+
+def test_record_task_receipt_keeps_verified_when_scope_is_clean(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(
+        task_receipt,
+        "_git_status_porcelain",
+        lambda *args, **kwargs: ["M tools/task_receipt.py"],
+    )
+    monkeypatch.setattr(task_receipt, "_git_diff_stat", lambda *args, **kwargs: "")
+
+    path = task_receipt.record_task_receipt(
+        task="Stay inside the declared files",
+        worker="opencode",
+        model="deepseek-v4.1",
+        status="VERIFIED",
+        allowed_files=["tools/task_receipt.py"],
+        run_id="scope0002",
+        receipt_dir=tmp_path / "receipts",
+        root=tmp_path,
+    )
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["status"] == "VERIFIED"
+    assert data["scope_violations"] == []
+    assert "### Scope Violations:" not in path.with_suffix(".md").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_record_task_receipt_leaves_a_failed_status_alone(tmp_path: Path, monkeypatch):
+    """FAILED already says more than SCOPE_VIOLATION: the run did not finish."""
+    monkeypatch.setattr(
+        task_receipt,
+        "_git_status_porcelain",
+        lambda *args, **kwargs: ["M tools/other.py"],
+    )
+    monkeypatch.setattr(task_receipt, "_git_diff_stat", lambda *args, **kwargs: "")
+
+    path = task_receipt.record_task_receipt(
+        task="Fail outside scope",
+        worker="opencode",
+        model="deepseek-v4.1",
+        status="FAILED",
+        allowed_files=["tools/task_receipt.py"],
+        run_id="scope0003",
+        receipt_dir=tmp_path / "receipts",
+        root=tmp_path,
+    )
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["status"] == "FAILED"
+    assert data["scope_violations"] == ["tools/other.py"]
+
+
+def test_record_task_receipt_records_rejected_attempts(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(
+        task_receipt,
+        "_git_status_porcelain",
+        lambda *args, **kwargs: [],
+    )
+    monkeypatch.setattr(task_receipt, "_git_diff_stat", lambda *args, **kwargs: "")
+
+    path = task_receipt.record_task_receipt(
+        task="Do not retry a rejected approach",
+        worker="opencode",
+        model="deepseek-v4.1",
+        rejected_attempts=["try A", "  ", "try B"],
+        run_id="scope0004",
+        receipt_dir=tmp_path / "receipts",
+        root=tmp_path,
+    )
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["rejected_attempts"] == ["try A", "try B"]
+    md_text = path.with_suffix(".md").read_text(encoding="utf-8")
+    assert "## 4. Rejected Attempts" in md_text
+    assert "- try A" in md_text
+    assert "- try B" in md_text
+
+
+def test_record_task_receipt_without_the_new_arguments_is_unchanged(
+    tmp_path: Path, monkeypatch
+):
+    """An old caller gets the old receipt: no new keys, no new headings."""
+    monkeypatch.setattr(
+        task_receipt, "_git_status_porcelain", lambda *args, **kwargs: []
+    )
+    monkeypatch.setattr(task_receipt, "_git_diff_stat", lambda *args, **kwargs: "")
+
+    path = task_receipt.record_task_receipt(
+        task="Plain receipt",
+        worker="opencode",
+        model="deepseek-v4.1",
+        receipt_dir=tmp_path / "receipts",
+        root=tmp_path,
+    )
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert "allowed_files" not in data
+    assert "scope_violations" not in data
+    assert "rejected_attempts" not in data
+    md_text = path.with_suffix(".md").read_text(encoding="utf-8")
+    assert "### Scope Violations:" not in md_text
+    assert "## 4. Rejected Attempts" not in md_text
+
+
+def test_cli_record_with_allowed_file_and_rejected_attempt(
+    tmp_path: Path, monkeypatch, capsys
+):
+    receipt_dir = tmp_path / "receipts"
+    monkeypatch.setattr(task_receipt, "DEFAULT_RECEIPT_DIR", receipt_dir)
+    _stub_git(monkeypatch)
+    monkeypatch.setattr(
+        task_receipt,
+        "_git_status_porcelain",
+        lambda *args, **kwargs: ["?? tools/other.py"],
+    )
+
+    exit_code = task_receipt.main(
+        [
+            "record",
+            "--task",
+            "Scoped CLI task",
+            "--worker",
+            "codex",
+            "--model",
+            "gpt-6.1",
+            "--allowed-file",
+            "tools/a.py",
+            "--rejected",
+            "try-A",
+            "--run-id",
+            "cli02",
+        ]
+    )
+    assert exit_code == 0
+    capsys.readouterr()
+
+    data = json.loads(next(receipt_dir.glob("*.json")).read_text(encoding="utf-8"))
+    assert data["allowed_files"] == ["tools/a.py"]
+    assert data["scope_violations"] == ["tools/other.py"]
+    assert data["rejected_attempts"] == ["try-A"]
+
+    assert task_receipt.main(["show", "cli02"]) == 0
+    show_out = capsys.readouterr().out
+    assert "### Scope Violations:" in show_out
+    assert "## 4. Rejected Attempts" in show_out
