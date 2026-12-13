@@ -18,6 +18,9 @@ import json
 import os
 import subprocess
 import sys
+import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 MIRROR_PROGRAM = (
@@ -151,26 +154,41 @@ except UnicodeEncodeError:
     SYM_WARN = "SKIP"
 
 
+#: Per-thread output capture. A parallel gate appends its lines here instead of
+#: printing them, so the console keeps the sequential order: the worker is
+#: replayed on the main thread once every future is collected. None means the
+#: current thread prints directly, which is every call outside a batch worker.
+_THREAD_LOG = threading.local()
+
+
+def _emit(text: str) -> None:
+    lines = getattr(_THREAD_LOG, "lines", None)
+    if isinstance(lines, list):
+        lines.append(text)
+    else:
+        print(text)
+
+
 def print_header(text: str):
-    print(f"\n{Colors.BOLD}{Colors.CYAN}{'=' * 60}{Colors.ENDC}")
-    print(f"{Colors.BOLD}{Colors.CYAN}{text.center(60)}{Colors.ENDC}")
-    print(f"{Colors.BOLD}{Colors.CYAN}{'=' * 60}{Colors.ENDC}\n")
+    _emit(f"\n{Colors.BOLD}{Colors.CYAN}{'=' * 60}{Colors.ENDC}")
+    _emit(f"{Colors.BOLD}{Colors.CYAN}{text.center(60)}{Colors.ENDC}")
+    _emit(f"{Colors.BOLD}{Colors.CYAN}{'=' * 60}{Colors.ENDC}\n")
 
 
 def print_step(text: str):
-    print(f"{Colors.BOLD}{Colors.BLUE}[ ] {text}{Colors.ENDC}")
+    _emit(f"{Colors.BOLD}{Colors.BLUE}[ ] {text}{Colors.ENDC}")
 
 
 def print_success(text: str):
-    print(f"{Colors.GREEN}[{SYM_OK}] {text}{Colors.ENDC}")
+    _emit(f"{Colors.GREEN}[{SYM_OK}] {text}{Colors.ENDC}")
 
 
 def print_warning(text: str):
-    print(f"{Colors.YELLOW}[{SYM_WARN}] {text}{Colors.ENDC}")
+    _emit(f"{Colors.YELLOW}[{SYM_WARN}] {text}{Colors.ENDC}")
 
 
 def print_error(text: str):
-    print(f"{Colors.RED}[{SYM_BAD}] {text}{Colors.ENDC}")
+    _emit(f"{Colors.RED}[{SYM_BAD}] {text}{Colors.ENDC}")
 
 
 # The coverage gate allows its inner coverage run 1800 seconds and then compares.
@@ -383,10 +401,11 @@ def _print_failure_evidence(stdout: str, stderr: str) -> None:
         if block:
             payload = f"  --- {label} (tail) ---\n{block}"
             try:
-                print(payload)
+                _emit(payload)
             except UnicodeEncodeError:
                 encoding = getattr(sys.stdout, "encoding", None) or "ascii"
-                print(payload.encode(encoding, "replace").decode(encoding))
+                decoded = payload.encode(encoding, "replace").decode(encoding)
+                print(decoded)
 
 
 def run_check(
@@ -451,6 +470,70 @@ def run_check(
         }
 
 
+#: The static gates are read-only and independent, so four at a time overlaps
+#: their subprocess waits without starting every ruff/eslint worker at once.
+STATIC_GATE_WORKERS = 4
+
+
+def run_check_batch(
+    tasks: list[tuple[str, Callable[[], dict | None]]],
+    *,
+    sequential: bool = False,
+    max_workers: int = STATIC_GATE_WORKERS,
+) -> list[dict]:
+    """Run independent gates concurrently and print them in task order.
+
+    Each task is `(name, callable)`; the callable prints through the print_*
+    helpers and returns a `run_check` dict, or None for a skipped gate.
+
+    Output is captured on the worker thread and replayed on the main thread in
+    TASK order, never completion order, so a parallel console run is
+    byte-identical to `sequential=True`. `sequential=True` (or a single task) is
+    the fallback: same order and no threads, for the case a gate misbehaves only
+    under concurrency.
+
+    Join is ALL. A raising task must not cancel the rest, because a gate that
+    never ran reports nothing and the summary would silently lose it. The first
+    exception is re-raised after every future has been collected; run
+    `--sequential` to get the traceback at the point of failure instead.
+    """
+    if sequential or len(tasks) <= 1:
+        results: list[dict] = []
+        for _name, fn in tasks:
+            result = fn()
+            if result is not None:
+                results.append(result)
+        return results
+
+    def _capture(fn: Callable[[], dict | None]) -> tuple[dict | None, list[str]]:
+        _THREAD_LOG.lines = []
+        try:
+            result = fn()
+        finally:
+            lines = list(_THREAD_LOG.lines or [])
+            _THREAD_LOG.lines = None
+        return result, lines
+
+    results = []
+    first_error: BaseException | None = None
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(tasks))) as pool:
+        futures = [pool.submit(_capture, fn) for _name, fn in tasks]
+        for future in futures:
+            try:
+                result, lines = future.result()
+            except BaseException as exc:  # noqa: BLE001 - re-raised after every task finished
+                if first_error is None:
+                    first_error = exc
+                continue
+            for line in lines:
+                _emit(line)
+            if result is not None:
+                results.append(result)
+    if first_error is not None:
+        raise first_error
+    return results
+
+
 def print_summary(results: list[dict]) -> bool:
     """Print final summary report."""
     print_header("CHECKLIST SUMMARY")
@@ -510,6 +593,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="The complete gate: whole suite, full coverage ratchet. This is already "
         "the default; the flag exists so ship and CI can state it explicitly and "
         "cannot inherit a narrowed mode by accident.",
+    )
+    parser.add_argument(
+        "--sequential",
+        action="store_true",
+        help="run static gates sequentially instead of in parallel",
     )
     return parser
 
@@ -631,107 +719,120 @@ def main():
     print_header("SOLO-CODE CHECKLIST")
     print(f"Project: {project_path}")
 
-    results = []
-
-    # P0: Security scan (scan for hardcoded secrets, exclude vendor dirs)
-    print_header("P0: SECURITY")
-    scanner = project_path / ".github/scripts/security_scan.py"
-    if scanner.exists():
-        results.append(
-            run_check(
-                "Secret Scan",
-                [sys.executable, str(scanner), str(project_path), "--strict"],
-                timeout=120,
-            )
-        )
-    else:
-        print_warning("security_scan.py not found, skipping secret scan")
-
-    # P1: Lint & Type Check
-    print_header("P1: CODE QUALITY")
-    results.append(ruff_step(project_path))
-
     npm = project_path / "package.json"
-    if npm.exists():
-        results.append(
-            run_check(
-                "ESLint",
-                ["npx", "eslint", ".", "--max-warnings", "0"],
-                timeout=120,
-                required=False,
-            )
+
+    # The static gates below are read-only and independent, so they run as one
+    # batch. Each phase header is printed INSIDE the first task of that phase:
+    # the batch replays a task's captured output in task order, so printing a
+    # header before the batch would move it above the P0 gate's own lines.
+    def secret_scan() -> dict | None:
+        # P0: Security scan (scan for hardcoded secrets, exclude vendor dirs)
+        print_header("P0: SECURITY")
+        scanner = project_path / ".github/scripts/security_scan.py"
+        if not scanner.exists():
+            # A missing-script warning belongs to its own task, never to the
+            # caller: printed before the batch it would land in the wrong place.
+            print_warning("security_scan.py not found, skipping secret scan")
+            return None
+        return run_check(
+            "Secret Scan",
+            [sys.executable, str(scanner), str(project_path), "--strict"],
+            timeout=120,
         )
-    else:
-        print_warning("No package.json found, skipping ESLint")
 
-    # P2: Tests
-    print_header("P2: TESTS")
+    def ruff_gate() -> dict | None:
+        # P1: Lint & Type Check
+        print_header("P1: CODE QUALITY")
+        return ruff_step(project_path)
 
-    # Harness Fingerprint — the lock must match the shipped harness files
-    fingerprint_result = harness_fingerprint_check(project_path)
-    if fingerprint_result is not None:
-        results.append(fingerprint_result)
-
-    # Boundary Audit — ensure no project code leaked into harness dirs
-    boundary_result = boundary_audit_check(project_path)
-    if boundary_result is not None:
-        results.append(boundary_result)
-
-    # Stdlib Only — SPEC section 4: no external dependency in any harness script
-    stdlib_result = stdlib_only_check(project_path)
-    if stdlib_result is not None:
-        results.append(stdlib_result)
-
-    # Model Catalog — every declared model role must resolve offline
-    catalog_result = model_catalog_check(project_path)
-    if catalog_result is not None:
-        results.append(catalog_result)
-
-    # Text Hygiene — LF endings, no trailing space, final newline
-    results.append(text_hygiene_check(project_path))
-
-    # Bypass Claims — documented escape hatches must be read by code
-    results.append(bypass_claims_check(project_path))
-
-    # Harness eval
-    eval_script = project_path / ".github" / "scripts" / "eval_harness.py"
-    if eval_script.exists():
-        results.append(
-            run_check(
-                "Harness Eval",
-                [sys.executable, str(eval_script), str(project_path)],
-                timeout=120,
-            )
+    def eslint_gate() -> dict | None:
+        if not npm.exists():
+            print_warning("No package.json found, skipping ESLint")
+            return None
+        return run_check(
+            "ESLint",
+            ["npx", "eslint", ".", "--max-warnings", "0"],
+            timeout=120,
+            required=False,
         )
-    else:
-        print_warning("eval_harness.py not found, skipping Harness Eval")
 
-    schema_result = schema_validation_check(project_path)
-    if schema_result is not None:
-        results.append(schema_result)
+    def fingerprint_gate() -> dict | None:
+        # P2: Tests
+        print_header("P2: TESTS")
+        # Harness Fingerprint — the lock must match the shipped harness files
+        return harness_fingerprint_check(project_path)
 
-    # Guard hook syntax check (Claude Code -- .opencode/tests/test-guard.mjs
-    # was removed in v4.0.0 along with the OpenCode engine)
-    guard_hook = project_path / ".claude" / "hooks" / "guard.py"
-    if guard_hook.exists():
-        results.append(
-            run_check(
-                "Guard Hook Syntax",
-                [
-                    sys.executable,
-                    "-c",
-                    f"import ast, pathlib; ast.parse(pathlib.Path(r'{guard_hook}').read_text(encoding='utf-8'))",
-                ],
-                timeout=30,
-            )
+    def boundary_gate() -> dict | None:
+        # Boundary Audit — ensure no project code leaked into harness dirs
+        return boundary_audit_check(project_path)
+
+    def stdlib_gate() -> dict | None:
+        # Stdlib Only — SPEC section 4: no external dependency in any harness script
+        return stdlib_only_check(project_path)
+
+    def catalog_gate() -> dict | None:
+        # Model Catalog — every declared model role must resolve offline
+        return model_catalog_check(project_path)
+
+    def text_gate() -> dict | None:
+        # Text Hygiene — LF endings, no trailing space, final newline
+        return text_hygiene_check(project_path)
+
+    def bypass_gate() -> dict | None:
+        # Bypass Claims — documented escape hatches must be read by code
+        return bypass_claims_check(project_path)
+
+    def eval_gate() -> dict | None:
+        eval_script = project_path / ".github" / "scripts" / "eval_harness.py"
+        if not eval_script.exists():
+            print_warning("eval_harness.py not found, skipping Harness Eval")
+            return None
+        return run_check(
+            "Harness Eval",
+            [sys.executable, str(eval_script), str(project_path)],
+            timeout=120,
         )
-    else:
-        print_warning("guard.py not found, skipping Guard Hook check")
 
-    # No-Skips Policy — an unjustified skip must fail the gate
-    skips_result = no_skips_check(project_path)
-    if skips_result is not None:
-        results.append(skips_result)
+    def schema_gate() -> dict | None:
+        return schema_validation_check(project_path)
+
+    def guard_gate() -> dict | None:
+        # Guard hook syntax check (Claude Code -- .opencode/tests/test-guard.mjs
+        # was removed in v4.0.0 along with the OpenCode engine)
+        guard_hook = project_path / ".claude" / "hooks" / "guard.py"
+        if not guard_hook.exists():
+            print_warning("guard.py not found, skipping Guard Hook check")
+            return None
+        return run_check(
+            "Guard Hook Syntax",
+            [
+                sys.executable,
+                "-c",
+                f"import ast, pathlib; ast.parse(pathlib.Path(r'{guard_hook}').read_text(encoding='utf-8'))",
+            ],
+            timeout=30,
+        )
+
+    def skips_gate() -> dict | None:
+        # No-Skips Policy — an unjustified skip must fail the gate
+        return no_skips_check(project_path)
+
+    tasks: list[tuple[str, Callable[[], dict | None]]] = [
+        ("Secret Scan", secret_scan),
+        ("Ruff Linter", ruff_gate),
+        ("ESLint", eslint_gate),
+        ("Harness Fingerprint", fingerprint_gate),
+        ("Boundary Audit", boundary_gate),
+        ("Stdlib Only", stdlib_gate),
+        ("Model Catalog", catalog_gate),
+        ("Text Hygiene", text_gate),
+        ("Bypass Claims", bypass_gate),
+        ("Harness Eval", eval_gate),
+        ("Validate Schemas", schema_gate),
+        ("Guard Hook Syntax", guard_gate),
+        ("No-Skips Policy", skips_gate),
+    ]
+    results = run_check_batch(tasks, sequential=args.sequential)
 
     # Python pytest suite under tools/. It normally runs once, inside the Coverage
     # Ratchet below; only a project the ratchet will not cover keeps this check.

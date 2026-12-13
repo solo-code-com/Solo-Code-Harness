@@ -18,6 +18,7 @@ import importlib.util
 import io
 import json
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -888,3 +889,116 @@ def test_runtime_contract_blocking_failure_returns_it(tmp_path, monkeypatch):
     monkeypatch.setattr(checklist, "run_check", lambda *a, **k: blocked)
     result = checklist.runtime_contract_check(tmp_path)
     assert result == blocked
+
+
+def test_the_sequential_flag_exists_and_defaults_to_off() -> None:
+    """The parallel batch is the default; `--sequential` is the escape hatch."""
+    module = _load_checklist()
+    parser = module.build_parser()
+
+    assert parser.parse_args(["."]).sequential is False
+    assert parser.parse_args([".", "--sequential"]).sequential is True
+
+
+def test_run_check_batch_overlaps_tasks_and_keeps_the_task_order(capsys) -> None:
+    """Two tasks must run at once, and the console must still follow task order.
+
+    No sleep: task A blocks on the event task B sets, so a batch that ran the
+    tasks one after another would time A out instead of completing. B finishes
+    first, so a completion-order replay would print B's line first.
+    """
+    module = _load_checklist()
+    started = threading.Event()
+    release = threading.Event()
+    seen: dict[str, bool] = {}
+
+    def task_a() -> dict:
+        started.set()
+        seen["a"] = release.wait(timeout=5)
+        module.print_success("task A line")
+        return {"name": "A", "passed": True, "skipped": False}
+
+    def task_b() -> dict:
+        started.wait(timeout=5)
+        release.set()
+        module.print_success("task B line")
+        return {"name": "B", "passed": True, "skipped": False}
+
+    results = module.run_check_batch([("A", task_a), ("B", task_b)], max_workers=2)
+    out = capsys.readouterr().out
+
+    assert [result["name"] for result in results] == ["A", "B"]
+    assert seen["a"] is True
+    assert out.index("task A line") < out.index("task B line")
+
+
+def test_run_check_batch_drops_none_results_in_both_modes() -> None:
+    """A gate that returns None contributes no row, parallel or sequential."""
+    module = _load_checklist()
+    kept = {"name": "Kept", "passed": True, "skipped": False}
+    tasks = [
+        ("skipped", lambda: None),
+        ("kept", lambda: kept),
+        ("also skipped", lambda: None),
+    ]
+
+    for sequential in (True, False):
+        assert module.run_check_batch(tasks, sequential=sequential) == [kept]
+
+
+def test_run_check_batch_matches_the_sequential_run(capsys) -> None:
+    """Same results and same summary in both modes, including a failing gate."""
+    module = _load_checklist()
+
+    def task(name: str, passed: bool):
+        def run() -> dict:
+            module.print_success(name)
+            return {"name": name, "passed": passed, "skipped": False}
+
+        return run
+
+    tasks = [
+        ("first", task("first", True)),
+        ("second", task("second", False)),
+        ("third", task("third", True)),
+    ]
+
+    sequential_results = module.run_check_batch(tasks, sequential=True)
+    sequential_out = capsys.readouterr().out
+    parallel_results = module.run_check_batch(tasks, sequential=False)
+    parallel_out = capsys.readouterr().out
+
+    assert parallel_out == sequential_out
+    assert [result["name"] for result in parallel_results] == [
+        result["name"] for result in sequential_results
+    ]
+
+    module.print_summary(sequential_results)
+    sequential_summary = capsys.readouterr().out
+    module.print_summary(parallel_results)
+    parallel_summary = capsys.readouterr().out
+
+    assert parallel_summary == sequential_summary
+    assert module.print_summary(parallel_results) is False
+
+
+def test_run_check_batch_reraises_after_every_task_ran(capsys) -> None:
+    """A raising gate must not cancel the others: join is ALL, then re-raise."""
+    module = _load_checklist()
+    ran: list[str] = []
+
+    def exploding() -> dict:
+        ran.append("exploding")
+        raise RuntimeError("gate exploded")
+
+    def survivor() -> dict:
+        ran.append("survivor")
+        module.print_success("survivor line")
+        return {"name": "Survivor", "passed": True, "skipped": False}
+
+    with pytest.raises(RuntimeError, match="gate exploded"):
+        module.run_check_batch([("exploding", exploding), ("survivor", survivor)])
+
+    assert sorted(ran) == ["exploding", "survivor"]
+    assert getattr(module._THREAD_LOG, "lines", None) is None
+    assert "survivor line" in capsys.readouterr().out
