@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# verify.sh — Solo-Code-Harness Verification (Claude Code)
+# verify.sh — Solo-Code-Harness Verification
 set -u
 
 pass=0
@@ -18,16 +18,16 @@ is_wsl() { grep -qi microsoft /proc/version 2>/dev/null; }
 TEMP_DIR="${TMPDIR:-${TEMP:-/tmp}}"
 mkdir -p "$TEMP_DIR" 2>/dev/null || true
 
-echo "=== Solo-Code-Harness Verification (Claude Code) ==="
+echo "=== Solo-Code-Harness Verification ==="
 if is_wsl; then echo "  (WSL detected — .exe-native tests will SKIP)" ; fi
 echo
 
 # ---------- STRUCTURE ----------
 echo "[STRUCTURE]"
-for d in .claude .github .vscode; do
+for d in .kilo .opencode .gemini .github .vscode; do
   [ -d "$d" ] && ok "thu muc $d/ ton tai" || bad "thieu thu muc $d/"
 done
-for f in .claude/settings.json CLAUDE.md .mcp.json; do
+for f in AGENTS.md kilo.jsonc opencode.json .harness.lock .mcp.json; do
   [ -f "$f" ] && ok "$f ton tai" || bad "thieu file $f"
 done
 echo
@@ -46,7 +46,7 @@ else
   fi
   # Lint only harness-owned Python; vendored SDKs live at the repo root and
   # are not ours to lint (ruff's own exclude list can't know about them).
-  if ruff check tools/ .claude/hooks/ .github/scripts/ >"$TEMP_DIR/ruff.log" 2>&1; then
+  if ruff check tools/ .github/scripts/ >"$TEMP_DIR/ruff.log" 2>&1; then
     ok "ruff check  no errors"
   else
     bad "ruff check co loi"
@@ -109,20 +109,20 @@ echo
 
 # ---------- RULEBOOK ----------
 echo "[RULEBOOK]"
-CL=CLAUDE.md
-[ -f "$CL" ] && ok "CLAUDE.md ton tai" || bad "thieu CLAUDE.md"
-check_kw "$CL" "destructive" "CLAUDE.md: destructive guard"
-check_kw "$CL" "socratic"    "CLAUDE.md: Socratic Gate"
-check_kw "$CL" "read"        "CLAUDE.md: read before edit"
-check_kw "$CL" "plan"        "CLAUDE.md: plan before implement"
-check_kw "$CL" "commit"      "CLAUDE.md: commit convention"
-check_kw "$CL" "DeepSeek"    "CLAUDE.md: Model Selection"
+RB=AGENTS.md
+[ -f "$RB" ] && ok "AGENTS.md ton tai" || bad "thieu AGENTS.md"
+check_kw "$RB" "destructive" "AGENTS.md: destructive guard"
+check_kw "$RB" "socratic"    "AGENTS.md: Socratic Gate"
+check_kw "$RB" "read"        "AGENTS.md: read before edit"
+check_kw "$RB" "plan"        "AGENTS.md: plan before implement"
+check_kw "$RB" "commit"      "AGENTS.md: commit convention"
+check_kw "$RB" "DeepSeek"    "AGENTS.md: Model Selection"
 echo
 
 # ---------- SKILLS ----------
 echo "[SKILLS]"
 for sk in code-review-expert brainstorming systematic-debugging testing-patterns file-editor-pro git-workflow-master api-patterns permission-guard solo-code-harness block-no-verify; do
-  f=".claude/skills/$sk/SKILL.md"
+  f=".kilo/skill/$sk/SKILL.md"
   [ -f "$f" ] && ok "skill: $sk" || bad "thieu skill: $sk"
 done
 echo

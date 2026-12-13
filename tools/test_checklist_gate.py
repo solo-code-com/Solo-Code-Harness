@@ -847,6 +847,42 @@ def test_model_catalog_offline_passes_a_resolvable_role(tmp_path, monkeypatch):
     assert catalog.model_role_issues(config) == []
 
 
+def test_guard_hook_syntax_check_skips_when_the_hook_is_absent(
+    tmp_path, capsys
+) -> None:
+    """A governance-profile target ships no hook, so a missing file is a skip."""
+    module = _load_checklist()
+    assert module.guard_hook_syntax_check(tmp_path) is None
+    assert "not found, skipping" in capsys.readouterr().out
+
+
+def test_guard_hook_syntax_check_passes_a_valid_hook(tmp_path) -> None:
+    """The real ast.parse subprocess runs, so a parseable file reports PASS."""
+    module = _load_checklist()
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "guard_hook.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+
+    result = module.guard_hook_syntax_check(tmp_path)
+
+    assert result is not None
+    assert result["name"] == "Guard Hook Syntax"
+    assert result["passed"] is True
+
+
+def test_guard_hook_syntax_check_fails_a_broken_hook(tmp_path) -> None:
+    """A syntax error must fail the gate, not skip it: that is what it is for."""
+    module = _load_checklist()
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "guard_hook.py").write_text("def broken(:\n", encoding="utf-8")
+
+    result = module.guard_hook_syntax_check(tmp_path)
+
+    assert result is not None
+    assert result["passed"] is False
+
+
 def test_runtime_contract_skips_without_feature_map(tmp_path):
     checklist = _load_checklist()
     assert checklist.runtime_contract_check(tmp_path) is None

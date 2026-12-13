@@ -655,6 +655,27 @@ def stdlib_only_check(project_path: Path) -> dict | None:
     )
 
 
+def guard_hook_syntax_check(project_path: Path) -> dict | None:
+    """Parse tools/guard_hook.py so a syntax error fails the gate.
+
+    A deployed target on the governance profile ships no tools/guard_hook.py,
+    so a missing file is a legitimate skip, not a failure.
+    """
+    guard_hook = project_path / "tools" / "guard_hook.py"
+    if not guard_hook.exists():
+        print_warning("tools/guard_hook.py not found, skipping Guard Hook check")
+        return None
+    return run_check(
+        "Guard Hook Syntax",
+        [
+            sys.executable,
+            "-c",
+            f"import ast, pathlib; ast.parse(pathlib.Path({repr(str(guard_hook))}).read_text(encoding='utf-8'))",
+        ],
+        timeout=30,
+    )
+
+
 CI_ENV_VARS = (
     "CI",
     "GITHUB_ACTIONS",
@@ -797,21 +818,7 @@ def main():
         return schema_validation_check(project_path)
 
     def guard_gate() -> dict | None:
-        # Guard hook syntax check (Claude Code -- .opencode/tests/test-guard.mjs
-        # was removed in v4.0.0 along with the OpenCode engine)
-        guard_hook = project_path / ".claude" / "hooks" / "guard.py"
-        if not guard_hook.exists():
-            print_warning("guard.py not found, skipping Guard Hook check")
-            return None
-        return run_check(
-            "Guard Hook Syntax",
-            [
-                sys.executable,
-                "-c",
-                f"import ast, pathlib; ast.parse(pathlib.Path(r'{guard_hook}').read_text(encoding='utf-8'))",
-            ],
-            timeout=30,
-        )
+        return guard_hook_syntax_check(project_path)
 
     def skips_gate() -> dict | None:
         # No-Skips Policy — an unjustified skip must fail the gate
