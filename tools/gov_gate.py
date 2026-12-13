@@ -40,6 +40,12 @@ if str(ROOT) not in sys.path:
 #: fire on a literal command name.
 GIT = "git"
 
+#: Windows would otherwise flash a console window for every git call this module
+#: makes; the same definition `post_run_checks` uses.
+_CREATE_NO_WINDOW = (
+    getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+)
+
 #: The checklist lives beside this file, in the harness repo, not in the target.
 CHECKLIST = ROOT / ".github" / "scripts" / "checklist.py"
 
@@ -107,13 +113,24 @@ def _normalise(path: str, root: Path | None = None) -> str | None:
     return candidate
 
 
-def check_write(paths: list[str], root: Path) -> dict[str, object]:
+def check_write(
+    paths: list[str],
+    root: Path,
+    *,
+    protect_existing_tests: bool = False,
+    base_ref: str = "HEAD",
+) -> dict[str, object]:
     """Decide whether these writes are allowed; first blocking rule wins.
 
     The tier is reported, never used to refuse: a `client` project is exactly
     where this gate is deployed, and blocking every write there would make it
     useless. Keeping client data away from an outside provider is `tier_gate`'s
     and `free_delegate.tier_guard`'s job, not this one's.
+
+    `protect_existing_tests` is opt-in and off by default: it refuses a path that
+    is already a test on `base_ref`, because rewriting an existing test is how a
+    worker makes a red suite green without fixing anything. Off keeps the default
+    path at one tier read and no subprocess.
     """
     from tools import control_paths, guard_hook, protected_state, tier_gate
 
@@ -164,6 +181,38 @@ def check_write(paths: list[str], root: Path) -> dict[str, object]:
             f"{len(protected)} protected path(s) changed",
             {"protected": protected},
         )
+
+    if protect_existing_tests:
+        from tools import post_run_checks
+
+        existing_tests: list[str] = []
+        for candidate in resolved:
+            if not post_run_checks.is_test_path(candidate):
+                continue
+            posix = candidate.replace("\\", "/")
+            if posix in existing_tests:
+                continue
+            ref = f"{base_ref}:{posix}"
+            try:
+                probe = subprocess.run(  # noqa: S603 - fixed argv, no shell
+                    [GIT, "-C", str(root), "cat-file", "-e", ref],  # noqa: S607
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                    creationflags=_CREATE_NO_WINDOW,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if probe.returncode == 0:
+                existing_tests.append(posix)
+        if existing_tests:
+            return _envelope(
+                gate,
+                4,
+                f"{len(existing_tests)} existing test path(s) protected",
+                {"existing_tests": existing_tests, "base_ref": base_ref},
+            )
 
     tier = tier_gate.resolve_tier(root)
 
@@ -417,7 +466,14 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
 
 
 def _cmd_check_write(args: argparse.Namespace) -> int:
-    return _emit(check_write(args.paths, Path(args.root)), args.json)
+    return _emit(
+        check_write(
+            args.paths,
+            Path(args.root),
+            protect_existing_tests=args.protect_existing_tests,
+        ),
+        args.json,
+    )
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
@@ -463,6 +519,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Refuse a write into a control path, protected path or gated mode.",
     )
     write.add_argument("paths", nargs="+", metavar="PATH")
+    write.add_argument(
+        "--protect-existing-tests",
+        action="store_true",
+        default=False,
+        help=(
+            "Also refuse a path that is already a test on HEAD: rewriting an "
+            "existing test turns a red suite green without fixing anything."
+        ),
+    )
     _add_common(write)
     write.set_defaults(handler=_cmd_check_write)
 

@@ -85,6 +85,15 @@ def _run(capsys: pytest.CaptureFixture[str], argv: list[str]) -> tuple[int, dict
     return code, payload
 
 
+def _commit_test(root: Path, rel: str = "tests/test_existing.py") -> None:
+    """Commit a test file, so `rel` exists on HEAD rather than in the work tree."""
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    _git(root, "add", rel)
+    _git(root, "commit", "-q", "-m", "add a test")
+
+
 # --- check-write -------------------------------------------------------------
 
 
@@ -215,6 +224,45 @@ def test_the_tier_marker_is_gated_in_any_case(tmp_path: Path) -> None:
 
     assert lower["code"] == 4
     assert upper["code"] == 4
+
+
+# --- existing-test protection: opt-in, so the default path pays nothing -------
+
+
+def test_an_existing_test_passes_without_the_flag(tmp_path: Path) -> None:
+    """Off by default: the flag is what turns the git call on."""
+    root = _repo(tmp_path)
+    _commit_test(root)
+
+    payload = gov_gate.check_write(["tests/test_existing.py"], root)
+
+    assert payload["code"] == 0
+
+
+def test_an_existing_test_is_refused_with_the_flag(tmp_path: Path) -> None:
+    """A test already on HEAD is refused: weakening it is the failure mode."""
+    root = _repo(tmp_path)
+    _commit_test(root)
+
+    payload = gov_gate.check_write(
+        ["tests/test_existing.py"], root, protect_existing_tests=True
+    )
+
+    assert payload["code"] == 4
+    assert payload["details"]["existing_tests"] == ["tests/test_existing.py"]
+    assert payload["details"]["base_ref"] == "HEAD"
+
+
+def test_a_brand_new_test_passes_with_the_flag(tmp_path: Path) -> None:
+    """A test file absent from HEAD is new work, so the flag must allow it."""
+    root = _repo(tmp_path)
+    _commit_test(root)
+
+    payload = gov_gate.check_write(
+        ["tests/test_brand_new.py"], root, protect_existing_tests=True
+    )
+
+    assert payload["code"] == 0
 
 
 # --- verify ------------------------------------------------------------------

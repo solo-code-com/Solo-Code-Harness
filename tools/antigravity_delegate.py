@@ -994,7 +994,10 @@ def main(argv: list[str] | None = None) -> int:
             from tools import post_run_checks  # type: ignore[no-redef]
         except ImportError:  # pragma: no cover - script-dir import path
             import post_run_checks
-        if post_run_checks.main(["--directory", str(target_dir), "--strict"]) == 3:
+        post_run_args = ["--directory", str(target_dir), "--strict"]
+        if getattr(args, "allow_control_paths", False):
+            post_run_args.append("--allow-test-edits")
+        if post_run_checks.main(post_run_args) == 3:
             _stderr("[post-run] blocking finding; see the lines above")
             return 3
         if result.get("denied_actions"):

@@ -3,14 +3,44 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import post_run_checks as checks
+
+#: The existing-test check shells out to git, so it can only run where git exists.
+requires_git = pytest.mark.skipif(
+    shutil.which("git") is None, reason="git is not on PATH"
+)
+
+
+def _git(root: Path, *args: str) -> None:
+    subprocess.run(  # noqa: S603 - fixed argv, no shell
+        ["git", *args], cwd=root, check=True, capture_output=True, text=True
+    )
+
+
+def _git_repo(tmp_path: Path) -> Path:
+    """A real repository whose HEAD already holds `tests/test_existing.py`."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init", "-q")
+    _git(root, "config", "user.email", "tests@example.com")
+    _git(root, "config", "user.name", "Post Run Checks Tests")
+    (root / "tests").mkdir()
+    (root / "tests" / "test_existing.py").write_text(
+        "def test_ok():\n    assert True\n", encoding="utf-8"
+    )
+    _git(root, "add", "tests/test_existing.py")
+    _git(root, "commit", "-q", "-m", "baseline")
+    return root
 
 
 def _memory(root: Path, engine: str, name: str, chars: int) -> Path:
@@ -124,15 +154,72 @@ def test_json_output_is_parseable(tmp_path, monkeypatch, capsys):
     assert payload["root"].endswith(str(tmp_path.name))
 
 
-def test_the_module_exits_with_main_when_run_as_a_script():
+def test_the_module_exits_with_main_when_run_as_a_script(tmp_path):
     """`python post_run_checks.py` must exit with main's status, not zero.
 
-    Run in a subprocess so the module really executes its __main__ block.
+    Run in a subprocess so the module really executes its __main__ block. The
+    directory is a throwaway tree on purpose: pointing this at the checkout made
+    the test depend on whether the developer had a test file open for editing.
     """
     result = subprocess.run(
-        [sys.executable, str(Path(checks.__file__)), "--directory", ".", "--strict"],
+        [
+            sys.executable,
+            str(Path(checks.__file__)),
+            "--directory",
+            str(tmp_path),
+            "--strict",
+        ],
         capture_output=True,
         text=True,
     )
     assert result.returncode == 0
     assert "[post-run]" in result.stdout
+
+
+@requires_git
+def test_a_brand_new_test_file_is_not_a_finding(tmp_path):
+    """Writing a test is the work: a file absent from HEAD must pass, added or not."""
+    root = _git_repo(tmp_path)
+    (root / "tests" / "test_new.py").write_text(
+        "def test_new():\n    assert True\n", encoding="utf-8"
+    )
+
+    assert checks.existing_test_issues(root) == []
+    assert checks.main(["--directory", str(root), "--strict"]) == 0
+
+    _git(root, "add", "tests/test_new.py")
+    assert checks.existing_test_issues(root) == []
+    assert checks.main(["--directory", str(root), "--strict"]) == 0
+
+
+@requires_git
+def test_a_committed_test_that_was_modified_is_a_blocking_finding(tmp_path):
+    """Weakening an existing test is the failure mode this check exists for."""
+    root = _git_repo(tmp_path)
+    (root / "tests" / "test_existing.py").write_text(
+        "def test_ok():\n    assert False\n", encoding="utf-8"
+    )
+
+    issues = checks.existing_test_issues(root)
+
+    assert [issue["kind"] for issue in issues] == ["existing-test-modified"]
+    assert [issue["severity"] for issue in issues] == ["block"]
+    assert checks.main(["--directory", str(root), "--strict"]) == 3
+
+
+@requires_git
+def test_allow_test_edits_opts_out_of_the_protection(tmp_path):
+    """A caller that really means to edit a test can say so explicitly."""
+    root = _git_repo(tmp_path)
+    (root / "tests" / "test_existing.py").write_text(
+        "def test_ok():\n    assert False\n", encoding="utf-8"
+    )
+
+    assert (
+        checks.main(["--directory", str(root), "--strict", "--allow-test-edits"]) == 0
+    )
+
+
+def test_a_directory_that_is_not_a_git_repo_reports_no_findings(tmp_path):
+    """A workspace git cannot read must not raise, and must not block."""
+    assert checks.existing_test_issues(tmp_path) == []

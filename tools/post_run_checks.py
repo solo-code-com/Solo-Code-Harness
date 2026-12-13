@@ -13,6 +13,7 @@ reported but never fatal, because a style finding is not worth failing a run.
 
 Usage:
     python tools/post_run_checks.py [--directory DIR] [--strict] [--json]
+        [--allow-test-edits]
 """
 
 from __future__ import annotations
@@ -25,6 +26,9 @@ from pathlib import Path
 
 MEMORY_CAP_WARN = 4000
 MEMORY_CAP_BLOCK = 8000
+#: Named, not spelled inline, so a partial-executable-path lint cannot fire on
+#: a literal that only this module uses.
+GIT = "git"
 _CREATE_NO_WINDOW = (
     getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 )
@@ -96,8 +100,97 @@ def secret_issues(root: Path) -> list[dict[str, object]]:
     ]
 
 
-def collect(root: Path) -> list[dict[str, object]]:
-    return memory_issues(root) + secret_issues(root)
+def is_test_path(rel_path: str) -> bool:
+    """Whether a repo-relative path looks like a test, by any shape in this repo.
+
+    Three shapes count: anything under a `tests/` directory, a Python basename
+    starting with `test_`, and the `_test`/`.test`/`.spec` suffixes the Python
+    and JavaScript suites use. This is only a classification - a brand-new test
+    file matches every shape here and must still be writable, so whether a match
+    already exists is left to `existing_test_issues`, which asks git.
+    """
+    normalised = rel_path.replace("\\", "/")
+    if normalised.startswith("tests/") or "/tests/" in normalised:
+        return True
+    basename = normalised.rsplit("/", 1)[-1]
+    if basename.startswith("test_") and basename.endswith(".py"):
+        return True
+    return normalised.endswith(
+        (
+            "_test.py",
+            ".test.js",
+            ".test.ts",
+            ".test.tsx",
+            ".test.jsx",
+            ".spec.js",
+            ".spec.ts",
+            ".spec.tsx",
+            ".spec.jsx",
+        )
+    )
+
+
+def existing_test_issues(root: Path, base_ref: str = "HEAD") -> list[dict[str, object]]:
+    """Test files this run changed that already exist on `base_ref`.
+
+    Rewriting an existing test is how a worker makes a red suite green without
+    fixing anything, so that edit is a blocking finding. A brand-new test file is
+    allowed on purpose - writing tests is the work - and the difference is a git
+    question, not a filename guess: `git cat-file -e <base_ref>:<path>` succeeds
+    only when the file is already committed there. A workspace git cannot read
+    reports no findings rather than a block, because an unusable check must not
+    fail an unrelated run.
+    """
+    try:
+        proc = subprocess.run(  # noqa: S603 -- fixed argv, no shell
+            [GIT, "-C", str(root), "diff", "--name-only", base_ref],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+
+    issues: list[dict[str, object]] = []
+    for line in proc.stdout.splitlines():
+        rel = line.strip().replace("\\", "/")
+        if not rel or not is_test_path(rel):
+            continue
+        ref = f"{base_ref}:{rel}"
+        try:
+            on_base = subprocess.run(  # noqa: S603 -- fixed argv, no shell
+                [GIT, "-C", str(root), "cat-file", "-e", ref],  # noqa: S607
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if on_base.returncode == 0:
+            issues.append(
+                {
+                    "kind": "existing-test-modified",
+                    "severity": "block",
+                    "path": rel,
+                    "detail": f"existing test modified relative to {base_ref}",
+                }
+            )
+    return issues
+
+
+def collect(
+    root: Path, *, allow_test_edits: bool = False, base_ref: str = "HEAD"
+) -> list[dict[str, object]]:
+    issues = memory_issues(root) + secret_issues(root)
+    if not allow_test_edits:
+        issues += existing_test_issues(root, base_ref=base_ref)
+    return issues
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -108,11 +201,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--strict", action="store_true", help="Exit 3 on a blocking finding"
     )
+    parser.add_argument(
+        "--allow-test-edits",
+        action="store_true",
+        help=(
+            "Permit editing a test that already exists on HEAD; such an edit is "
+            "normally refused because it turns a red suite green without a fix."
+        ),
+    )
     parser.add_argument("--json", action="store_true", help="Emit findings as JSON")
     args = parser.parse_args(argv)
 
     root = Path(args.directory).resolve()
-    issues = collect(root)
+    if args.allow_test_edits:
+        issues = collect(root, allow_test_edits=True)
+    else:
+        issues = collect(root)
     if args.json:
         print(json.dumps({"root": str(root), "issues": issues}, indent=2))
     else:

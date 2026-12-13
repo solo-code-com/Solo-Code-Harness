@@ -928,7 +928,10 @@ def main(argv: list[str] | None = None) -> int:
         import post_run_checks
     except ImportError:  # pragma: no cover - script-dir import path
         from tools import post_run_checks  # type: ignore[no-redef]
-    if post_run_checks.main(["--directory", args.directory, "--strict"]) == 3:
+    post_run_args = ["--directory", args.directory, "--strict"]
+    if getattr(args, "allow_control_paths", False):
+        post_run_args.append("--allow-test-edits")
+    if post_run_checks.main(post_run_args) == 3:
         _stderr("[post-run] blocking finding; see the lines above")
         return 3
 

@@ -132,3 +132,37 @@ def _keep_capture_off_this_checkout(monkeypatch):
             return _real(root, directory, **kwargs)
 
         monkeypatch.setattr(module, "capture", guarded)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_existing_test_check(request, monkeypatch):
+    """A dirty checkout must not fail a test that merely runs a wrapper.
+
+    `post_run_checks` now asks git whether a changed path is a test that already
+    exists on HEAD. That is the right question for a real delegation, but it
+    also answers "yes" for a developer who has a test file open for editing, and
+    any test that runs a wrapper in-process would then fail for a reason that
+    has nothing to do with the code under test. Tests that DEFINE this check
+    (test_post_run_checks.py) keep the real function; every other test gets a
+    stub, the same way `_keep_capture_off_this_checkout` stubs the snapshot.
+    """
+    if request.node.path.name == "test_post_run_checks.py":
+        return
+    # The wrappers do `import post_run_checks` (top-level, tools/ is on
+    # sys.path) while other callers use `from tools import post_run_checks`.
+    # Those are two distinct module objects for the same file, so patch both.
+    modules = []
+    try:
+        import post_run_checks as top_level
+
+        modules.append(top_level)
+    except ImportError:  # pragma: no cover - script-dir import path
+        pass
+    try:
+        from tools import post_run_checks as packaged
+
+        modules.append(packaged)
+    except ImportError:  # pragma: no cover - defensive
+        pass
+    for module in modules:
+        monkeypatch.setattr(module, "existing_test_issues", lambda *args, **kwargs: [])
