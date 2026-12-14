@@ -1634,3 +1634,7 @@ Moved verbatim out of `MEMORY.md`; the tooling these bullets name no longer exis
 ## Pruned 2026-12-11 (FreeHand upgrades: memory headroom)
 
 - **Coverage must not depend on workspace state (2026-12-07):** the receipt test in `tools/test_task_receipt.py` called `record_task_receipt` without `root`. `changed_files` and `diffstat` therefore came from `git status` and `git diff HEAD --stat` on the real checkout. The two markdown branches of `format_receipt_markdown` were covered only while that tree was dirty. The win32 baseline of 100.0% was captured that way, so a clean tree failed the ratchet at 96.6%. Fixed with `root=tmp_path` plus a pure-function test that renders a receipt with both fields set (1580bb7). A baseline captured on a dirty tree is a flaky gate, not a measurement.
+
+## Pruned 2026-12-14 (security boundary: memory headroom)
+
+- **Phase close (2026-12-07):** the build phase ends at `81d6ebd`. Three 2026-12-05 decisions moved to `decisions-archive.md` to get under the memory cap, which frees about 1.9 KB for the next phase. Four items stay deferred by decision: splitting the 2545-line `test_opencode_delegate.py`, driving the lint budget from 22 to zero, a global coverage floor, and a Gemini hook layer. `AGENTS.md` sits at 27.9 KB of a 32,768-byte cap, so it is left alone.
