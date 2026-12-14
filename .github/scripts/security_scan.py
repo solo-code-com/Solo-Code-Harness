@@ -103,7 +103,10 @@ SECRET_PATTERNS: list[tuple[str, str, str]] = [
 
 UNSAFE_PATTERNS: list[tuple[str, str, str]] = [
     ("code.inner-html", r"\.innerHTML\s*=", "Unsafe innerHTML assignment (XSS risk)"),
-    ("code.eval", r"eval\(", "Use of eval() — code injection risk"),
+    # The lookbehind drops helper names such as run_eval( and foo_eval(; a bare
+    # eval( and a method call like .eval( still match, because window.eval( is the
+    # real injection shape in .js/.ts and no test here excuses a first-party call.
+    ("code.eval", r"(?<![A-Za-z0-9_])eval\(", "Use of eval() — code injection risk"),
     # Only a one-argument (or string-argument) call is the injection risk. Two
     # shapes are safe and are what this repo actually uses:
     #   exec('git', ['status'])      -- quoted command + argv array
@@ -112,7 +115,7 @@ UNSAFE_PATTERNS: list[tuple[str, str, str]] = [
     # was useless as a gate.
     (
         "code.exec",
-        r"exec\((?!\s*(?:['\"`][^'\"`]*['\"`]|\w+)\s*,)",
+        r"(?<![A-Za-z0-9_])exec\((?!\s*(?:['\"`][^'\"`]*['\"`]|\w+)\s*,)",
         "Use of exec() — code injection risk",
     ),
     ("code.os-system", r"os\.system\(", "Use of os.system() — command injection risk"),

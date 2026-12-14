@@ -94,6 +94,60 @@ def test_docstrings_quote_constructs_without_firing(gate, tmp_path):
     assert gate.scan_file(doc, strict=True) == []
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "eval(user_input)",
+        "    result = eval(expr)",
+        '    return eval("1+1")',
+        "window.eval(payload);",
+    ],
+)
+def test_a_bare_eval_call_is_reported(gate, tmp_path, source):
+    code = tmp_path / "page.py"
+    code.write_text(source + "\n", encoding="utf-8")
+
+    assert {f.rule_id for f in gate.scan_file(code, strict=True)} == {"code.eval"}
+
+
+def test_eval_in_javascript_is_reported(gate, tmp_path):
+    code = tmp_path / "page.js"
+    code.write_text("eval(payload);\n", encoding="utf-8")
+
+    assert {f.rule_id for f in gate.scan_file(code, strict=True)} == {"code.eval"}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "run_eval(cases)",
+        "foo_eval(x)",
+        "def run_eval(cases): return cases",
+        "myeval(x)",
+    ],
+)
+def test_a_helper_named_eval_is_not_a_bare_call(gate, tmp_path, source):
+    code = tmp_path / "helpers.py"
+    code.write_text(source + "\n", encoding="utf-8")
+
+    assert gate.scan_file(code, strict=True) == []
+
+
+@pytest.mark.parametrize("source", ["foo_exec(cmd)", "subprocess_exec(cmd)"])
+def test_a_helper_named_exec_is_not_a_bare_call(gate, tmp_path, source):
+    code = tmp_path / "helpers.py"
+    code.write_text(source + "\n", encoding="utf-8")
+
+    assert gate.scan_file(code, strict=True) == []
+
+
+def test_a_bare_exec_call_is_reported(gate, tmp_path):
+    code = tmp_path / "runner.py"
+    code.write_text("exec(cmd)\n", encoding="utf-8")
+
+    assert {f.rule_id for f in gate.scan_file(code, strict=True)} == {"code.exec"}
+
+
 def _mcp(tmp_path, servers):
     path = tmp_path / ".mcp.json"
     path.write_text(json.dumps({"mcpServers": servers}, indent=2), encoding="utf-8")
