@@ -11,9 +11,9 @@
 [harness]
 version = "4.4.0"
 source = "solo-code-io/solo-code-cli"
-generated_at = "2026-12-14T02:11:49Z"
+generated_at = "2026-12-14T03:02:13Z"
 mode = "root"
-content_fingerprint = "sha256:c9d936e2bba8f8a80a112c2df8cd82d4f4e769f586afba76499cd85dcc3b0ec9"
+content_fingerprint = "sha256:69d477463629b0d3eec71b0de5c63ad8e72238ec85612e16a277226374144ba2"
 # sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
 
 # --- ENGINE STATUS (v4.4.0) ---
@@ -111,6 +111,7 @@ paths = [
     "tools/dispatch.py",
     "tools/dsh_delegate.py",
     "tools/env_file.py",
+    "tools/eval/behavioral_eval_v1.json",
     "tools/eval/routing_eval_v1.json",
     "tools/failure_ledger.py",
     "tools/free_arm.py",
@@ -150,6 +151,7 @@ paths = [
     "tools/review_receipt.py",
     "tools/router.py",
     "tools/router_eval.py",
+    "tools/run_behavioral_eval.py",
     "tools/run_routing_eval.py",
     "tools/runtime_probe.py",
     "tools/session_control.py",
@@ -166,6 +168,7 @@ paths = [
     "tools/test_agent_scope.py",
     "tools/test_antigravity_delegate.py",
     "tools/test_antigravity_probe.py",
+    "tools/test_behavioral_eval.py",
     "tools/test_benchmark_executors.py",
     "tools/test_boundary_audit.py",
     "tools/test_bypass_claims.py",
