@@ -934,7 +934,7 @@ def run_opencode_cli(
             env=env,
             creationflags=_CREATE_NO_WINDOW,
         )
-    except Exception as exc:  # no pid exists yet, so there is no session to record
+    except Exception as exc:  # noqa: BLE001 -- Popen failure has no pid to record
         _stderr(f"opencode CLI failed: {exc}")
         return _error_result(str(exc))
 
@@ -958,7 +958,7 @@ def run_opencode_cli(
         # past the timeout this call claims to enforce.
         _load_sibling("session_control").kill_tree(proc.pid)
         stdout, stderr = proc.communicate()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 -- a communicate failure must still record the run
         registry.record_finish(run_id, None, state="failed")
         _stderr(f"opencode CLI failed: {exc}")
         return _error_result(str(exc))

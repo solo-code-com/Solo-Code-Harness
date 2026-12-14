@@ -79,8 +79,8 @@ class EvalRunner:
     def run_node_check(self, script: Path) -> tuple[bool, str]:
         """Run a Node.js script -c (syntax check) and return (ok, message)."""
         try:
-            result = subprocess.run(
-                ["node", "-c", str(script)],
+            result = subprocess.run(  # noqa: S603 -- literal argv list, no shell
+                ["node", "-c", str(script)],  # noqa: S607 -- node resolved from PATH on purpose
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -105,7 +105,7 @@ class EvalRunner:
 
         # Run security scan — it should pass on the project itself
         try:
-            result = subprocess.run(
+            result = subprocess.run(  # noqa: S603 -- literal argv list, no shell
                 [sys.executable, str(scan), str(self.project)],
                 capture_output=True,
                 text=True,
@@ -118,7 +118,7 @@ class EvalRunner:
                 suite,
                 f"exit={result.returncode}",
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 -- a broken scan is reported, not raised
             self.fail("Security scan execution", suite, str(e))
 
         # Check kilo.jsonc permission patterns

@@ -55,7 +55,7 @@ Response Requirements:
 def parse_evaluation_file(file_path: Path) -> list[dict[str, Any]]:
     """Parse XML evaluation file with qa_pair elements."""
     try:
-        tree = ET.parse(file_path)
+        tree = ET.parse(file_path)  # noqa: S314 -- local author-written eval file; stdlib only
         root = tree.getroot()
         evaluations = []
 
@@ -72,7 +72,7 @@ def parse_evaluation_file(file_path: Path) -> list[dict[str, Any]]:
                 )
 
         return evaluations
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 -- a malformed eval file is reported, not raised
         print(f"Error parsing evaluation file {file_path}: {e}")
         return []
 
@@ -120,7 +120,7 @@ async def agent_loop(
                 if isinstance(tool_result, dict | list)
                 else str(tool_result)
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 -- MCP tool errors return text to the model
             tool_response = f"Error executing tool {tool_name}: {str(e)}\n"
             tool_response += traceback.format_exc()
         tool_duration = time.time() - tool_start_ts

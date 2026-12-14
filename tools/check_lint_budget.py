@@ -2,17 +2,16 @@
 """
 Lint Budget — ratchet for rules not yet in `.ruff.toml`
 =======================================================
-`ruff check .` reports "All checks passed" while 38 security/robustness
-findings sit in the tree, because `.ruff.toml`'s `select` list omits the `S`
-(bandit) and `BLE` (blind-except) rule families. Twenty `# noqa: S603` /
-`# noqa: BLE001` comments are scattered through the repo suppressing rules
-that were never enabled -- inert comments that read like a security check is
-running.
+`.ruff.toml`'s `select` list omits the `S` (bandit) and `BLE` (blind-except)
+rule families, so `ruff check .` reports "All checks passed" no matter what
+those rules would say. This gate runs the families itself and holds the count
+under a budget: every accepted finding carries a per-line `# noqa: <code> --
+<reason>` on the line it silences, so a suppression is auditable where it
+lives.
 
-Turning the families on outright is not available: `.ruff.toml` is protected
-config (see CLAUDE.md), and a 38-error gate would just be switched off. So
-this gate runs the extra families itself and holds the count under a budget
-that is lowered as findings are fixed -- the count can only go down.
+Turning the families on inside `.ruff.toml` is not available -- that file is
+protected config -- so the budget is the only place the number may move, and
+it can only go down.
 
 Budget lives in `tools/config/lint-budget.json`.
 
@@ -96,11 +95,11 @@ def count_findings(
         argv.append(str(root))
     else:
         argv.extend(str(path) for path in targets)
-    # The executable stays a literal at the call site on purpose: ruff's S607
-    # (partial executable path) is one of the findings the budget counts, and
-    # folding "ruff" into `argv` would hide it and drop the shipped 22 to 21.
+    # The executable stays a literal at the call site on purpose: the S607
+    # suppression is declared on the line it silences, so folding "ruff" into
+    # `argv` would hide the finding instead of declaring it.
     proc = subprocess.run(  # noqa: S603 -- fixed argv, no shell
-        ["ruff", *argv],
+        ["ruff", *argv],  # noqa: S607 -- ruff resolved from PATH on purpose
         capture_output=True,
         text=True,
         timeout=300,

@@ -203,7 +203,7 @@ def test_plaintext_http_is_high_and_loopback_is_ignored(gate, tmp_path):
 
 
 def test_a_plaintext_token_in_a_server_env_is_reported(gate, tmp_path):
-    token = "abcdefghijklmnopqrstuvwxyz"
+    token = "abcdefghijklmnopqrstuvwxyz"  # noqa: S105 -- a dummy test fixture, not a credential
     path = _mcp(
         tmp_path,
         {"demo": {"command": "node", "args": ["s.js"], "env": {"GITHUB_TOKEN": token}}},

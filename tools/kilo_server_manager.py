@@ -213,7 +213,7 @@ def start_server(port: int = DEFAULT_PORT) -> bool:
     SOLOCODE.mkdir(parents=True, exist_ok=True)
 
     with LOG_FILE.open("w", encoding="utf-8") as log_fh:
-        proc = subprocess.Popen(
+        proc = subprocess.Popen(  # noqa: S603 -- fixed argv list, no shell
             [str(binary), "serve", "--port", str(port)],
             stdout=log_fh,
             stderr=subprocess.STDOUT,

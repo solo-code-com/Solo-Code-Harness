@@ -204,7 +204,7 @@ def setup_task(task: dict[str, Any]) -> None:
             Path(file_path).write_text(content, encoding="utf-8")
     elif isinstance(setup_val, str):
         try:
-            subprocess.run(
+            subprocess.run(  # noqa: S603 -- the benchmark's own task config, shell=False
                 shlex.split(setup_val),
                 capture_output=True,
                 check=False,
@@ -230,7 +230,7 @@ def run_task_with_model(
     # Run OpenCode delegation
     start = time.monotonic()
     try:
-        proc = subprocess.run(
+        proc = subprocess.run(  # noqa: S603 -- literal argv list, shell=False
             [
                 sys.executable,  # S607: Use sys.executable instead of "python"
                 "tools/opencode_delegate.py",
@@ -303,7 +303,7 @@ def run_task_with_model(
         verification_passed = False
         if "verify" in task and file_created:
             # S602: Use list args instead of shell=True
-            verify_proc = subprocess.run(
+            verify_proc = subprocess.run(  # noqa: S603 -- the benchmark's own task config, shell=False
                 shlex.split(task["verify"]),
                 capture_output=True,
                 timeout=30,

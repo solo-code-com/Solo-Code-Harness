@@ -420,7 +420,7 @@ def run_check(
     """
     print_step(f"Running: {name}")
     try:
-        result = subprocess.run(
+        result = subprocess.run(  # noqa: S603 -- internal gate argv list, no shell
             command,
             capture_output=True,
             text=True,

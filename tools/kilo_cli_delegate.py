@@ -493,7 +493,7 @@ def run_kilo_cli(
             errors="replace",
             creationflags=_CREATE_NO_WINDOW,
         )
-    except Exception as exc:  # no pid exists yet, so there is no session to record
+    except Exception as exc:  # noqa: BLE001 -- Popen failure has no pid to record
         _stderr(f"kilo CLI failed: {exc}")
         return _error_result(str(exc))
 
@@ -510,7 +510,7 @@ def run_kilo_cli(
         # bare kill() would leave them running past the timeout this enforces.
         _load_sibling("session_control").kill_tree(proc.pid)
         stdout, stderr = proc.communicate()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 -- a communicate failure must still record the run
         registry.record_finish(run_id, None, state="failed")
         _stderr(f"kilo CLI failed: {exc}")
         return _error_result(str(exc))

@@ -1263,7 +1263,7 @@ def _run_command(cmd: list[str], cwd: Path, label: str, dry_run: bool) -> bool:
 
     print(f"  [{label}] Running: {' '.join(cmd)}")
     try:
-        result = subprocess.run(
+        result = subprocess.run(  # noqa: S603 -- internal git argv lists, no shell
             cmd, cwd=str(cwd), capture_output=True, text=True, timeout=1800
         )
     except subprocess.TimeoutExpired:
@@ -1491,7 +1491,7 @@ def scaffold(
         # Check if there's anything to commit
         try:
             result = subprocess.run(
-                ["git", "status", "--porcelain"],
+                ["git", "status", "--porcelain"],  # noqa: S607 -- git resolved from PATH on purpose
                 cwd=str(target_path),
                 capture_output=True,
                 text=True,

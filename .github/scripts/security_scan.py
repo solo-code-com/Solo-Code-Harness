@@ -619,7 +619,7 @@ class Finding(NamedTuple):
     line_hash: str
 
 
-SECRET_SEVERITY = "high"
+SECRET_SEVERITY = "high"  # noqa: S105 -- a severity label, not a credential
 CODE_SEVERITY = "medium"
 
 
@@ -632,7 +632,7 @@ def scan_file(file_path: Path, strict: bool) -> list[Finding]:
     findings = []
     try:
         content = file_path.read_text(encoding="utf-8", errors="ignore")
-    except Exception:
+    except Exception:  # noqa: BLE001 -- an unreadable file must not abort the scan
         return findings
 
     check_unsafe = (
