@@ -63,6 +63,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BUDGET_FILE = ROOT / "tools" / "config" / "coverage-budget.json"
+
+#: Overall percentage from the most recent whole-suite `run_coverage()` call,
+#: read from coverage.json's `totals` block. None until a real run sets it, so a
+#: caller that monkeypatched `run_coverage` leaves nothing stale behind.
+LAST_TOTAL_COVERAGE: float | None = None
 COVERAGE_FILE = ROOT / ".coverage"
 
 # Live-API tests: coverage depends on whether the provider answered, so a drop here
@@ -154,6 +159,33 @@ def load_budget(budget_file: Path = BUDGET_FILE) -> dict[str, dict[str, float]]:
                     )
 
         return platforms
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(f"Malformed budget file: {exc}") from exc
+
+
+def load_min_total(budget_file: Path = BUDGET_FILE) -> dict[str, float]:
+    """Read the per-platform overall-coverage floor, or {} when none is set.
+
+    A missing key means no floor is enforced, so every existing budget keeps
+    working. A malformed floor fails loudly for the same reason a malformed
+    per-file budget does: a gate that silently drops its own threshold is worse
+    than one that never had it.
+    """
+    if not budget_file.exists():
+        return {}
+    try:
+        payload = json.loads(budget_file.read_text(encoding="utf-8"))
+        floors = payload.get("min_total")
+        if floors is None:
+            return {}
+        if not isinstance(floors, dict):
+            raise ValueError("min_total must map each platform to a percentage")
+        for platform, floor in floors.items():
+            if not isinstance(floor, int | float) or floor < 0 or floor > 100:
+                raise ValueError(
+                    f"Invalid min_total for {platform}: {floor} (must be 0-100)"
+                )
+        return {platform: float(f) for platform, f in floors.items()}
     except (json.JSONDecodeError, ValueError) as exc:
         raise ValueError(f"Malformed budget file: {exc}") from exc
 
@@ -288,7 +320,12 @@ def run_coverage(
     A test subset must pass `cov_targets` as DOTTED module names: `--cov=tools/
     garden.py` makes pytest-cov report "No data to report" and write no
     coverage.json (measured), while `--cov=tools.garden` works.
+    Also records the run's overall percentage in LAST_TOTAL_COVERAGE when
+    coverage.json carries a totals block.
     """
+    global LAST_TOTAL_COVERAGE
+    LAST_TOTAL_COVERAGE = None
+
     # Check if pytest-cov is available
     check_proc = subprocess.run(
         [sys.executable, "-m", "pytest", "--version"],
@@ -361,6 +398,9 @@ def run_coverage(
 
     try:
         data = json.loads(coverage_json.read_text(encoding="utf-8"))
+        totals = data.get("totals")
+        if isinstance(totals, dict) and "percent_covered" in totals:
+            LAST_TOTAL_COVERAGE = round(float(totals["percent_covered"]), 2)
     finally:
         # Clean up coverage files
         coverage_json.unlink(missing_ok=True)
@@ -681,6 +721,30 @@ def check_ratchet(
     return len(violations) == 0, violations
 
 
+def check_floor(
+    floor: float | None,
+    total: float | None,
+    notes: list[str],
+) -> tuple[bool, list[str]]:
+    """Compare the suite's overall percentage with the configured floor.
+
+    No floor configured, or no total measured (a test double replaced
+    run_coverage), is announced in `notes` rather than read as a pass: a silent
+    pass would claim a guarantee the run did not check.
+    """
+    if floor is None:
+        return True, []
+    if total is None:
+        notes.append(
+            "[SKIP] overall coverage total was not measured; the global floor "
+            f"of {floor:.1f}% was not enforced"
+        )
+        return True, []
+    if total < floor:
+        return False, [f"overall coverage {total:.2f}% is below the {floor:.1f}% floor"]
+    return True, []
+
+
 def check_test_counts(
     recorded: dict[str, int] | None,
     collected: dict[str, int],
@@ -997,6 +1061,7 @@ def _full_ratchet() -> int:
     try:
         platforms = load_budget()
         test_counts = load_test_counts()
+        min_total = load_min_total()
     except (OSError, ValueError) as exc:
         print(f"[FAIL] coverage budget: {exc}")
         return 1
@@ -1051,6 +1116,11 @@ def _full_ratchet() -> int:
     }
     passed, violations = check_ratchet(platforms, current, notes, tracked_test_files)
 
+    floor = min_total.get(sys.platform)
+    floor_passed, floor_violations = check_floor(floor, LAST_TOTAL_COVERAGE, notes)
+    passed = passed and floor_passed
+    violations.extend(floor_violations)
+
     recorded_test_counts = test_counts.get(sys.platform)
     collected_test_counts = collect_test_counts()
     counts_passed, count_violations = check_test_counts(
@@ -1061,6 +1131,9 @@ def _full_ratchet() -> int:
 
     print(f"Files tracked       : {len(platforms[sys.platform])}")
     print(f"Files in current run: {len(current)}")
+    if LAST_TOTAL_COVERAGE is not None:
+        floor_label = f" (floor {floor:.1f}%)" if floor is not None else ""
+        print(f"Overall coverage    : {LAST_TOTAL_COVERAGE:.2f}%{floor_label}")
     if recorded_test_counts is not None:
         print(f"Test files tracked  : {len(recorded_test_counts)}")
 

@@ -309,6 +309,10 @@
       "tools/worktree.py": 58.49
     }
   },
+  "min_total": {
+    "linux": 86.0,
+    "win32": 89.0
+  },
   "test_counts": {
     "linux": {
       "tools/test_adversarial_harness.py": 58,

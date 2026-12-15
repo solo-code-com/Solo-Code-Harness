@@ -1633,3 +1633,74 @@ def test_full_ratchet_reports_improvements_and_the_overflow(monkeypatch, capsys)
     assert "[OK] Coverage improved for 6 file(s):" in out
     assert "... and 1 more" in out
     assert "Run with --update to lock in these gains." in out
+
+
+def test_load_min_total_reads_the_floor_per_platform(tmp_path):
+    bfile = tmp_path / "budget.json"
+    bfile.write_text(
+        json.dumps(
+            {
+                "platforms": {"linux": {}},
+                "min_total": {"linux": 55, "win32": 61.5},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert coverage_gate.load_min_total(bfile) == {"linux": 55.0, "win32": 61.5}
+
+
+def test_load_min_total_is_empty_when_absent(tmp_path):
+    bfile = tmp_path / "budget.json"
+    bfile.write_text(json.dumps({"platforms": {"linux": {}}}), encoding="utf-8")
+    assert coverage_gate.load_min_total(bfile) == {}
+    assert coverage_gate.load_min_total(tmp_path / "missing.json") == {}
+
+
+def test_load_min_total_rejects_an_out_of_range_floor(tmp_path):
+    bfile = tmp_path / "budget.json"
+    bfile.write_text(json.dumps({"min_total": {"win32": 140}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="min_total"):
+        coverage_gate.load_min_total(bfile)
+
+
+def test_check_floor_fails_below_the_floor():
+    notes: list[str] = []
+    passed, violations = coverage_gate.check_floor(70.0, 69.99, notes)
+    assert not passed
+    assert violations == ["overall coverage 69.99% is below the 70.0% floor"]
+    assert notes == []
+
+
+def test_check_floor_passes_at_or_above_the_floor():
+    notes: list[str] = []
+    assert coverage_gate.check_floor(70.0, 70.0, notes) == (True, [])
+    assert notes == []
+    assert coverage_gate.check_floor(70.0, 71.5, notes) == (True, [])
+
+
+def test_check_floor_without_a_floor_or_a_total_announces_the_skip():
+    notes: list[str] = []
+    assert coverage_gate.check_floor(None, 50.0, notes) == (True, [])
+    assert notes == []
+    passed, violations = coverage_gate.check_floor(70.0, None, notes)
+    assert (passed, violations) == (True, [])
+    assert any("global floor" in note for note in notes)
+
+
+def test_a_total_below_the_floor_fails_the_gate(monkeypatch, capsys):
+    _full_ratchet_with(
+        monkeypatch,
+        {_p("a.py"): 50.0},
+        {_p("a.py"): 50.0},
+        counts={sys.platform: {}},
+        collected={},
+    )
+    monkeypatch.setattr(
+        coverage_gate, "load_min_total", lambda *a, **k: {sys.platform: 70.0}
+    )
+    monkeypatch.setattr(coverage_gate, "LAST_TOTAL_COVERAGE", 60.0)
+
+    assert coverage_gate.main() == 1
+    out = capsys.readouterr().out
+    assert "60.00%" in out
+    assert "below the 70.0% floor" in out
