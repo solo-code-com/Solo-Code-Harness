@@ -1764,3 +1764,81 @@ def test_main_does_not_flag_an_untouched_dirty_control_file(
 
     assert code == 0, "a dirty but untouched file must not fail the run"
     assert "control-path violation" not in capsys.readouterr().err
+
+
+def test_answer_secret_findings_names_the_line_and_the_rule():
+    secret = "AKIA" + "IOSFODNN7EXAMPLE"
+    text = f"line one is prose\nkey is {secret}\n"
+    assert antigravity_delegate.answer_secret_findings(text) == [(2, "aws_access_key")]
+
+
+def test_answer_secret_findings_ignores_prose_and_empty_text():
+    assert antigravity_delegate.answer_secret_findings("All gates passed.") == []
+    assert antigravity_delegate.answer_secret_findings("") == []
+
+
+def test_answer_secret_warns_without_changing_the_exit_code(
+    monkeypatch, tmp_path, capsys
+):
+    ws, _ = _wire_main(monkeypatch, tmp_path)
+    secret = "AKIA" + "IOSFODNN7EXAMPLE"
+    assert (
+        _run_main(monkeypatch, ws, ({"text": f"found {secret}", "error": None}, 0)) == 0
+    )
+    err = capsys.readouterr().err
+    assert "[answer-secret]" in err
+    assert "aws_access_key" in err
+    assert secret not in err, "the warning must not echo the value"
+
+
+def test_fail_on_answer_secrets_withholds_the_answer(monkeypatch, tmp_path, capsys):
+    ws, _ = _wire_main(monkeypatch, tmp_path)
+    secret = "AKIA" + "IOSFODNN7EXAMPLE"
+    monkeypatch.setattr(
+        antigravity_delegate,
+        "run_agy_cli",
+        lambda **kwargs: ({"text": f"found {secret}", "error": None}, 0),
+    )
+    argv = _wrapper_argv(ws) + ["--fail-on-answer-secrets", "--no-snapshot-writes"]
+    assert (
+        antigravity_delegate.main(argv) == antigravity_delegate.ANSWER_SECRET_EXIT_CODE
+    )
+    captured = capsys.readouterr()
+    assert secret not in captured.out, "a withheld answer must not be printed"
+    assert "withheld" in captured.err
+
+
+def test_a_withheld_answer_still_runs_the_post_run_gate(monkeypatch, tmp_path):
+    ws, _ = _wire_main(monkeypatch, tmp_path)
+    from tools import post_run_checks
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        post_run_checks, "main", lambda argv=None: calls.append(argv) or 0
+    )
+    secret = "AKIA" + "IOSFODNN7EXAMPLE"
+    monkeypatch.setattr(
+        antigravity_delegate,
+        "run_agy_cli",
+        lambda **kwargs: ({"text": secret, "error": None}, 0),
+    )
+    argv = _wrapper_argv(ws) + ["--fail-on-answer-secrets", "--no-snapshot-writes"]
+    assert (
+        antigravity_delegate.main(argv) == antigravity_delegate.ANSWER_SECRET_EXIT_CODE
+    )
+    assert calls, "every later gate must still run before exit 5"
+
+
+def test_answer_secret_exit_code_collides_with_no_other_gate():
+    assert antigravity_delegate.ANSWER_SECRET_EXIT_CODE == 9
+    assert (
+        antigravity_delegate.ANSWER_SECRET_EXIT_CODE
+        != antigravity_delegate.DENIED_ACTION_EXIT_CODE
+    )
+
+
+def test_answer_secret_findings_catches_a_value_wrapped_across_lines():
+    token = "a" * 30
+    assert antigravity_delegate.answer_secret_findings(
+        f"Authorization: Bearer\n{token}"
+    ) == [(0, "bearer_header")]

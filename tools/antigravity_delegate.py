@@ -5,6 +5,8 @@ The caller remains responsible for reviewing the diff and running verification.
 Writes require both ``--auto-approve`` and an explicit ``--allow-dir`` scope. With
 ``--allow-tools`` any workspace change is detected after the run and fails with
 exit 4.
+An answer that carries a credential-shaped value is reported on stderr before it
+is printed, and ``--fail-on-answer-secrets`` withholds it, exiting 9, instead.
 """
 
 from __future__ import annotations
@@ -51,6 +53,10 @@ _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt
 DEFAULT_TIMEOUT_SECONDS = 600
 DIRECTORY_LOCK_ENGINE = "gemini"
 WORKTREE_ERROR_EXIT_CODE = 7
+#: Exit code for an answer withheld as credential-shaped. 9 is the only free
+#: slot: 5 already means the worker was denied a permission.
+ANSWER_SECRET_EXIT_CODE = 9
+DENIED_ACTION_EXIT_CODE = 5
 #: The command line is the transport, and Windows caps it at 32767 characters.
 MAX_PROMPT_CHARS = 30_000
 REPORT_DIR = Path(".solocode") / "reports"
@@ -80,6 +86,59 @@ GUARDRAIL = """STRICT OPERATING CONSTRAINTS (must follow, no exceptions):
 
 def _stderr(message: str) -> None:
     print(f"[antigravity_delegate] {message}", file=sys.stderr)
+
+
+def answer_secret_findings(text: str) -> list[tuple[int, str]]:
+    """Name each line of a worker answer that carries a credential shape.
+
+    agy runs no hook of its own, so the answer is the one artifact nothing has
+    inspected: a brief that reads a credential file comes back with the value
+    printed. The rules are the prompt gate's own table, applied per line, so a
+    format that gate knows is known here.
+
+    Quoted spans are scanned raw rather than blanked: on a prompt the blanking
+    stops a one-liner being read as a literal, while in an answer the quoted
+    assignment IS the leak.
+
+    Returns `(line_number, rule_name)` pairs and never the matched text, because
+    a warning that echoes the value copies the secret somewhere new. Line 0 means
+    the value matched only once the answer's newlines were joined -- a wrapped
+    ``Bearer`` header puts the break exactly where the rule expects whitespace.
+    """
+    if not text:
+        return []
+    try:
+        from tools import guard_rules  # type: ignore[no-redef]
+    except ImportError:  # pragma: no cover - script-dir import path
+        import guard_rules
+    findings: list[tuple[int, str]] = []
+    for number, line in enumerate(text.splitlines(), 1):
+        for name, pattern in guard_rules.SECRET_PATTERNS:
+            if pattern.search(line):
+                findings.append((number, name))
+                break
+    seen = {name for _, name in findings}
+    for name, pattern in guard_rules.SECRET_PATTERNS:
+        if name not in seen and pattern.search(text):
+            findings.append((0, name))
+    return findings
+
+
+def _report_answer_secrets(findings: list[tuple[int, str]]) -> None:
+    """Warn about credential-shaped answer lines without echoing their values."""
+    _stderr(
+        f"[answer-secret] the answer carries {len(findings)} "
+        "credential-shaped value(s):"
+    )
+    for number, name in findings[:10]:
+        where = f"line {number}" if number else "spans lines"
+        _stderr(f"[answer-secret]   {where}: {name}")
+    if len(findings) > 10:
+        _stderr(f"[answer-secret]   ... and {len(findings) - 10} more")
+    _stderr(
+        "[answer-secret] review this answer before pasting it anywhere; pass "
+        "--fail-on-answer-secrets to withhold it instead"
+    )
 
 
 def _emit_result(text: str, run_id: str, root: Path) -> None:
@@ -651,6 +710,14 @@ def main(argv: list[str] | None = None) -> int:
         help="put the captured tree back when the run reports an error",
     )
     parser.add_argument(
+        "--fail-on-answer-secrets",
+        action="store_true",
+        help=(
+            "Withhold an answer that carries a credential-shaped value and "
+            "exit 9, instead of printing it with a warning"
+        ),
+    )
+    parser.add_argument(
         "--auto-approve", action="store_true", help="Allow writes inside --allow-dir"
     )
     parser.add_argument(
@@ -874,6 +941,7 @@ def main(argv: list[str] | None = None) -> int:
             home_before = protected_state.home_fingerprint(Path.home())
         run_started = time.time()
         restore_snapshot = None
+        withheld_answer = False
         # A read-only run cannot write, so it has nothing to undo.
         if not args.no_snapshot_writes and args.auto_approve:
             try:
@@ -905,7 +973,17 @@ def main(argv: list[str] | None = None) -> int:
                 f"conversation={result['conversation_id']} (resume with --conversation)"
             )
         if result.get("text"):
-            _emit_result(result["text"], run_id, ROOT)
+            answer_findings = answer_secret_findings(result["text"])
+            if answer_findings:
+                _report_answer_secrets(answer_findings)
+                if args.fail_on_answer_secrets:
+                    withheld_answer = True
+                    _stderr(
+                        "[answer-secret] --fail-on-answer-secrets given: the answer "
+                        "is withheld"
+                    )
+            if not withheld_answer:
+                _emit_result(result["text"], run_id, ROOT)
         if args.auto_approve:
             changed = changed_workspace_paths(before, snapshot_workspace(target_dir))
             outside = paths_outside_directory(changed, allowed_relative)
@@ -1009,7 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"worker was denied permission for: {names}. Re-run with --allow-tools for "
                 "read/execute tools, or add a permissions.allow rule in agy settings.json."
             )
-            return exit_code if exit_code == 124 else 5
+            return exit_code if exit_code == 124 else DENIED_ACTION_EXIT_CODE
         if result.get("error") and _looks_like_quota_error(
             f"{result['error']}\n{result.get('stderr', '')}"
         ):
@@ -1040,6 +1118,8 @@ def main(argv: list[str] | None = None) -> int:
             status = worktree.summary(worktree_created.path)
             _stderr("[worktree] " + (status if status else "no changes"))
             _stderr("[worktree] kept on disk; merge the branch, then remove it")
+        if withheld_answer:
+            return ANSWER_SECRET_EXIT_CODE
         return 0
     finally:
         if locked:
