@@ -38,6 +38,76 @@ result reaches your project.
 
 The loop closes: the meter tag and the stored decisions become input for the next routing decision.
 
+## Current feature inventory
+
+Each row names a capability present in this tree today. The Surface column names what an operator calls.
+
+| Area | Capability | Surface |
+|---|---|---|
+| Classification | The request is sorted into a task type, worker, model and budget before any code moves. | `tools/router.py` |
+| Skill selection | Skills are scored per turn, so 54 skill bodies never load at once. | `tools/skill_router.py` |
+| Test selection | A reverse dependency lookup narrows a change to the test modules it can affect. | `tools/affected_tests.py` |
+| Orchestration | The primary agent splits work, writes briefs, dispatches and verifies. It cannot edit files. | `solocode-orchestrator` |
+| DeepSeek lane | The default worker runs DeepSeek V4.1 Flash through the OpenCode CLI, with a model chain and a Kilo fallback. | `tools/opencode_delegate.py` |
+| Direct API lane | A one-shot tool loop reaches the provider without a CLI. Commands can run inside a WSL namespace fence. | `tools/model_api.py` |
+| Other lanes | Claude and ChatGPT run through FreeModel behind a tier whitelist. The DeepSeek Harness lane is optional. | `tools/free_delegate.py`, `tools/dsh_delegate.py` |
+| Write fence | A worker may write only inside `--directory`. Scope is audited against a snapshot taken before the run. | delegate wrappers |
+| Control paths | Harness files are a separate class. The wrapper checks them before a write is allowed, unless maintenance was declared. | `tools/control_paths.py` |
+| Undo | Every write run captures the tree first. One command restores every file byte for byte. | `tools/restore.py` |
+| Isolation | Two writers can run in separate git worktrees, each on its own branch. | `tools/worktree.py` |
+| Governance | One facade covers write checks, verification, review receipts and status. | `tools/gov_gate.py` |
+| Review | A change over 5 files and 120 lines needs a recorded review from a different model. | `tools/review_pack.py` |
+| Coverage | A per-file ratchet, per-file test counts and a per-platform floor all fail the gate. | `tools/coverage_gate.py` |
+| Verification | The checklist runs every gate on demand. Pre-commit runs five local gates, and CI repeats the suite on two platforms and four Python versions. | `.github/scripts/checklist.py` |
+| Context | A compact handoff pack crosses the compaction boundary with decisions and guards intact. | `tools/context_pack.py` |
+| Telemetry | One line reports runs, tokens, cache share and estimated cost. | `tools/meter.py` |
+| Session state | Locks and session logs live in a local SQLite database. Snapshots and checkpoints sit beside it under `.solocode/`. | `tools/shared_state.py` |
+| Memory | Durable decisions live in `.kilo/memory/MEMORY.md`, with a cold archive for pruned entries. | `.kilo/memory/` |
+| Engines | `.kilo/` is the source. Gemini and OpenCode trees are generated from it and checked for drift. | `tools/generate_harness.py` |
+| Deployment | A full harness, an engine subset or a governance-only gate can be installed into another project. | `tools/deploy.py` |
+| Local workbench | A localhost page shows sessions, worktrees, governance state, git changes and a restore preview. | `tools/gui_server.py` |
+
+## DeepSeek data flow, input to output
+
+A delegated DeepSeek run is one controlled pipe. Everything left of the provider is harness code. Everything right of it is parsed evidence.
+
+```mermaid
+flowchart TD
+    A["Orchestrator brief<br/>string, max 30,000 chars"] --> B["opencode_delegate._run<br/>argument and policy gates"]
+    B -->|"refused: exit 2, 3, 7 or 8"| Z["No provider call"]
+    B --> C["Prompt assembly<br/>GUARDRAIL, optional handoff"]
+    C --> D["Model resolution<br/>--model, .env, agent, default"]
+    D --> E["Arm chain<br/>DeepSeek V4.1 Flash variants"]
+    E --> F["run_opencode_cli<br/>Popen, --format json"]
+    F --> G["OpenCode CLI<br/>agent and session"]
+    G --> H["DeepSeek provider<br/>token inference"]
+    H --> I["NDJSON events<br/>text, step_finish, error"]
+    I --> J["parse_json_events<br/>text, session, tokens, cost"]
+    J --> K{"error event or non-zero exit?"}
+    K -->|"failed, tree unchanged"| L["Kilo fallback arm"]
+    K -->|"clean"| M["Post-run audit"]
+    L --> M
+    M --> N["Scope fence<br/>paths outside --directory"]
+    M --> O["Control paths and protected state<br/>harness files, credentials"]
+    M --> P["post_run_checks<br/>memory cap, secrets, test edits"]
+    N --> Q["stdout: answer text<br/>stderr: diagnostics"]
+    O --> Q
+    P --> Q
+    Q --> R["Artifacts<br/>usage row, session record, snapshot, receipt"]
+```
+
+| Input | Inside the pipe | Output |
+|---|---|---|
+| The brief, the `--directory` fence and the policy flags | Gates, model resolution, provider stream parsing, scope and state audits | The answer on stdout, diagnostics on stderr, one usage row and a restore snapshot |
+
+Three facts the diagram cannot show:
+
+- A failed attempt rotates to the next model only when the tree is unchanged.
+- The Kilo arm reaches the same model through a different CLI, so an outage needs no code edit.
+- A timeout kills the whole process tree, not just the direct child.
+
+An answer past 20,000 characters keeps its first 2,000 and last 500 characters. The full text lands in `.solocode/reports/`.
+
 ---
 
 ## What problem it solves
@@ -231,7 +301,7 @@ created it.
 | `.gemini/antigravity/` | Generated: 16 agents, 54 skills, 14 commands, 10 instruction docs. Checked by `garden.py`. |
 | `.opencode/` | Generated agents plus the three-file harness plugin. |
 | `.agents/skills/` | Vendor-neutral skill location, loaded by OpenCode. |
-| `tools/` | 153 Python files: generator, gates, delegates, state, 84 test modules. |
+| `tools/` | 166 Python files: generator, gates, delegates, state, 92 test modules. |
 | `.github/scripts/` | Six CI scripts: security scan, checklist, boundary audit, skip check, eval, fingerprint. |
 
 ---
@@ -302,7 +372,7 @@ python tools/gov_gate.py verify --full --json
 |---|---|---|
 | Secret scan | `security_scan.py . --strict` | Hardcoded credentials, 23 secret patterns |
 | Lint | `ruff check .` | Style, with a pinned rule set |
-| Lint budget | `check_lint_budget.py` | Findings outside `.ruff.toml` stay at their recorded 22 |
+| Lint budget | `check_lint_budget.py` | Findings outside `.ruff.toml` stay at the recorded 0 |
 | Schema | `validate_schemas.py` | Agent and skill frontmatter against the Agent Skills caps |
 | Coverage ratchet | `coverage_gate.py` | No file below `coverage-budget.json`, and no test count lost |
 | Drift | `garden.py` | Engine parity, plus counts, paths and flags in docs that no longer hold |
@@ -383,6 +453,76 @@ Bạn giao một việc. Hệ thống chia việc, giao cho AI phù hợp, rồi
 | Mức kỷ luật thích ứng | Mỗi nhóm model có một mức. DeepSeek là strict. Các nhóm khác là lean. |
 
 Vòng lặp khép lại: thẻ đo lường và quyết định đã lưu trở thành đầu vào cho lần định tuyến sau.
+
+## Danh mục tính năng hiện tại
+
+Mỗi dòng nêu một năng lực đang có trong cây mã này. Cột Bề mặt là thứ người vận hành gọi.
+
+| Nhóm | Năng lực | Bề mặt |
+|---|---|---|
+| Phân loại | Yêu cầu được xếp loại việc, người làm, model và ngân sách trước khi code di chuyển. | `tools/router.py` |
+| Chọn skill | Skill được chấm điểm mỗi lượt, nên 54 thân skill không nạp cùng lúc. | `tools/skill_router.py` |
+| Chọn test | Tra ngược phụ thuộc để thu hẹp về các module test bị ảnh hưởng. | `tools/affected_tests.py` |
+| Điều phối | Agent chính chia việc, viết brief, giao việc và xác minh. Nó không được sửa file. | `solocode-orchestrator` |
+| Làn DeepSeek | Worker mặc định chạy DeepSeek V4.1 Flash qua OpenCode CLI, có chuỗi model và làn Kilo dự phòng. | `tools/opencode_delegate.py` |
+| Làn API trực tiếp | Vòng lặp tool một lượt gọi thẳng provider, không qua CLI. Lệnh có thể chạy trong namespace WSL. | `tools/model_api.py` |
+| Làn khác | Claude và ChatGPT chạy qua FreeModel sau whitelist theo tier. Làn DeepSeek Harness là tuỳ chọn. | `tools/free_delegate.py`, `tools/dsh_delegate.py` |
+| Hàng rào ghi | Worker chỉ được ghi trong `--directory`. Phạm vi được đối chiếu với snapshot trước khi chạy. | các wrapper delegate |
+| Control path | File harness là lớp riêng. Wrapper kiểm tra chúng trước khi cho ghi, trừ khi khai báo bảo trì. | `tools/control_paths.py` |
+| Hoàn tác | Mỗi lần chạy có ghi đều chụp cây trước. Một lệnh khôi phục từng file nguyên byte. | `tools/restore.py` |
+| Cô lập | Hai người ghi chạy được trong hai worktree git riêng, mỗi cái một nhánh. | `tools/worktree.py` |
+| Quản trị | Một bề mặt cho kiểm tra ghi, xác minh, biên bản review và trạng thái. | `tools/gov_gate.py` |
+| Review | Thay đổi quá 5 file và 120 dòng cần biên bản review từ model khác. | `tools/review_pack.py` |
+| Coverage | Ratchet theo file, số test theo file và floor theo platform đều làm cổng đỏ. | `tools/coverage_gate.py` |
+| Xác minh | Checklist chạy mọi cổng khi được gọi. Pre-commit chạy năm cổng cục bộ, CI lặp lại trên hai hệ điều hành và bốn phiên bản Python. | `.github/scripts/checklist.py` |
+| Ngữ cảnh | Gói handoff gọn đi qua ranh giới compaction, giữ nguyên quyết định và guard. | `tools/context_pack.py` |
+| Đo lường | Một dòng báo số lượt, token, tỉ lệ cache và chi phí ước tính. | `tools/meter.py` |
+| Trạng thái phiên | Lock và session log nằm trong SQLite cục bộ. Snapshot và checkpoint nằm cạnh đó dưới `.solocode/`. | `tools/shared_state.py` |
+| Bộ nhớ | Quyết định bền nằm trong `.kilo/memory/MEMORY.md`, kèm archive lạnh cho mục đã cắt. | `.kilo/memory/` |
+| Engine | `.kilo/` là nguồn. Cây Gemini và OpenCode được sinh từ đó và bị kiểm drift. | `tools/generate_harness.py` |
+| Triển khai | Cài được harness đầy đủ, một tập engine, hoặc chỉ cổng quản trị vào dự án khác. | `tools/deploy.py` |
+| Bảng cục bộ | Trang localhost hiện phiên, worktree, trạng thái quản trị, thay đổi git và xem trước khôi phục. | `tools/gui_server.py` |
+
+## Luồng dữ liệu qua DeepSeek, từ input đến output
+
+Một lần giao việc cho DeepSeek là một đường ống có kiểm soát. Phần bên trái provider là code của harness. Phần bên phải là bằng chứng đã phân tích.
+
+```mermaid
+flowchart TD
+    A["Brief từ orchestrator<br/>chuỗi, tối đa 30.000 ký tự"] --> B["opencode_delegate._run<br/>cổng tham số và chính sách"]
+    B -->|"bị từ chối: exit 2, 3, 7 hoặc 8"| Z["Không gọi provider"]
+    B --> C["Ghép prompt<br/>GUARDRAIL, handoff tuỳ chọn"]
+    C --> D["Chọn model<br/>--model, .env, agent, mặc định"]
+    D --> E["Chuỗi model<br/>các biến thể DeepSeek V4.1 Flash"]
+    E --> F["run_opencode_cli<br/>Popen, --format json"]
+    F --> G["OpenCode CLI<br/>agent và session"]
+    G --> H["Provider DeepSeek<br/>suy luận token"]
+    H --> I["Sự kiện NDJSON<br/>text, step_finish, error"]
+    I --> J["parse_json_events<br/>text, session, token, cost"]
+    J --> K{"Có error hoặc exit khác 0?"}
+    K -->|"lỗi, cây không đổi"| L["Làn Kilo dự phòng"]
+    K -->|"sạch"| M["Audit sau chạy"]
+    L --> M
+    M --> N["Scope fence<br/>ngoài --directory"]
+    M --> O["Control path và protected state<br/>file harness, thông tin đăng nhập"]
+    M --> P["post_run_checks<br/>trần memory, secret, sửa test"]
+    N --> Q["stdout: văn bản trả lời<br/>stderr: chẩn đoán"]
+    O --> Q
+    P --> Q
+    Q --> R["Hiện vật<br/>dòng usage, session record, snapshot, receipt"]
+```
+
+| Đầu vào | Bên trong đường ống | Đầu ra |
+|---|---|---|
+| Brief, hàng rào `--directory` và các cờ chính sách | Các cổng, chọn model, phân tích luồng provider, audit phạm vi và trạng thái | Câu trả lời trên stdout, chẩn đoán trên stderr, một dòng usage và một snapshot khôi phục |
+
+Ba điều sơ đồ không thể hiện:
+
+- Lần thất bại chỉ chuyển sang model kế tiếp khi cây không đổi.
+- Làn Kilo tới cùng model qua một CLI khác, nên provider sập không cần sửa code.
+- Lệnh quá hạn giết cả cây tiến trình, không chỉ tiến trình con trực tiếp.
+
+Câu trả lời dài quá 20.000 ký tự giữ 2.000 ký tự đầu và 500 ký tự cuối. Toàn bộ văn bản vào `.solocode/reports/`.
 
 ---
 
