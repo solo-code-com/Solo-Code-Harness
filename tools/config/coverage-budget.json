@@ -310,7 +310,7 @@
     }
   },
   "min_total": {
-    "linux": 86.0,
+    "linux": 87.0,
     "win32": 89.0
   },
   "test_counts": {
