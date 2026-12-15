@@ -35,7 +35,7 @@ for _entry in (str(ROOT), str(TOOLS)):
 import pytest  # noqa: E402
 
 from tools import context_pack, opencode_delegate  # noqa: E402
-from tools import test_opencode_delegate as delegate_tests  # noqa: E402
+from tools import test_opencode_delegate_testkit as delegate_tests  # noqa: E402
 
 PLUGIN = ".opencode/plugins/harness/handoff-reader.js"
 NODE = shutil.which("node")
