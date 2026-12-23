@@ -1680,3 +1680,68 @@ def test_kilo_does_not_flag_an_untouched_dirty_control_file(
 
     assert code == 0
     assert "control-path" not in capsys.readouterr().err
+
+
+def test_post_run_gets_changed_paths_relative_to_the_target(monkeypatch, tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "src" / "keep.py").write_text("keep", encoding="utf-8")
+    monkeypatch.setattr(kilo_cli_delegate, "ROOT", ws)
+    _reach_scope_run(monkeypatch, tmp_path)
+    monkeypatch.setattr(kilo_cli_delegate, "_git_porcelain", lambda _dir: "")
+
+    snapshots = iter(
+        [
+            {"src/keep.py": "a"},
+            {"src/keep.py": "b", "src/new.py": "c", "docs/out.py": "d"},
+        ]
+    )
+    monkeypatch.setattr(kilo_cli_delegate, "_snapshot", lambda _root: next(snapshots))
+    monkeypatch.setattr(kilo_cli_delegate, "run_kilo_cli", lambda **_kw: _ok_result())
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        post_run_checks, "main", lambda argv=None: calls.append(argv) or 0
+    )
+
+    assert (
+        kilo_cli_delegate.main(
+            ["do it", "--no-guardrail", "--directory", str(ws / "src")]
+        )
+        == 0
+    )
+    assert len(calls) == 1
+    assert "--changed" in calls[0]
+    index = calls[0].index("--changed")
+    assert calls[0][index + 1 :] == ["keep.py", "new.py"]
+
+
+def test_post_run_omits_changed_paths_when_scope_info_is_unavailable(
+    monkeypatch, tmp_path
+):
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "src" / "keep.py").write_text("keep", encoding="utf-8")
+    monkeypatch.setattr(kilo_cli_delegate, "ROOT", ws)
+    _reach_scope_run(monkeypatch, tmp_path)
+    monkeypatch.setattr(kilo_cli_delegate, "_git_porcelain", lambda _dir: "")
+
+    snapshots = iter([{"src/keep.py": "a"}])
+    monkeypatch.setattr(kilo_cli_delegate, "_snapshot", lambda _root: next(snapshots))
+    monkeypatch.setattr(
+        kilo_cli_delegate,
+        "run_kilo_cli",
+        lambda **_kw: {**_ok_result(), "error": "boom"},
+    )
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        post_run_checks, "main", lambda argv=None: calls.append(argv) or 0
+    )
+
+    assert (
+        kilo_cli_delegate.main(
+            ["do it", "--no-guardrail", "--directory", str(ws / "src")]
+        )
+        == 2
+    )
+    assert len(calls) == 1
+    assert "--changed" not in calls[0]

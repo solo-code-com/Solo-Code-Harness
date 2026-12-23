@@ -7,10 +7,13 @@ post-run scope report compare the same files and ignore the same generated noise
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import json
 import os
 import posixpath
 import sys
+import tempfile
 from pathlib import Path
 
 SNAPSHOT_IGNORED_DIRS = frozenset(
@@ -100,8 +103,81 @@ def read_reparse_target(path: Path) -> str:
         return "<reparse>"
 
 
+#: Per-root stat cache: rel_path -> [mtime_ns, size, sha256]. Lives under .solocode
+#: so the walk skips it, and lets a snapshot reuse a hash when nothing changed.
+STAT_CACHE_REL_PATH = Path(".solocode") / "stat-cache.json"
+_STAT_CACHE_ENTRY_LEN = 3
+
+
+def stat_cache_path(root: Path) -> Path:
+    return Path(root) / STAT_CACHE_REL_PATH
+
+
+def _valid_stat_cache_entry(value: object) -> tuple[int, int, str] | None:
+    if not isinstance(value, list) or len(value) != _STAT_CACHE_ENTRY_LEN:
+        return None
+    mtime_ns, size, sha = value
+    if not isinstance(mtime_ns, int) or isinstance(mtime_ns, bool):
+        return None
+    if not isinstance(size, int) or isinstance(size, bool):
+        return None
+    if not isinstance(sha, str) or len(sha) != 64:
+        return None
+    if any(ch not in "0123456789abcdef" for ch in sha):
+        return None
+    return (mtime_ns, size, sha)
+
+
+def load_stat_cache(root: Path) -> dict[str, tuple[int, int, str]]:
+    """Read the stat cache for `root`; anything missing, corrupt or invalid reads as empty.
+
+    Entries that do not have the exact [mtime_ns, size, sha256] shape are dropped
+    rather than trusted, so a hand-edited or truncated cache degrades to hashing.
+    """
+    path = stat_cache_path(root)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    cache: dict[str, tuple[int, int, str]] = {}
+    for key, value in data.items():
+        if not isinstance(key, str):
+            continue
+        entry = _valid_stat_cache_entry(value)
+        if entry is not None:
+            cache[key] = entry
+    return cache
+
+
+def save_stat_cache(root: Path, cache: dict[str, tuple[int, int, str]]) -> None:
+    """Write the stat cache atomically; an unwritable cache path is not an error."""
+    path = stat_cache_path(root)
+    payload = {key: [val[0], val[1], val[2]] for key, val in cache.items()}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".stat-cache.", suffix=".tmp", dir=str(path.parent)
+        )
+    except OSError:
+        return
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+
+
 def snapshot_workspace(root: Path) -> dict[str, str]:
     """Hash workspace files so post-run scope validation sees untracked changes too."""
+    cache = load_stat_cache(root)
+    updated: dict[str, tuple[int, int, str]] = {}
     snapshot: dict[str, str] = {}
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirpath_path = Path(dirpath)
@@ -128,11 +204,22 @@ def snapshot_workspace(root: Path) -> dict[str, str]:
             if not file_path.is_file():
                 continue
             try:
-                snapshot[relative.as_posix()] = hashlib.sha256(
-                    file_path.read_bytes()
-                ).hexdigest()
+                st = file_path.stat()
+                key = relative.as_posix()
+                cached = cache.get(key)
+                if (
+                    cached is not None
+                    and cached[0] == st.st_mtime_ns
+                    and cached[1] == st.st_size
+                ):
+                    digest = cached[2]
+                else:
+                    digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
             except OSError:
                 continue
+            snapshot[key] = digest
+            updated[key] = (st.st_mtime_ns, st.st_size, digest)
+    save_stat_cache(root, updated)
     return snapshot
 
 

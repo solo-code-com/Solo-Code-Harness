@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import stat
 import subprocess
@@ -407,12 +409,14 @@ def test_capture_works_inside_an_ignored_parent(tmp_path):
     assert len(restore.plan(root, snap)["restore"]) == 1
 
 
-def _snapshot_dirs(store: Path, count: int) -> list[str]:
+def _snapshot_dirs(store: Path, count: int, *, legacy: bool = False) -> list[str]:
     """Create `count` fake snapshot directories named like real run ids."""
     run_ids = [f"restore-20261124-10000{i}-11223{i}" for i in range(count)]
     for run_id in run_ids:
         directory = store / run_id
         directory.mkdir(parents=True)
+        if legacy:
+            (directory / "files").mkdir()
         (directory / "manifest.json").write_text("{}", encoding="utf-8")
     return run_ids
 
@@ -476,13 +480,30 @@ def test_enforce_retention_survives_an_unreadable_store(tmp_path, monkeypatch):
 def test_enforce_retention_ignores_a_rmtree_failure(tmp_path, monkeypatch):
     """A snapshot that cannot be removed is skipped, not raised."""
     store = tmp_path / restore.RESTORE_DIR
-    _snapshot_dirs(store, 3)
+    _snapshot_dirs(store, 3, legacy=True)
     monkeypatch.setenv("HARNESS_RESTORE_KEEP", "2")
 
     def _locked(_path):
         raise OSError("locked")
 
     monkeypatch.setattr(restore.shutil, "rmtree", _locked)
+
+    assert restore._enforce_retention(store) == 0
+    assert len(list(store.iterdir())) == 3
+
+
+def test_enforce_retention_ignores_a_manifest_only_removal_failure(
+    tmp_path, monkeypatch
+):
+    """The manifest-only fast path swallows an OSError instead of raising."""
+    store = tmp_path / restore.RESTORE_DIR
+    _snapshot_dirs(store, 3)
+    monkeypatch.setenv("HARNESS_RESTORE_KEEP", "2")
+
+    def _locked(_self, *args, **kwargs):
+        raise OSError("locked")
+
+    monkeypatch.setattr(Path, "rmdir", _locked)
 
     assert restore._enforce_retention(store) == 0
     assert len(list(store.iterdir())) == 3
@@ -499,8 +520,121 @@ def test_capture_prunes_the_oldest_snapshot_at_capture_time(tmp_path, monkeypatc
             root, root, run_id=f"restore-20261124-10000{index}-11223{index}"
         )
 
-    remaining = sorted(p.name for p in (root / restore.RESTORE_DIR).iterdir())
+    remaining = sorted(
+        p.name for p in (root / restore.RESTORE_DIR).iterdir() if p.name != "blobs"
+    )
     assert remaining == [
         "restore-20261124-100001-112231",
         "restore-20261124-100002-112232",
     ]
+
+
+def _blob_files(root: Path) -> list[Path]:
+    blobs = root / restore.RESTORE_DIR / "blobs"
+    if not blobs.is_dir():
+        return []
+    return sorted(p for p in blobs.rglob("*") if p.is_file())
+
+
+def test_capture_stores_content_in_a_deduped_blob_store(tmp_path: Path) -> None:
+    """Identical bytes share one blob and a second capture does not rewrite it."""
+    root = tmp_path
+    (root / "one.txt").write_text("shared bytes", encoding="utf-8")
+    (root / "two.txt").write_text("shared bytes", encoding="utf-8")
+
+    snap = restore.capture(root, root, run_id="restore-20261124-100001-112231")
+    blobs = _blob_files(root)
+    assert len(blobs) == 1
+    blob = blobs[0]
+    assert blob.name == hashlib.sha256(b"shared bytes").hexdigest()
+    assert blob.parent.name == blob.name[:2]
+    assert blob.read_bytes() == b"shared bytes"
+    assert len(snap.entries) == 2
+
+    os.utime(blob, (1_000_000, 1_000_000))
+    (root / ".solocode" / "stat-cache.json").unlink(missing_ok=True)
+
+    restore.capture(root, root, run_id="restore-20261124-100002-112232")
+    assert _blob_files(root) == blobs
+    assert blob.stat().st_mtime == 1_000_000
+    assert not list((root / restore.RESTORE_DIR / "blobs").rglob("*.tmp"))
+
+
+def test_new_snapshots_store_only_a_manifest(tmp_path: Path) -> None:
+    """A new snapshot dir holds manifest.json and no copied files tree."""
+    root = tmp_path
+    (root / "a.txt").write_text("alpha", encoding="utf-8")
+
+    snap = restore.capture(root, root)
+    snapshot_dir = root / restore.RESTORE_DIR / snap.run_id
+    assert sorted(p.name for p in snapshot_dir.iterdir()) == ["manifest.json"]
+    assert not (snapshot_dir / "files").exists()
+    assert _blob_files(root)
+
+
+def test_legacy_snapshot_with_files_dir_still_restores(tmp_path: Path) -> None:
+    """A snapshot written by the old files/ layout is preferred and restored."""
+    root = tmp_path
+    target = root / "legacy.txt"
+    original = b"legacy bytes\n"
+    target.write_bytes(original)
+    mode = f"{stat.S_IMODE(target.stat().st_mode):o}"
+    run_id = "restore-20261124-100000-abcdef"
+    legacy_dir = root / restore.RESTORE_DIR / run_id
+    (legacy_dir / "files").mkdir(parents=True)
+    (legacy_dir / "files" / "legacy.txt").write_bytes(original)
+    manifest = {
+        "run_id": run_id,
+        "root": str(root),
+        "directory": str(root),
+        "created": "2026-11-24T10:00:00+00:00",
+        "partial": False,
+        "stopped_at": None,
+        "entries": [
+            {
+                "path": "legacy.txt",
+                "kind": "file",
+                "value": hashlib.sha256(original).hexdigest(),
+                "size": len(original),
+                "mode": mode,
+            }
+        ],
+    }
+    (legacy_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    target.write_bytes(b"tampered")
+    snap = restore.load(root, run_id)
+    counts = restore.apply(root, snap)
+
+    assert counts["restore"] == 1
+    assert target.read_bytes() == original
+    assert f"{stat.S_IMODE(target.stat().st_mode):o}" == mode
+
+
+def test_restore_is_byte_for_byte_for_binary_content(tmp_path: Path) -> None:
+    """Binary bytes with NULs and CRLF come back identical."""
+    root = tmp_path
+    payload = bytes(range(256)) + b"\r\n\x00end"
+    target = root / "blob.bin"
+    target.write_bytes(payload)
+
+    snap = restore.capture(root, root)
+    target.write_bytes(b"corrupted\x00")
+
+    restore.apply(root, snap)
+    assert target.read_bytes() == payload
+
+
+def test_apply_raises_when_the_blob_is_missing(tmp_path: Path) -> None:
+    """A manifest-only snapshot with its blob gone raises FileNotFoundError."""
+    root = tmp_path
+    target = root / "a.txt"
+    target.write_text("alpha", encoding="utf-8")
+
+    snap = restore.capture(root, root)
+    for blob in _blob_files(root):
+        blob.unlink()
+    target.write_text("changed", encoding="utf-8")
+
+    with pytest.raises(FileNotFoundError):
+        restore.apply(root, snap)

@@ -253,11 +253,18 @@ def _git_porcelain(directory: str) -> str | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
+#: Marker seeded into the caller's out list so main() can tell "the after
+#: snapshot was unavailable" (marker still there -> fall back) from "the run
+#: changed nothing" (list cleared -> empty delta).
+_REPORT_CHANGED_UNSET = object()
+
+
 def _report_scope(
     before: dict[str, str] | None,
     directory: str,
     result: dict[str, Any],
     snapshot_root: Path | None = None,
+    out: list[str] | None = None,
 ) -> None:
     """Report paths the run changed outside --directory; never changes the exit code.
 
@@ -269,6 +276,10 @@ def _report_scope(
     raises: any failure from either snapshot or from the reporting is swallowed, and
     the after-snapshot is skipped entirely when the run reported an error or no
     before-snapshot was taken.
+
+    When ``out`` is given it is filled with the changed paths (relative to
+    ``snapshot_root``) once the after-snapshot has been read; it stays untouched
+    when the snapshot is unavailable or the run reported an error.
     """
     if result.get("error") or before is None:
         return
@@ -285,6 +296,9 @@ def _report_scope(
         if after is None:
             return
         changed = snapshot.changed_workspace_paths(before, after)
+        if out is not None:
+            out.clear()
+            out.extend(changed)
         outside = snapshot.paths_outside_directory(changed, prefix)
         if not outside:
             return
@@ -873,7 +887,14 @@ def main(argv: list[str] | None = None) -> int:
     elapsed = time.monotonic() - start
 
     log_usage(args.model, len(prompt), elapsed, result, run_id)
-    _report_scope(before, args.directory, result, snapshot_root=snapshot_root)
+    scope_out: list = [_REPORT_CHANGED_UNSET]
+    _report_scope(
+        before,
+        args.directory,
+        result,
+        snapshot_root=snapshot_root,
+        out=scope_out,
+    )
 
     if not args.allow_control_paths:
         violations = control_paths.new_violations(
@@ -931,6 +952,26 @@ def main(argv: list[str] | None = None) -> int:
     post_run_args = ["--directory", args.directory, "--strict"]
     if getattr(args, "allow_control_paths", False):
         post_run_args.append("--allow-test-edits")
+    changed_paths: list[str] | None = None
+    if not (scope_out and scope_out[0] is _REPORT_CHANGED_UNSET):
+        scope_changed = [path for path in scope_out if isinstance(path, str)]
+        try:
+            target_rel = (
+                Path(args.directory).resolve().relative_to(snapshot_root).as_posix()
+            )
+        except (OSError, ValueError):
+            target_rel = ""
+        if target_rel == ".":
+            changed_paths = scope_changed
+        elif target_rel:
+            prefix = target_rel.rstrip("/") + "/"
+            changed_paths = [
+                path[len(prefix) :] for path in scope_changed if path.startswith(prefix)
+            ]
+        else:
+            changed_paths = []
+    if changed_paths is not None:
+        post_run_args += ["--changed", *changed_paths]
     if post_run_checks.main(post_run_args) == 3:
         _stderr("[post-run] blocking finding; see the lines above")
         return 3

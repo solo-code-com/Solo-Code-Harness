@@ -369,6 +369,47 @@ changed_workspace_paths = workspace_snapshot.changed_workspace_paths
 paths_outside_directory = workspace_snapshot.paths_outside_directory
 
 
+def _before_from_restore(
+    restore_snapshot: Any, root: Path, target_dir: Path
+) -> dict[str, str] | None:
+    """Build a target-relative before-snapshot from a restore capture.
+
+    The capture hashed every in-scope file once, so its entries answer the scope
+    check without a second walk of the tree. None means "fall back to
+    snapshot_workspace": the capture never ran, was partial, or the target sits
+    outside the captured root.
+    """
+    entries = getattr(restore_snapshot, "entries", None)
+    if entries is None or getattr(restore_snapshot, "partial", True):
+        return None
+    try:
+        abs_root = Path(root).resolve()
+        target_path = Path(target_dir)
+        abs_target = (
+            target_path.resolve()
+            if target_path.is_absolute()
+            else (Path(root) / target_path).resolve()
+        )
+        target_rel = abs_target.relative_to(abs_root).as_posix()
+    except (OSError, ValueError):
+        return None
+    before: dict[str, str] = {}
+    for entry in entries:
+        if target_rel == ".":
+            key = entry.path
+        elif entry.path.startswith(target_rel + "/"):
+            key = entry.path[len(target_rel) + 1 :]
+        else:
+            continue
+        if not key:
+            continue
+        if entry.kind == "link":
+            before[key] = f"link:{entry.value}"
+        elif entry.kind == "file":
+            before[key] = entry.value
+    return before
+
+
 def build_prompt(
     task: str,
     *,
@@ -871,9 +912,7 @@ def main(argv: list[str] | None = None) -> int:
             f"The brief is {brief_len} and {added} {len(prompt) - brief_len}."
         )
         return 2
-    before = (
-        snapshot_workspace(target_dir) if args.auto_approve or args.allow_tools else {}
-    )
+    before: dict[str, str] = snapshot_workspace(target_dir) if args.allow_tools else {}
 
     if args.allow_credential_paths:
         _stderr("[control-path] credential-path check bypassed for this run")
@@ -888,6 +927,7 @@ def main(argv: list[str] | None = None) -> int:
     session_id = f"antigravity-{os.getpid()}-{time.monotonic_ns()}"
     locked = False
     lease = None
+    changed_paths: list[str] | None = None
     started = time.monotonic()
     try:
         if args.auto_approve:
@@ -952,6 +992,16 @@ def main(argv: list[str] | None = None) -> int:
                 )
             except Exception as exc:  # noqa: BLE001 - capture is best effort
                 _stderr(f"[restore] unavailable: {exc}")
+        if args.auto_approve:
+            # Reuse the capture's entries as the before-snapshot: it already
+            # walked the same tree with the same ignore rules. Any gap (no
+            # capture, partial capture, target outside ROOT) falls back.
+            captured_before = _before_from_restore(restore_snapshot, ROOT, target_dir)
+            before = (
+                captured_before
+                if captured_before is not None
+                else snapshot_workspace(target_dir)
+            )
         if args.allow_control_paths:
             _stderr(
                 "[control-path] --allow-control-paths given: control-path gate disabled for this run"
@@ -986,6 +1036,7 @@ def main(argv: list[str] | None = None) -> int:
                 _emit_result(result["text"], run_id, ROOT)
         if args.auto_approve:
             changed = changed_workspace_paths(before, snapshot_workspace(target_dir))
+            changed_paths = changed
             outside = paths_outside_directory(changed, allowed_relative)
             if outside:
                 _stderr(
@@ -995,6 +1046,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 4
         elif args.allow_tools:
             changed = changed_workspace_paths(before, snapshot_workspace(target_dir))
+            changed_paths = changed
             if changed:
                 _stderr(
                     "read-only violation; --allow-tools changed: " + ", ".join(changed)
@@ -1075,6 +1127,8 @@ def main(argv: list[str] | None = None) -> int:
         post_run_args = ["--directory", str(target_dir), "--strict"]
         if getattr(args, "allow_control_paths", False):
             post_run_args.append("--allow-test-edits")
+        if changed_paths is not None:
+            post_run_args += ["--changed", *changed_paths]
         if post_run_checks.main(post_run_args) == 3:
             _stderr("[post-run] blocking finding; see the lines above")
             return 3

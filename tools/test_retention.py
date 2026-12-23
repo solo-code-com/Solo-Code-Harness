@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -307,3 +308,112 @@ def test_cli_json_apply_and_purge(tmp_path: Path, capsys) -> None:
     assert not old_archive.exists()
     assert not (tmp_path / retention.SESSIONS_DIR / "s-old.json").exists()
     assert (tmp_path / retention.SESSIONS_DIR / "s-new.json").is_file()
+
+
+def _make_blob(root: Path, content: bytes) -> Path:
+    sha = hashlib.sha256(content).hexdigest()
+    path = root / retention.BLOBS_DIR / sha[:2] / sha
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    return path
+
+
+def _manifest_data(root: Path, name: str, blob_sha: str) -> dict:
+    return {
+        "run_id": name,
+        "root": str(root),
+        "directory": str(root),
+        "created": "2026-11-24T10:00:00+00:00",
+        "partial": False,
+        "stopped_at": None,
+        "entries": [
+            {
+                "path": "a.txt",
+                "kind": "file",
+                "value": blob_sha,
+                "size": 1,
+                "mode": "644",
+            }
+        ],
+    }
+
+
+def _make_referencing_snapshot(root: Path, name: str, blob_sha: str) -> Path:
+    snap = _make_restore(root, name, time.time())
+    (snap / "manifest.json").write_text(
+        json.dumps(_manifest_data(root, name, blob_sha)), encoding="utf-8"
+    )
+    return snap
+
+
+def test_orphan_blob_plan_is_dry_run_and_changes_nothing(tmp_path: Path) -> None:
+    """plan reports an unreferenced blob without deleting it."""
+    referenced = _make_blob(tmp_path, b"referenced")
+    orphan = _make_blob(tmp_path, b"orphan")
+    _make_referencing_snapshot(tmp_path, "r1", referenced.name)
+
+    planned = retention.plan(tmp_path, keep_restore=5)
+
+    assert planned["blobs"] == [orphan.relative_to(tmp_path).as_posix()]
+    assert planned["counts"]["blobs"]["move"] == 1
+    assert orphan.is_file()
+    assert referenced.is_file()
+    assert not any("blobs" in item for item in planned["restore"])
+
+
+def test_apply_removes_only_unreferenced_blobs(tmp_path: Path) -> None:
+    """apply deletes the orphan blob and leaves the referenced one in place."""
+    referenced = _make_blob(tmp_path, b"referenced")
+    orphan = _make_blob(tmp_path, b"orphan")
+    _make_referencing_snapshot(tmp_path, "r1", referenced.name)
+
+    planned = retention.plan(tmp_path, keep_restore=5)
+    result = retention.apply(tmp_path, planned, archive=False)
+
+    assert not orphan.exists()
+    assert referenced.is_file()
+    assert result["blobs"] == [orphan.relative_to(tmp_path).as_posix()]
+    assert result["counts"]["blobs"] == 1
+
+
+def test_archived_manifest_keeps_its_blob(tmp_path: Path) -> None:
+    """A blob named by an archived restore manifest is not an orphan."""
+    archived_blob = _make_blob(tmp_path, b"archived")
+    archive_snap = (
+        tmp_path / retention.ARCHIVE_DIR / "restore" / "20260101T000000-000000Z" / "r0"
+    )
+    archive_snap.mkdir(parents=True)
+    (archive_snap / "manifest.json").write_text(
+        json.dumps(_manifest_data(tmp_path, "r0", archived_blob.name)),
+        encoding="utf-8",
+    )
+
+    planned = retention.plan(tmp_path)
+
+    assert planned["blobs"] == []
+    retention.apply(tmp_path, planned, archive=False)
+    assert archived_blob.is_file()
+
+
+def test_corrupt_manifest_prevents_blob_deletion(tmp_path: Path) -> None:
+    """An unreadable manifest makes the blob sweep fail safe: nothing is deleted."""
+    orphan = _make_blob(tmp_path, b"orphan")
+    broken = tmp_path / retention.RESTORE_DIR / "broken"
+    broken.mkdir(parents=True)
+    (broken / "manifest.json").write_text("{not json", encoding="utf-8")
+
+    planned = retention.plan(tmp_path)
+    assert planned["blobs"] == []
+
+    retention.apply(tmp_path, planned, archive=False)
+    assert orphan.is_file()
+
+    forced = {
+        "restore": [],
+        "sessions": [],
+        "usage": [],
+        "blobs": [orphan.relative_to(tmp_path).as_posix()],
+    }
+    result = retention.apply(tmp_path, forced, archive=False)
+    assert orphan.is_file()
+    assert result["blobs"] == []

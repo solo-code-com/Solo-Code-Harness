@@ -296,6 +296,62 @@ def _snapshot(root: Path) -> dict[str, str] | None:
         return None
 
 
+def _directory_is_root(root: Path, target: Path) -> bool:
+    """True when `target` resolves to the same directory as `root`."""
+    try:
+        abs_root = Path(root).resolve()
+        target_path = Path(target)
+        abs_target = (
+            target_path.resolve()
+            if target_path.is_absolute()
+            else (Path(root) / target_path).resolve()
+        )
+    except OSError:
+        return False
+    return abs_target == abs_root
+
+
+def _before_from_restore(
+    restore_snapshot: Any, root: Path, target: Path
+) -> dict[str, str] | None:
+    """Build a target-relative before-snapshot from a restore capture.
+
+    The capture hashed every in-scope file once, so its entries answer the scope
+    report without a second read of the tree. None means "fall back to
+    _snapshot": the capture never ran, was partial, or the target sits outside
+    the captured root.
+    """
+    entries = getattr(restore_snapshot, "entries", None)
+    if entries is None or getattr(restore_snapshot, "partial", True):
+        return None
+    try:
+        abs_root = Path(root).resolve()
+        target_path = Path(target)
+        abs_target = (
+            target_path.resolve()
+            if target_path.is_absolute()
+            else (Path(root) / target_path).resolve()
+        )
+        target_rel = abs_target.relative_to(abs_root).as_posix()
+    except (OSError, ValueError):
+        return None
+    before: dict[str, str] = {}
+    for entry in entries:
+        if target_rel == ".":
+            key = entry.path
+        elif entry.path.startswith(target_rel + "/"):
+            key = entry.path[len(target_rel) + 1 :]
+        else:
+            continue
+        if not key:
+            continue
+        if entry.kind == "link":
+            before[key] = f"link:{entry.value}"
+        elif entry.kind == "file":
+            before[key] = entry.value
+    return before
+
+
 def changed_workspace_paths(
     before: dict[str, str], after: dict[str, str] | None
 ) -> list[str]:
@@ -351,6 +407,12 @@ def _porcelain_or_none(root: Path) -> str | None:
     return proc.stdout
 
 
+#: Marker seeded into the caller's out list so main() can tell "the after
+#: snapshot was unavailable" (marker still there -> fall back) from "the run
+#: changed nothing" (list cleared -> empty delta).
+_SCOPE_CHANGED_UNSET = object()
+
+
 def _check_scope(
     before: dict[str, str] | None,
     directory: str,
@@ -358,6 +420,7 @@ def _check_scope(
     *,
     enforce: bool = False,
     before_exc: Exception | None = None,
+    out: list[str] | None = None,
 ) -> int:
     """Check paths the run changed outside --directory.
 
@@ -369,6 +432,10 @@ def _check_scope(
     unavailable, detects any changed workspace path outside --directory even when
     the worker reports an error, emits clear evidence to stderr, and returns
     SCOPE_ERROR_EXIT_CODE (4).
+
+    When ``out`` is given it is filled with the changed workspace paths (relative
+    to ROOT) once the after-snapshot has been read; it stays untouched when the
+    snapshot is unavailable or the run reported an error.
     """
     if not enforce:
         if result.get("error") or before is None:
@@ -384,6 +451,9 @@ def _check_scope(
             if after is None:
                 return 0
             changed = snapshot.changed_workspace_paths(before, after)
+            if out is not None:
+                out.clear()
+                out.extend(changed)
             outside = snapshot.paths_outside_directory(changed, prefix)
             if not outside:
                 return 0
@@ -425,6 +495,9 @@ def _check_scope(
 
     try:
         changed = snapshot.changed_workspace_paths(before, after)
+        if out is not None:
+            out.clear()
+            out.extend(changed)
         outside = snapshot.paths_outside_directory(changed, prefix)
     except Exception as exc:  # noqa: BLE001 - strict scope must fail closed
         _stderr(f"scope: snapshot unavailable ({type(exc).__name__})")
@@ -1646,11 +1719,6 @@ def _run(argv: list[str] | None = None, lease_box: dict[str, int] | None = None)
     start = time.monotonic()
     deadline = start + args.cascade_budget if args.cascade_budget > 0 else None
     before_exc: Exception | None = None
-    try:
-        before = _snapshot(ROOT)
-    except Exception as exc:  # noqa: BLE001 - report only by default
-        before = None
-        before_exc = exc
     protected = _load_sibling("protected_state")
     before_state = None
     with contextlib.suppress(Exception):
@@ -1676,12 +1744,27 @@ def _run(argv: list[str] | None = None, lease_box: dict[str, int] | None = None)
             )
         except Exception as exc:  # noqa: BLE001 - capture is best effort
             _stderr(f"[restore] unavailable: {exc}")
+    before: dict[str, str] | None = None
+    if _directory_is_root(ROOT, Path(args.directory)):
+        # --directory is the repo root, so the capture already holds the full
+        # baseline; reuse it instead of hashing every file a second time.
+        before = _before_from_restore(restore_snapshot, ROOT, Path(args.directory))
+    if before is None:
+        try:
+            before = _snapshot(ROOT)
+        except Exception as exc:  # noqa: BLE001 - report only by default
+            before = None
+            before_exc = exc
     before_target = None
     if len(models_to_try) > 1 or getattr(args, "cascade", "auto") != "off":
         # Only the cascade needs this second baseline; a single-arm run should
         # not pay for a snapshot it will never read.
-        with contextlib.suppress(Exception):
-            before_target = _snapshot(Path(args.directory))
+        before_target = _before_from_restore(
+            restore_snapshot, ROOT, Path(args.directory)
+        )
+        if before_target is None:
+            with contextlib.suppress(Exception):
+                before_target = _snapshot(Path(args.directory))
     if args.enforce_scope and before is None:
         detail = f" ({type(before_exc).__name__})" if before_exc else ""
         _stderr(f"scope: snapshot unavailable{detail}")
@@ -1847,12 +1930,14 @@ def _run(argv: list[str] | None = None, lease_box: dict[str, int] | None = None)
         sandbox=sandbox,
         agent=args.agent,
     )
+    scope_out: list = [_SCOPE_CHANGED_UNSET]
     scope_code = _check_scope(
         before,
         args.directory,
         result,
         enforce=args.enforce_scope,
         before_exc=before_exc,
+        out=scope_out,
     )
     if not args.allow_control_paths:
         _control = _new_control_violations(
@@ -1921,6 +2006,24 @@ def _run(argv: list[str] | None = None, lease_box: dict[str, int] | None = None)
     post_run_args = ["--directory", args.directory, "--strict"]
     if getattr(args, "allow_control_paths", False):
         post_run_args.append("--allow-test-edits")
+    changed_paths: list[str] | None = None
+    if not (scope_out and scope_out[0] is _SCOPE_CHANGED_UNSET):
+        scope_changed = [path for path in scope_out if isinstance(path, str)]
+        try:
+            target_rel = Path(args.directory).resolve().relative_to(ROOT).as_posix()
+        except (OSError, ValueError):
+            target_rel = ""
+        if target_rel == ".":
+            changed_paths = scope_changed
+        elif target_rel:
+            prefix = target_rel.rstrip("/") + "/"
+            changed_paths = [
+                path[len(prefix) :] for path in scope_changed if path.startswith(prefix)
+            ]
+        else:
+            changed_paths = []
+    if changed_paths is not None:
+        post_run_args += ["--changed", *changed_paths]
     if post_run_checks.main(post_run_args) == 3:
         _stderr("[post-run] blocking finding; see the lines above")
         return 3

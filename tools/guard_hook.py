@@ -319,37 +319,45 @@ def executable_payloads(masked: str) -> list[str]:
     the shell runs whatever the input PRINTS, quoted or not.
     """
     payloads: list[str] = []
-    for match in _EVAL_ARGUMENT.finditer(masked):
-        quote = match.group("q")
-        if quote:
-            escape, doubled, escapable = dialect_of("bash", quote)
-            found = find_closing_quote(masked, match.end(), quote, escape, doubled)
-            if found:
+    lowered = masked.lower()
+    if "eval" in lowered:
+        for match in _EVAL_ARGUMENT.finditer(masked):
+            quote = match.group("q")
+            if quote:
+                escape, doubled, escapable = dialect_of("bash", quote)
+                found = find_closing_quote(masked, match.end(), quote, escape, doubled)
+                if found:
+                    payloads.append(
+                        unescape_payload(
+                            masked[match.end() : found[0]], escape, escapable
+                        )
+                    )
+            else:
+                # An unquoted argument run: `eval` concatenates its arguments, so
+                # the run up to the next separator is the text it executes. The
+                # shell strips a backslash before any character, so the unescape
+                # set is "any" (None), exactly as for an unquoted `-c` payload.
+                run_end = match.end()
+                while run_end < len(masked) and masked[run_end] not in ";&|\n":
+                    run_end += 1
                 payloads.append(
-                    unescape_payload(masked[match.end() : found[0]], escape, escapable)
+                    unescape_payload(masked[match.end() : run_end], "\\", None)
                 )
-        else:
-            # An unquoted argument run: `eval` concatenates its arguments, so
-            # the run up to the next separator is the text it executes. The
-            # shell strips a backslash before any character, so the unescape
-            # set is "any" (None), exactly as for an unquoted `-c` payload.
-            run_end = match.end()
-            while run_end < len(masked) and masked[run_end] not in ";&|\n":
-                run_end += 1
-            payloads.append(unescape_payload(masked[match.end() : run_end], "\\", None))
-    for match in _PIPE_INTO_SHELL.finditer(masked):
-        input_side = match.group("input")
-        payloads.extend(quoted_spans(input_side))
-        # The shell runs whatever the piped text is, quoted or not: with no
-        # quotes anywhere (`echo rm -rf / | bash`) the argument run after the
-        # printing command is the script, so the words contribute a payload too.
-        words = input_side.split()
-        if len(words) > 1:
-            payloads.append(" ".join(words[1:]))
+    if "|" in masked:
+        for match in _PIPE_INTO_SHELL.finditer(masked):
+            input_side = match.group("input")
+            payloads.extend(quoted_spans(input_side))
+            # The shell runs whatever the piped text is, quoted or not: with no
+            # quotes anywhere (`echo rm -rf / | bash`) the argument run after the
+            # printing command is the script, so the words contribute a payload too.
+            words = input_side.split()
+            if len(words) > 1:
+                payloads.append(" ".join(words[1:]))
     # A decoded blob is a script exactly when the decoder's output reaches a
     # shell -- but the decoded text is inspected for the block patterns either
     # way, and the caller bounds it by MAX_PAYLOAD_DEPTH. It is not executed.
-    payloads.extend(decode_base64_payloads(masked))
+    if "base64" in lowered or "openssl" in lowered:
+        payloads.extend(decode_base64_payloads(masked))
     return payloads
 
 
@@ -513,12 +521,13 @@ def unwrap_command_wrappers(command: str) -> str:
     return rewrite(command)
 
 
-def normalize_command(command: str) -> str:
+def normalize_command(command: str, *, already_unwrapped: bool = False) -> str:
     """Strip command-position wrappers + collapse whitespace to defeat bypasses."""
     if not command or not isinstance(command, str):
         return ""
     cmd = re.sub(r"\s+", " ", command).strip()
-    cmd = unwrap_command_wrappers(cmd)
+    if not already_unwrapped:
+        cmd = unwrap_command_wrappers(cmd)
     while True:
         prev = cmd
         cmd = re.sub(r"^sudo\s+", "", cmd)
@@ -592,8 +601,9 @@ def find_destructive(command: str, depth: int = 0) -> str | None:
     walk forever.
     """
     unwrapped = unwrap_command_wrappers(command)
-    normalized = normalize_command(unwrapped)
-    for raw in (unwrapped, normalized):
+    normalized = normalize_command(unwrapped, already_unwrapped=True)
+    candidates = (unwrapped,) if normalized == unwrapped else (unwrapped, normalized)
+    for raw in candidates:
         if not raw:
             continue
         candidate = mask_separator_quotes(raw)
@@ -664,9 +674,17 @@ def find_secret(text: str) -> str | None:
     """
     if not text:
         return None
-    masked = blank_quoted_spans(text)
+    masked: str | None = None
     for name, pattern in SECRET_PATTERNS:
-        target = masked if name == "env_assignment_secret" else text
+        if name == "env_assignment_secret":
+            if masked is None:
+                if ("'" in text or '"' in text) and ("=" in text or ":" in text):
+                    masked = blank_quoted_spans(text)
+                else:
+                    masked = text
+            target = masked
+        else:
+            target = text
         if pattern.search(target):
             return name
     return None
@@ -983,6 +1001,16 @@ def main() -> int:
                     "write tool payload has an edit whose new_string is not a "
                     "string, so it cannot be inspected."
                 )
+        # The size cap outranks the content scans, exactly as in the Kilo hook:
+        # a payload past the read cap cannot be inspected, so it is denied
+        # before find_secret/check_skill_risk would read it. It still sits
+        # behind the protected-file denial so that message wins.
+        if executor_on and len(raw) > EXECUTOR_MODE_MAX_PAYLOAD:
+            deny(
+                f"write tool payload is {len(raw)} bytes, past the "
+                f"{EXECUTOR_MODE_MAX_PAYLOAD}-byte read cap, so it cannot be "
+                f"inspected. Split the write or route it to a worker."
+            )
         # Scan proposed content for secrets. A notebook cell's new_source is
         # content too, so a credential typed into one is inspected like a Write.
         full_content = tool_input.get("content") or ""
@@ -1004,15 +1032,6 @@ def main() -> int:
         )
         if risk_issue:
             deny(risk_issue)
-        # The size cap outranks the exemption, exactly as in the Kilo hook: a
-        # payload past the read cap cannot be inspected, so a write of any size
-        # to delegation plumbing is denied too.
-        if executor_on and len(raw) > EXECUTOR_MODE_MAX_PAYLOAD:
-            deny(
-                f"write tool payload is {len(raw)} bytes, past the "
-                f"{EXECUTOR_MODE_MAX_PAYLOAD}-byte read cap, so it cannot be "
-                f"inspected. Split the write or route it to a worker."
-            )
         if executor_on and not executor_mode_exempt(file_path):
             deny(
                 f"executor mode is ON -- the orchestrator does not write files "

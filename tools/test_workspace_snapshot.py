@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -396,3 +398,182 @@ def test_a_junction_carries_the_mount_point_tag(tmp_path):
         os.lstat(link).st_reparse_tag == workspace_snapshot.IO_REPARSE_TAG_MOUNT_POINT
     )
     assert os.lstat(target).st_reparse_tag == 0
+
+
+def test_snapshot_uses_cached_hash_without_reading_the_file(tmp_path, monkeypatch):
+    """A cache hit returns the same snapshot and never reads the file bytes."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    target = ws / "a.txt"
+    target.write_text("alpha", encoding="utf-8")
+
+    first = workspace_snapshot.snapshot_workspace(ws)
+    st = target.stat()
+    cache = workspace_snapshot.load_stat_cache(ws)
+    assert cache["a.txt"] == (st.st_mtime_ns, st.st_size, first["a.txt"])
+
+    real_read_bytes = Path.read_bytes
+
+    def _forbidden_read(self):
+        if self == target:
+            raise AssertionError("cache hit must not read the file")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _forbidden_read)
+    assert workspace_snapshot.snapshot_workspace(ws) == first
+
+
+def test_snapshot_rehashes_when_size_or_mtime_changes(tmp_path):
+    """A changed size or mtime misses the cache and rehashes."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    target = ws / "a.txt"
+    target.write_text("alpha", encoding="utf-8")
+    first = workspace_snapshot.snapshot_workspace(ws)
+    assert first["a.txt"] == hashlib.sha256(b"alpha").hexdigest()
+
+    target.write_text("alpha-changed", encoding="utf-8")
+    second = workspace_snapshot.snapshot_workspace(ws)
+    assert second["a.txt"] == hashlib.sha256(b"alpha-changed").hexdigest()
+
+    st = target.stat()
+    target.write_text("alpha-CHANGED", encoding="utf-8")
+    os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+    third = workspace_snapshot.snapshot_workspace(ws)
+    assert third["a.txt"] == hashlib.sha256(b"alpha-CHANGED").hexdigest()
+
+
+def test_corrupt_stat_cache_falls_back_to_real_hashes(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    target = ws / "a.txt"
+    target.write_text("alpha", encoding="utf-8")
+    cache_path = workspace_snapshot.stat_cache_path(ws)
+    cache_path.parent.mkdir(parents=True)
+    cache_path.write_text("{not json", encoding="utf-8")
+
+    snap = workspace_snapshot.snapshot_workspace(ws)
+
+    assert snap["a.txt"] == hashlib.sha256(b"alpha").hexdigest()
+    rewritten = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert "a.txt" in rewritten
+
+
+def test_stat_cache_invalid_entry_shape_is_recomputed(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    target = ws / "a.txt"
+    target.write_text("alpha", encoding="utf-8")
+    cache_path = workspace_snapshot.stat_cache_path(ws)
+    cache_path.parent.mkdir(parents=True)
+    cache_path.write_text(json.dumps({"a.txt": ["bad", 0, "zz"]}), encoding="utf-8")
+
+    snap = workspace_snapshot.snapshot_workspace(ws)
+
+    assert snap["a.txt"] == hashlib.sha256(b"alpha").hexdigest()
+
+
+def test_snapshot_survives_an_unwritable_stat_cache_path(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    target = ws / "a.txt"
+    target.write_text("alpha", encoding="utf-8")
+    # A file where the cache directory must be makes the atomic save fail.
+    (ws / ".solocode").write_text("not a directory", encoding="utf-8")
+
+    snap = workspace_snapshot.snapshot_workspace(ws)
+
+    assert snap["a.txt"] == hashlib.sha256(b"alpha").hexdigest()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "not-a-list",
+        [1, 2],
+        [1, 2, "a" * 64, "extra"],
+        [True, 2, "a" * 64],
+        [1, "not-an-int", "a" * 64],
+        [1, True, "a" * 64],
+        [1, 2, 123],
+        [1, 2, "short"],
+        [1, 2, "g" * 64],
+    ],
+)
+def test_valid_stat_cache_entry_rejects_malformed_entries(value):
+    assert workspace_snapshot._valid_stat_cache_entry(value) is None
+
+
+def test_valid_stat_cache_entry_accepts_a_well_formed_entry():
+    assert workspace_snapshot._valid_stat_cache_entry([1, 2, "a" * 64]) == (
+        1,
+        2,
+        "a" * 64,
+    )
+
+
+def test_load_stat_cache_returns_empty_for_non_dict_json(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cache_path = workspace_snapshot.stat_cache_path(ws)
+    cache_path.parent.mkdir(parents=True)
+    cache_path.write_text('["not", "a", "dict"]', encoding="utf-8")
+
+    assert workspace_snapshot.load_stat_cache(ws) == {}
+
+
+def test_load_stat_cache_skips_a_non_string_key(tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cache_path = workspace_snapshot.stat_cache_path(ws)
+    cache_path.parent.mkdir(parents=True)
+    cache_path.write_text("{}", encoding="utf-8")
+
+    def _fake_loads(_raw):
+        return {1: [1, 2, "c" * 64], "a.txt": [3, 4, "b" * 64]}
+
+    monkeypatch.setattr(workspace_snapshot.json, "loads", _fake_loads)
+
+    assert workspace_snapshot.load_stat_cache(ws) == {"a.txt": (3, 4, "b" * 64)}
+
+
+def test_save_stat_cache_swallows_replace_error_and_removes_temp(tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    class _FakeOs:
+        fdopen = staticmethod(os.fdopen)
+        fsync = staticmethod(os.fsync)
+
+        @staticmethod
+        def replace(_src, _dst):
+            raise OSError("replace failed")
+
+    monkeypatch.setattr(workspace_snapshot, "os", _FakeOs)
+
+    workspace_snapshot.save_stat_cache(ws, {"a.txt": (1, 2, "a" * 64)})
+
+    assert not workspace_snapshot.stat_cache_path(ws).exists()
+    assert list((ws / ".solocode").iterdir()) == []
+
+
+def test_snapshot_skips_an_os_walk_filename_that_is_not_a_file(tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "real.txt").write_text("alpha", encoding="utf-8")
+    ghost = ws / "ghost.txt"
+    ghost.write_text("ghost", encoding="utf-8")
+
+    real_is_file = Path.is_file
+
+    def _is_file(self):
+        if self == ghost:
+            return False
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", _is_file)
+
+    snap = workspace_snapshot.snapshot_workspace(ws)
+
+    assert "ghost.txt" not in snap
+    assert "real.txt" in snap

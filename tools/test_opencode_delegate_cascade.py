@@ -35,6 +35,7 @@ from test_opencode_delegate_testkit import (  # noqa: E402
     _reach_the_wrapper,
     _registry_into_tmp,  # noqa: F401
     _scope_argv,
+    _stub_post_run_checks,  # noqa: F401
     _usage_rows,
     _win_sandbox_unless_a_test_forces_wsl,  # noqa: F401
     no_real_kilo_arm,  # noqa: F401
@@ -70,9 +71,10 @@ def test_looks_like_model_exhausted():
     assert not opencode_delegate._looks_like_model_exhausted("unknown error: disk full")
 
 
-def test_fallback_chain_rotates_on_quota_error(monkeypatch):
+def test_fallback_chain_rotates_on_quota_error(monkeypatch, tmp_path):
     """When a model in the DeepSeek chain hits quota error, it rotates to next."""
     attempted_models: list[str] = []
+    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path)
 
     def fake_run_opencode_cli(*args, **kwargs):
         m = kwargs.get("model")
@@ -87,7 +89,13 @@ def test_fallback_chain_rotates_on_quota_error(monkeypatch):
     )
 
     code = opencode_delegate.main(
-        ["--model", "opencode/deepseek-v4.1-flash-free", "test prompt"]
+        [
+            "--model",
+            "opencode/deepseek-v4.1-flash-free",
+            "--directory",
+            str(tmp_path),
+            "test prompt",
+        ]
     )
     assert code == 0
     assert len(attempted_models) == 2
@@ -95,7 +103,7 @@ def test_fallback_chain_rotates_on_quota_error(monkeypatch):
     assert attempted_models[1] == "opencode/deepseek-v4.1-flash"
 
 
-def test_fallback_chain_rotates_on_a_retryable_error(monkeypatch):
+def test_fallback_chain_rotates_on_a_retryable_error(monkeypatch, tmp_path):
     """A retryable failure moves to the next model, not straight to Kilo.
 
     The chain only rotated on quota markers before the arm cascade existed; the
@@ -103,6 +111,7 @@ def test_fallback_chain_rotates_on_a_retryable_error(monkeypatch):
     turn, so any retryable failure rotates now.
     """
     attempted: list[str] = []
+    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path)
 
     def fake_run(**kwargs):
         attempted.append(kwargs.get("model"))
@@ -119,6 +128,8 @@ def test_fallback_chain_rotates_on_a_retryable_error(monkeypatch):
             "opencode/deepseek-v4.1-flash-free",
             "--cascade",
             "off",
+            "--directory",
+            str(tmp_path),
             "test prompt",
         ]
     )
@@ -598,7 +609,15 @@ def test_worktree_refuses_a_dirty_tree(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(worktree, "create", lambda *a, **k: created.append(a))
 
     code = opencode_delegate.main(
-        ["do task", "--no-guardrail", "--worktree", "--cascade", "off"]
+        [
+            "do task",
+            "--no-guardrail",
+            "--worktree",
+            "--cascade",
+            "off",
+            "--directory",
+            str(ws),
+        ]
     )
     assert code == 7
     assert len(created) == 0
@@ -636,7 +655,15 @@ def test_worktree_swaps_the_directory(monkeypatch, tmp_path):
     monkeypatch.setattr(worktree, "summary", lambda _path: "")
 
     code = opencode_delegate.main(
-        ["do task", "--no-guardrail", "--worktree", "--cascade", "off"]
+        [
+            "do task",
+            "--no-guardrail",
+            "--worktree",
+            "--cascade",
+            "off",
+            "--directory",
+            str(ws),
+        ]
     )
     assert code == 0
     assert seen_dir == [str(wt_path)]
@@ -735,6 +762,8 @@ def test_worktree_allow_dirty_proceeds(monkeypatch, tmp_path, capsys):
             "--worktree-allow-dirty",
             "--cascade",
             "off",
+            "--directory",
+            str(ws),
         ]
     )
     assert code == 0
@@ -928,7 +957,15 @@ def test_worktree_create_failure_exits_seven(monkeypatch, tmp_path, capsys):
     )
 
     code = opencode_delegate.main(
-        ["do task", "--no-guardrail", "--worktree", "--cascade", "off"]
+        [
+            "do task",
+            "--no-guardrail",
+            "--worktree",
+            "--cascade",
+            "off",
+            "--directory",
+            str(ws),
+        ]
     )
     assert code == 7
     assert len(run_called) == 0
@@ -937,6 +974,7 @@ def test_worktree_create_failure_exits_seven(monkeypatch, tmp_path, capsys):
 
 
 def test_tier_gate_refusal_exits_two(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path)
     _reach_the_wrapper(monkeypatch, tmp_path)
     monkeypatch.setattr(
         tier_gate,

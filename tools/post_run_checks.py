@@ -19,6 +19,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import subprocess
 import sys
@@ -68,8 +69,66 @@ def memory_issues(root: Path) -> list[dict[str, object]]:
     return issues
 
 
-def secret_issues(root: Path) -> list[dict[str, object]]:
-    """Run the repository secret scanner over the workspace."""
+def _changed_secret_issues(
+    root: Path, changed_paths: list[str]
+) -> list[dict[str, object]]:
+    """Scan only the files a run changed, using the repository scanner in-process."""
+    if not changed_paths:
+        return []
+    scanner = root / SECRET_SCANNER
+    if not scanner.is_file():
+        return []
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "_post_run_security_scan", scanner
+        )
+        if spec is None or spec.loader is None:
+            return []
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception:  # noqa: BLE001 - an unusable scanner must not abort the run
+        return []
+    if not hasattr(module, "scan_file"):
+        return []
+
+    seen: set[Path] = set()
+    issues: list[dict[str, object]] = []
+    for raw_path in changed_paths:
+        candidate = Path(raw_path)
+        resolved = (
+            candidate if candidate.is_absolute() else root / candidate
+        ).resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if not resolved.is_file():
+            continue
+        try:
+            findings = module.scan_file(resolved, strict=False)
+        except Exception:  # noqa: BLE001 - one unreadable file must not abort
+            findings = []
+        for finding in findings or []:
+            issues.append(
+                {
+                    "kind": getattr(finding, "kind", None) or "secret",
+                    "severity": "block",
+                    "path": str(getattr(finding, "path", resolved)),
+                    "detail": (
+                        getattr(finding, "rule_id", None)
+                        or getattr(finding, "message", None)
+                        or "secret finding"
+                    ),
+                }
+            )
+    return issues
+
+
+def secret_issues(
+    root: Path, changed_paths: list[str] | None = None
+) -> list[dict[str, object]]:
+    """Run the repository secret scanner over the workspace or changed files."""
+    if changed_paths is not None:
+        return _changed_secret_issues(root, changed_paths)
     scanner = root / SECRET_SCANNER
     if not scanner.is_file():
         return []
@@ -136,14 +195,23 @@ def existing_test_issues(root: Path, base_ref: str = "HEAD") -> list[dict[str, o
     Rewriting an existing test is how a worker makes a red suite green without
     fixing anything, so that edit is a blocking finding. A brand-new test file is
     allowed on purpose - writing tests is the work - and the difference is a git
-    question, not a filename guess: `git cat-file -e <base_ref>:<path>` succeeds
-    only when the file is already committed there. A workspace git cannot read
-    reports no findings rather than a block, because an unusable check must not
-    fail an unrelated run.
+    question, not a filename guess: one diff with `--diff-filter=MDTR` names only
+    paths that already exist on `base_ref` (modified, deleted, type-changed or
+    renamed; added files are filtered out). A workspace git cannot read reports
+    no findings rather than a block, because an unusable check must not fail an
+    unrelated run.
     """
     try:
         proc = subprocess.run(  # noqa: S603 -- fixed argv, no shell
-            [GIT, "-C", str(root), "diff", "--name-only", base_ref],  # noqa: S607
+            [  # noqa: S607
+                GIT,
+                "-C",
+                str(root),
+                "diff",
+                "--name-status",
+                "--diff-filter=MDTR",
+                base_ref,
+            ],
             capture_output=True,
             text=True,
             timeout=30,
@@ -157,37 +225,45 @@ def existing_test_issues(root: Path, base_ref: str = "HEAD") -> list[dict[str, o
 
     issues: list[dict[str, object]] = []
     for line in proc.stdout.splitlines():
-        rel = line.strip().replace("\\", "/")
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        status = parts[0].strip()
+        if not status:
+            continue
+        code = status[0]
+        if code == "A":
+            continue
+        if code == "R":
+            if len(parts) < 3:
+                continue
+            rel = parts[2]
+        elif code in ("M", "D", "T"):
+            rel = parts[1]
+        else:
+            continue
+        rel = rel.strip().replace("\\", "/")
         if not rel or not is_test_path(rel):
             continue
-        ref = f"{base_ref}:{rel}"
-        try:
-            on_base = subprocess.run(  # noqa: S603 -- fixed argv, no shell
-                [GIT, "-C", str(root), "cat-file", "-e", ref],  # noqa: S607
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-                creationflags=_CREATE_NO_WINDOW,
-            )
-        except (OSError, subprocess.SubprocessError):
-            continue
-        if on_base.returncode == 0:
-            issues.append(
-                {
-                    "kind": "existing-test-modified",
-                    "severity": "block",
-                    "path": rel,
-                    "detail": f"existing test modified relative to {base_ref}",
-                }
-            )
+        issues.append(
+            {
+                "kind": "existing-test-modified",
+                "severity": "block",
+                "path": rel,
+                "detail": f"existing test modified relative to {base_ref}",
+            }
+        )
     return issues
 
 
 def collect(
-    root: Path, *, allow_test_edits: bool = False, base_ref: str = "HEAD"
+    root: Path,
+    *,
+    allow_test_edits: bool = False,
+    base_ref: str = "HEAD",
+    changed_paths: list[str] | None = None,
 ) -> list[dict[str, object]]:
-    issues = memory_issues(root) + secret_issues(root)
+    issues = memory_issues(root) + secret_issues(root, changed_paths=changed_paths)
     if not allow_test_edits:
         issues += existing_test_issues(root, base_ref=base_ref)
     return issues
@@ -210,10 +286,25 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument("--json", action="store_true", help="Emit findings as JSON")
+    parser.add_argument(
+        "--changed",
+        nargs="*",
+        default=None,
+        help=(
+            "Files changed by the run; when given, only these are secret-scanned "
+            "(an empty list scans nothing)"
+        ),
+    )
     args = parser.parse_args(argv)
 
     root = Path(args.directory).resolve()
-    if args.allow_test_edits:
+    if args.changed is not None:
+        issues = collect(
+            root,
+            allow_test_edits=args.allow_test_edits,
+            changed_paths=args.changed,
+        )
+    elif args.allow_test_edits:
         issues = collect(root, allow_test_edits=True)
     else:
         issues = collect(root)

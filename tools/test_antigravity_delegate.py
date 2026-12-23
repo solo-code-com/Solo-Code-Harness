@@ -1842,3 +1842,114 @@ def test_answer_secret_findings_catches_a_value_wrapped_across_lines():
     assert antigravity_delegate.answer_secret_findings(
         f"Authorization: Bearer\n{token}"
     ) == [(0, "bearer_header")]
+
+
+def test_before_from_restore_normalises_entry_paths(tmp_path):
+    """Capture entries become target-relative keys; gaps fall back to None."""
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "src" / "keep.py").write_text("keep", encoding="utf-8")
+
+    snap = restore.capture(ws, ws / "src")
+
+    assert antigravity_delegate._before_from_restore(snap, ws, ws / "src") == {
+        "keep.py": snap.entries[0].value
+    }
+    assert antigravity_delegate._before_from_restore(None, ws, ws / "src") is None
+    partial = SimpleNamespace(entries=snap.entries, partial=True)
+    assert antigravity_delegate._before_from_restore(partial, ws, ws / "src") is None
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    assert antigravity_delegate._before_from_restore(snap, ws, outside) is None
+
+
+def _reuse_harness(monkeypatch, tmp_path):
+    ws, _ = _wire_main(monkeypatch, tmp_path)
+    monkeypatch.setattr(antigravity_delegate, "ROOT", ws)
+    monkeypatch.setattr(post_run_checks, "main", lambda _argv: 0)
+    monkeypatch.setattr(
+        antigravity_delegate,
+        "run_agy_cli",
+        lambda **kwargs: ({"text": "done", "error": None}, 0),
+    )
+    calls: list[Path] = []
+    real_snapshot = antigravity_delegate.snapshot_workspace
+
+    def counting_snapshot(root):
+        calls.append(Path(root))
+        return real_snapshot(root)
+
+    monkeypatch.setattr(antigravity_delegate, "snapshot_workspace", counting_snapshot)
+    return ws, calls
+
+
+def test_before_reuses_restore_capture_entries(monkeypatch, tmp_path):
+    """A successful capture answers before; only the after snapshot is taken."""
+    ws, calls = _reuse_harness(monkeypatch, tmp_path)
+    (ws / "src" / "keep.py").write_text("keep", encoding="utf-8")
+
+    code = antigravity_delegate.main(_wrapper_argv(ws))
+
+    assert code == 0
+    assert calls == [ws]
+
+
+def test_before_falls_back_when_capture_is_partial(monkeypatch, tmp_path):
+    """A partial capture is not a baseline, so snapshot_workspace runs both times."""
+    ws, calls = _reuse_harness(monkeypatch, tmp_path)
+    partial_snap = SimpleNamespace(run_id="restore-test", partial=True, entries=[])
+    monkeypatch.setattr(restore, "capture", lambda *a, **k: partial_snap)
+
+    code = antigravity_delegate.main(_wrapper_argv(ws))
+
+    assert code == 0
+    assert calls == [ws, ws]
+
+
+def test_before_falls_back_without_snapshot_writes(monkeypatch, tmp_path):
+    """--no-snapshot-writes keeps snapshot_workspace as the before baseline."""
+    ws, calls = _reuse_harness(monkeypatch, tmp_path)
+
+    code = antigravity_delegate.main(_wrapper_argv(ws) + ["--no-snapshot-writes"])
+
+    assert code == 0
+    assert calls == [ws, ws]
+
+
+def test_post_run_gets_changed_paths_from_the_scope_snapshot(monkeypatch, tmp_path):
+    ws, _ = _wire_main(monkeypatch, tmp_path)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        post_run_checks, "main", lambda argv=None: calls.append(argv) or 0
+    )
+
+    def fake_run(**kwargs):
+        (kwargs["target_dir"] / "src" / "new.py").write_text("x", encoding="utf-8")
+        return {"text": "done", "error": None}, 0
+
+    monkeypatch.setattr(antigravity_delegate, "run_agy_cli", fake_run)
+
+    assert antigravity_delegate.main(_wrapper_argv(ws)) == 0
+    assert len(calls) == 1
+    assert "--changed" in calls[0]
+    index = calls[0].index("--changed")
+    assert calls[0][index + 1 :] == ["src/new.py"]
+
+
+def test_post_run_omits_changed_paths_when_scope_info_is_unavailable(
+    monkeypatch, tmp_path
+):
+    ws, _ = _wire_main(monkeypatch, tmp_path)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        post_run_checks, "main", lambda argv=None: calls.append(argv) or 0
+    )
+    monkeypatch.setattr(
+        antigravity_delegate,
+        "run_agy_cli",
+        lambda **kwargs: ({"text": "done", "error": None}, 0),
+    )
+
+    assert antigravity_delegate.main(["task", "--target-dir", str(ws)]) == 0
+    assert len(calls) == 1
+    assert "--changed" not in calls[0]

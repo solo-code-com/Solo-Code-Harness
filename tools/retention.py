@@ -41,12 +41,14 @@ for _entry in (str(ROOT), str(TOOLS)):
 
 SOLOCODE_DIR = Path(".solocode")
 RESTORE_DIR = SOLOCODE_DIR / "restore"
+BLOBS_DIR = RESTORE_DIR / "blobs"
 SESSIONS_DIR = SOLOCODE_DIR / "sessions"
 ARCHIVE_DIR = SOLOCODE_DIR / "archive"
 USAGE_GLOB = "*-usage.jsonl"
 PROTECTED_DIRS = ("reviews", "task-receipts")
 
 _ARCHIVE_CATEGORIES = ("restore", "sessions", "usage")
+_BLOB_HEX = "0123456789abcdef"
 
 
 def _root_path(root: str | Path) -> Path:
@@ -117,6 +119,73 @@ def _timestamp_label() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S-%fZ")
 
 
+def _is_blob_name(name: str) -> bool:
+    return len(name) == 64 and all(ch in _BLOB_HEX for ch in name)
+
+
+def _blob_files(root_path: Path) -> list[Path]:
+    """Every content-addressed blob file under .solocode/restore/blobs."""
+    blobs_dir = root_path / BLOBS_DIR
+    if not blobs_dir.is_dir() or blobs_dir.is_symlink():
+        return []
+    files: list[Path] = []
+    try:
+        shards = sorted(blobs_dir.iterdir())
+    except OSError:
+        return []
+    for shard in shards:
+        if not shard.is_dir() or shard.is_symlink():
+            continue
+        try:
+            children = sorted(shard.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if child.is_symlink() or not child.is_file():
+                continue
+            if not _is_blob_name(child.name) or shard.name != child.name[:2]:
+                continue
+            files.append(child)
+    return files
+
+
+def _referenced_blobs(root_path: Path) -> set[str] | None:
+    """Hashes referenced by live and archived restore manifests.
+
+    Returns None when any manifest is unreadable, unparseable or has an unknown
+    shape: the caller must then treat every blob as referenced and delete nothing.
+    Archived snapshots keep their manifests under .solocode/archive/restore, so
+    they are scanned too.
+    """
+    referenced: set[str] = set()
+    for relative in (RESTORE_DIR, ARCHIVE_DIR / "restore"):
+        base = root_path / relative
+        if not base.exists():
+            continue
+        try:
+            manifests = list(base.rglob("manifest.json"))
+        except OSError:
+            return None
+        for manifest in manifests:
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+            entries = data.get("entries", []) if isinstance(data, dict) else None
+            if not isinstance(entries, list):
+                return None
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    return None
+                if entry.get("kind") != "file":
+                    continue
+                value = entry.get("value")
+                if not isinstance(value, str) or not _is_blob_name(value):
+                    return None
+                referenced.add(value)
+    return referenced
+
+
 def _write_bytes_atomically(target: Path, data: bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
@@ -173,6 +242,7 @@ def plan(
                 if entry.is_dir()
                 and not entry.is_symlink()
                 and entry.name not in PROTECTED_DIRS
+                and entry.name != BLOBS_DIR.name
             ),
             key=_mtime_key,
             reverse=True,
@@ -235,10 +305,21 @@ def plan(
                     }
                 )
 
+    blob_files = _blob_files(root_path)
+    referenced_blobs = _referenced_blobs(root_path)
+    if referenced_blobs is None:
+        # A manifest that cannot be read might name any blob: delete nothing.
+        orphan_blobs: list[Path] = []
+    else:
+        orphan_blobs = [p for p in blob_files if p.name not in referenced_blobs]
+    blob_total_bytes = sum(_file_bytes(p) for p in blob_files)
+    blob_orphan_bytes = sum(_file_bytes(p) for p in orphan_blobs)
+
     return {
         "restore": [p.relative_to(root_path).as_posix() for p in restore_move],
         "sessions": [p.relative_to(root_path).as_posix() for p in sessions_move],
         "usage": usage_entries,
+        "blobs": [p.relative_to(root_path).as_posix() for p in orphan_blobs],
         "counts": {
             "restore": {
                 "keep": len(restore_keep),
@@ -257,6 +338,12 @@ def plan(
                 "move": usage_move_lines_total,
                 "bytes": usage_total_bytes,
                 "move_bytes": usage_move_bytes,
+            },
+            "blobs": {
+                "keep": len(blob_files) - len(orphan_blobs),
+                "move": len(orphan_blobs),
+                "bytes": blob_total_bytes,
+                "move_bytes": blob_orphan_bytes,
             },
         },
     }
@@ -282,6 +369,21 @@ def _validate_plan(root_path: Path, retention_plan: dict[str, Any]) -> None:
             resolved = candidate.resolve()
             if resolved == archive_root or resolved.is_relative_to(archive_root):
                 raise ValueError(f"Refusing archive path in apply plan: {raw_path}")
+    blobs_root = (root_path / BLOBS_DIR).resolve()
+    blob_items = retention_plan.get("blobs", [])
+    if not isinstance(blob_items, list):
+        raise TypeError("plan['blobs'] must be a list")
+    for item in blob_items:
+        raw_path = item["path"] if isinstance(item, dict) else str(item)
+        if Path(raw_path).is_absolute():
+            raise ValueError(f"Refusing absolute path in plan: {raw_path}")
+        candidate = root_path / raw_path
+        _assert_not_protected(root_path, candidate, raw_path)
+        resolved = candidate.resolve()
+        if resolved == archive_root or resolved.is_relative_to(archive_root):
+            raise ValueError(f"Refusing archive path in apply plan: {raw_path}")
+        if not resolved.is_relative_to(blobs_root):
+            raise ValueError(f"Refusing path outside restore blobs: {raw_path}")
 
 
 def apply(
@@ -302,6 +404,7 @@ def apply(
     rotated_usage: list[str] = []
     archived_paths: list[str] = []
     deleted_paths: list[str] = []
+    deleted_blobs: list[str] = []
 
     for item in retention_plan.get("restore", []):
         rel_str = item["path"] if isinstance(item, dict) else str(item)
@@ -368,16 +471,33 @@ def apply(
         _write_bytes_atomically(src, b"".join(kept))
         rotated_usage.append(rel_str)
 
+    # Re-scan references now that restores may have moved into the archive: a
+    # blob is only deleted if no manifest still names it, and a manifest that
+    # cannot be read stops the whole blob sweep.
+    referenced_blobs = _referenced_blobs(root_path)
+    for item in retention_plan.get("blobs", []):
+        rel_str = item["path"] if isinstance(item, dict) else str(item)
+        src = root_path / rel_str
+        if not src.is_file() or src.is_symlink():
+            continue
+        if referenced_blobs is None or src.name in referenced_blobs:
+            continue
+        src.unlink()
+        deleted_paths.append(rel_str)
+        deleted_blobs.append(rel_str)
+
     return {
         "restore": moved_restore,
         "sessions": moved_sessions,
         "usage": rotated_usage,
+        "blobs": deleted_blobs,
         "archived": archived_paths,
         "deleted": deleted_paths,
         "counts": {
             "restore": len(moved_restore),
             "sessions": len(moved_sessions),
             "usage": len(rotated_usage),
+            "blobs": len(deleted_blobs),
         },
     }
 

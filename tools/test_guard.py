@@ -476,6 +476,127 @@ def test_main_allows_a_harmless_base64_payload(monkeypatch):
     assert guard.main() == 0
 
 
+def test_normalize_command_can_skip_unwrapping(monkeypatch):
+    calls: list[str] = []
+    real_unwrap = guard.unwrap_command_wrappers
+
+    def counting(command):
+        calls.append(command)
+        return real_unwrap(command)
+
+    monkeypatch.setattr(guard, "unwrap_command_wrappers", counting)
+
+    assert guard.normalize_command("sudo ls", already_unwrapped=True) == "ls"
+    assert calls == []
+    assert guard.normalize_command("sudo ls") == "ls"
+    assert calls
+
+
+def test_find_destructive_unwraps_once_and_scans_distinct_texts(monkeypatch):
+    unwrap_calls: list[str] = []
+    scan_calls: list[str] = []
+    real_unwrap = guard.unwrap_command_wrappers
+    real_mask = guard.mask_separator_quotes
+
+    def counting_unwrap(command):
+        unwrap_calls.append(command)
+        return real_unwrap(command)
+
+    def counting_mask(text):
+        scan_calls.append(text)
+        return real_mask(text)
+
+    monkeypatch.setattr(guard, "unwrap_command_wrappers", counting_unwrap)
+    monkeypatch.setattr(guard, "mask_separator_quotes", counting_mask)
+
+    assert guard.find_destructive("rm -rf /") is not None
+    assert len(unwrap_calls) == 1
+    assert scan_calls == ["rm -rf /"]
+
+    unwrap_calls.clear()
+    scan_calls.clear()
+    assert guard.find_destructive("sudo ls") is None
+    assert len(unwrap_calls) == 1
+    assert scan_calls == ["sudo ls", "ls"]
+
+    # Nested wrapper detection is unchanged.
+    assert guard.find_destructive('bash -c "bash -c \\"rm -rf /\\""') is not None
+
+
+class _SpyRegex:
+    def __init__(self, real):
+        self.real = real
+        self.calls = 0
+
+    def finditer(self, text):
+        self.calls += 1
+        return self.real.finditer(text)
+
+
+def test_executable_payloads_skips_work_when_keywords_are_absent(monkeypatch):
+    eval_spy = _SpyRegex(guard._EVAL_ARGUMENT)
+    pipe_spy = _SpyRegex(guard._PIPE_INTO_SHELL)
+    b64_calls: list[str] = []
+    real_decode = guard.decode_base64_payloads
+
+    def counting_decode(command):
+        b64_calls.append(command)
+        return real_decode(command)
+
+    monkeypatch.setattr(guard, "_EVAL_ARGUMENT", eval_spy)
+    monkeypatch.setattr(guard, "_PIPE_INTO_SHELL", pipe_spy)
+    monkeypatch.setattr(guard, "decode_base64_payloads", counting_decode)
+
+    assert guard.executable_payloads("ls -la") == []
+    assert eval_spy.calls == 0
+    assert pipe_spy.calls == 0
+    assert b64_calls == []
+
+    assert guard.executable_payloads("eval rm -rf /")
+    assert eval_spy.calls == 1
+    assert pipe_spy.calls == 0
+    assert b64_calls == []
+
+    assert guard.executable_payloads("echo 'rm -rf /' | bash")
+    assert pipe_spy.calls == 1
+    assert guard.executable_payloads("echo rm -rf / | bash")
+
+    payloads = guard.executable_payloads("echo cm0gLXJmIC90bXAveA== | base64 -d")
+    assert "rm -rf /tmp/x" in payloads
+    assert b64_calls
+
+    before = len(b64_calls)
+    guard.executable_payloads("openssl enc -d -base64 -in payload.b64")
+    assert len(b64_calls) == before + 1
+
+
+def test_find_secret_blanks_quoted_spans_lazily(monkeypatch):
+    calls: list[str] = []
+    real_blank = guard.blank_quoted_spans
+
+    def counting(text):
+        calls.append(text)
+        return real_blank(text)
+
+    monkeypatch.setattr(guard, "blank_quoted_spans", counting)
+    token = "Z" + "q" * 24
+
+    assert guard.find_secret(f"export API_KEY={token}") == "env_assignment_secret"
+    assert calls == []
+
+    assert guard.find_secret("echo hello") is None
+    assert calls == []
+
+    assert guard.find_secret('python -c "token = compute_token(payload)"') is None
+    assert len(calls) == 1
+
+    assert guard.find_secret(f'echo "API_KEY={token}"') is None
+    assert len(calls) == 2
+
+    assert guard.find_secret(f'curl -H "Authorization: Bearer {"a" * 30}"') is not None
+    assert len(calls) == 3
+
+
 def run_self_test():
     """Run basic validation tests."""
     print("Guard hook self-test...")

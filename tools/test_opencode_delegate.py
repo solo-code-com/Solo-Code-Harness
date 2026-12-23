@@ -1801,3 +1801,223 @@ def test_opencode_does_not_flag_an_untouched_dirty_control_file(
 
     assert opencode_delegate.main(_opencode_control_argv(repo)) == 0
     assert "control-path" not in capsys.readouterr().err
+
+
+def test_before_from_restore_normalises_entry_paths(tmp_path):
+    """Capture entries become target-relative keys; gaps fall back to None."""
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "src" / "keep.py").write_text("keep", encoding="utf-8")
+
+    snap = restore.capture(ws, ws / "src")
+    value = snap.entries[0].value
+
+    assert opencode_delegate._before_from_restore(snap, ws, ws / "src") == {
+        "keep.py": value
+    }
+    assert opencode_delegate._before_from_restore(snap, ws, ws) == {
+        "src/keep.py": value
+    }
+    assert opencode_delegate._before_from_restore(None, ws, ws / "src") is None
+    partial = SimpleNamespace(entries=snap.entries, partial=True)
+    assert opencode_delegate._before_from_restore(partial, ws, ws / "src") is None
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    assert opencode_delegate._before_from_restore(snap, ws, outside) is None
+
+
+def test_before_target_reuses_restore_capture_entries(monkeypatch, tmp_path):
+    """A successful capture answers before_target; the target is not snapshotted again."""
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "src" / "keep.py").write_text("keep", encoding="utf-8")
+    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
+    _reach_the_wrapper(monkeypatch, tmp_path)
+    monkeypatch.setattr(opencode_delegate, "_git_porcelain", lambda _root: "")
+    monkeypatch.setattr(opencode_delegate, "_porcelain_or_none", lambda _root: "")
+
+    calls: list[Path] = []
+    real_snapshot = opencode_delegate._snapshot
+
+    def counting_snapshot(root):
+        calls.append(Path(root))
+        return real_snapshot(root)
+
+    monkeypatch.setattr(opencode_delegate, "_snapshot", counting_snapshot)
+    monkeypatch.setattr(
+        opencode_delegate, "run_opencode_cli", lambda **_kw: _ok_result()
+    )
+
+    code = opencode_delegate.main(
+        ["do it", "--no-guardrail", "--directory", str(ws / "src")]
+    )
+
+    assert code == 0
+    assert ws / "src" not in calls
+    assert calls == [ws, ws]
+
+
+def test_before_reuses_restore_capture_when_directory_is_root(monkeypatch, tmp_path):
+    """With --directory at ROOT the full-repo baseline comes from the capture."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "keep.py").write_text("keep", encoding="utf-8")
+    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
+    _reach_the_wrapper(monkeypatch, tmp_path)
+    monkeypatch.setattr(opencode_delegate, "_git_porcelain", lambda _root: "")
+    monkeypatch.setattr(opencode_delegate, "_porcelain_or_none", lambda _root: "")
+
+    calls: list[Path] = []
+    real_snapshot = opencode_delegate._snapshot
+
+    def counting_snapshot(root):
+        calls.append(Path(root))
+        return real_snapshot(root)
+
+    monkeypatch.setattr(opencode_delegate, "_snapshot", counting_snapshot)
+    monkeypatch.setattr(
+        opencode_delegate, "run_opencode_cli", lambda **_kw: _ok_result()
+    )
+
+    code = opencode_delegate.main(
+        [
+            "do it",
+            "--no-guardrail",
+            "--cascade",
+            "off",
+            "--directory",
+            str(ws),
+        ]
+    )
+
+    assert code == 0
+    assert calls == [ws]
+
+
+def test_before_target_falls_back_when_capture_is_partial(monkeypatch, tmp_path):
+    """A partial capture cannot serve as a baseline, so the target is snapshotted."""
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "src" / "keep.py").write_text("keep", encoding="utf-8")
+    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
+    _reach_the_wrapper(monkeypatch, tmp_path)
+    monkeypatch.setattr(opencode_delegate, "_git_porcelain", lambda _root: "")
+    monkeypatch.setattr(opencode_delegate, "_porcelain_or_none", lambda _root: "")
+    partial_snap = SimpleNamespace(run_id="restore-test", partial=True, entries=[])
+    monkeypatch.setattr(restore, "capture", lambda *a, **k: partial_snap)
+
+    calls: list[Path] = []
+    real_snapshot = opencode_delegate._snapshot
+
+    def counting_snapshot(root):
+        calls.append(Path(root))
+        return real_snapshot(root)
+
+    monkeypatch.setattr(opencode_delegate, "_snapshot", counting_snapshot)
+    monkeypatch.setattr(
+        opencode_delegate, "run_opencode_cli", lambda **_kw: _ok_result()
+    )
+
+    code = opencode_delegate.main(
+        ["do it", "--no-guardrail", "--directory", str(ws / "src")]
+    )
+
+    assert code == 0
+    assert ws / "src" in calls
+
+
+def test_before_target_falls_back_without_snapshot_writes(monkeypatch, tmp_path):
+    """--no-snapshot-writes leaves the target snapshot as the only baseline."""
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "src" / "keep.py").write_text("keep", encoding="utf-8")
+    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
+    _reach_the_wrapper(monkeypatch, tmp_path)
+    monkeypatch.setattr(opencode_delegate, "_git_porcelain", lambda _root: "")
+    monkeypatch.setattr(opencode_delegate, "_porcelain_or_none", lambda _root: "")
+
+    calls: list[Path] = []
+    real_snapshot = opencode_delegate._snapshot
+
+    def counting_snapshot(root):
+        calls.append(Path(root))
+        return real_snapshot(root)
+
+    monkeypatch.setattr(opencode_delegate, "_snapshot", counting_snapshot)
+    monkeypatch.setattr(
+        opencode_delegate, "run_opencode_cli", lambda **_kw: _ok_result()
+    )
+
+    code = opencode_delegate.main(
+        [
+            "do it",
+            "--no-guardrail",
+            "--no-snapshot-writes",
+            "--directory",
+            str(ws / "src"),
+        ]
+    )
+
+    assert code == 0
+    assert ws / "src" in calls
+
+
+def test_post_run_receives_changed_paths_relative_to_the_target(monkeypatch, tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "src" / "keep.py").write_text("keep", encoding="utf-8")
+    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
+    _reach_the_wrapper(monkeypatch, tmp_path)
+
+    def fake_run(**_kwargs):
+        (ws / "src" / "new.py").write_text("x", encoding="utf-8")
+        (ws / "docs").mkdir(exist_ok=True)
+        (ws / "docs" / "escaped.md").write_text("x", encoding="utf-8")
+        return _ok_result()
+
+    monkeypatch.setattr(opencode_delegate, "run_opencode_cli", fake_run)
+    import post_run_checks
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        post_run_checks, "main", lambda argv=None: calls.append(argv) or 0
+    )
+
+    assert opencode_delegate.main(_scope_argv(ws)) == 0
+    assert len(calls) == 1
+    assert "--changed" in calls[0]
+    index = calls[0].index("--changed")
+    assert calls[0][index + 1 :] == ["new.py"]
+
+
+def test_post_run_omits_changed_paths_when_the_after_snapshot_is_unavailable(
+    monkeypatch, tmp_path
+):
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "src" / "keep.py").write_text("keep", encoding="utf-8")
+    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
+    _reach_the_wrapper(monkeypatch, tmp_path)
+
+    snapshots: list[Path] = []
+
+    def snapshot(_root):
+        snapshots.append(_root)
+        if len(snapshots) == 1:
+            return {"src/keep.py": "hash"}
+        return None
+
+    monkeypatch.setattr(opencode_delegate, "_snapshot", snapshot)
+    monkeypatch.setattr(
+        opencode_delegate, "run_opencode_cli", lambda **_kw: _ok_result()
+    )
+    import post_run_checks
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        post_run_checks, "main", lambda argv=None: calls.append(argv) or 0
+    )
+
+    assert opencode_delegate.main(_scope_argv(ws)) == 0
+    assert len(calls) == 1
+    assert "--changed" not in calls[0]

@@ -1161,6 +1161,93 @@ def test_secret_denial_outranks_executor_mode(tmp_path):
     assert "possible secret" in err
 
 
+def test_oversized_executor_payload_denies_before_content_scans(tmp_path, monkeypatch):
+    """The read-cap denial fires before find_secret/check_skill_risk read the payload."""
+    root = _exec_root(tmp_path, "on")
+    calls: list[str] = []
+    monkeypatch.setattr(
+        _GUARD_MODULE, "find_secret", lambda _text: calls.append("secret") or None
+    )
+    monkeypatch.setattr(
+        _GUARD_MODULE,
+        "check_skill_risk",
+        lambda *_args, **_kwargs: calls.append("risk") or None,
+    )
+    payload = {
+        "tool_name": "Write",
+        "tool_input": {
+            "file_path": "src/app.py",
+            "content": "x" * (_GUARD_MODULE.EXECUTOR_MODE_MAX_PAYLOAD + 10),
+        },
+    }
+    code, _out, err = _run_guard_detail(payload, project_dir=root)
+    assert code == 2
+    assert "read cap" in err
+    assert calls == []
+
+
+def test_normal_size_executor_payload_still_scans_content(tmp_path, monkeypatch):
+    root = _exec_root(tmp_path, "on")
+    calls: list[str] = []
+    monkeypatch.setattr(
+        _GUARD_MODULE, "find_secret", lambda _text: calls.append("secret") or None
+    )
+    monkeypatch.setattr(
+        _GUARD_MODULE,
+        "check_skill_risk",
+        lambda *_args, **_kwargs: calls.append("risk") or None,
+    )
+    payload = {
+        "tool_name": "Write",
+        "tool_input": {"file_path": "src/app.py", "content": "x"},
+    }
+    assert _run_guard(payload, project_dir=root) == 2
+    assert calls == ["secret", "risk"]
+
+
+def test_oversized_payload_still_prefers_protected_config_denial(tmp_path, monkeypatch):
+    root = _exec_root(tmp_path, "on")
+    calls: list[str] = []
+    monkeypatch.setattr(
+        _GUARD_MODULE, "find_secret", lambda _text: calls.append("secret") or None
+    )
+    payload = {
+        "tool_name": "Write",
+        "tool_input": {
+            "file_path": ".ruff.toml",
+            "content": "x" * (_GUARD_MODULE.EXECUTOR_MODE_MAX_PAYLOAD + 10),
+        },
+    }
+    code, _out, err = _run_guard_detail(payload, project_dir=root)
+    assert code == 2
+    assert "protected config file" in err
+    assert calls == []
+
+
+def test_oversized_payload_with_executor_off_is_scanned_not_capped(
+    tmp_path, monkeypatch
+):
+    root = _exec_root(tmp_path, "off")
+    calls: list[str] = []
+    monkeypatch.setattr(
+        _GUARD_MODULE, "find_secret", lambda _text: calls.append("secret") or None
+    )
+    monkeypatch.setattr(
+        _GUARD_MODULE,
+        "check_skill_risk",
+        lambda *_args, **_kwargs: calls.append("risk") or None,
+    )
+    payload = {
+        "tool_name": "Write",
+        "tool_input": {
+            "file_path": "src/app.py",
+            "content": "x" * (_GUARD_MODULE.EXECUTOR_MODE_MAX_PAYLOAD + 10),
+        },
+    }
+    assert _run_guard(payload, project_dir=root) == 0
+    assert calls == ["secret", "risk"]
+
+
 def test_executor_mode_denial_names_the_delegation_command(tmp_path):
     """The block is only useful if it tells the operator what to do instead."""
     root = _exec_root(tmp_path, "on")

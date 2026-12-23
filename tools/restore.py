@@ -10,6 +10,7 @@ not a cleanup."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import datetime
 import hashlib
@@ -20,6 +21,7 @@ import re
 import shutil
 import stat
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,6 +42,7 @@ class RestoreError(RuntimeError):
 
 
 RESTORE_DIR = Path(".solocode") / "restore"
+BLOBS_DIR = RESTORE_DIR / "blobs"
 DEFAULT_MAX_BYTES = 100 * 1024 * 1024
 # Each snapshot is a FULL copy of the tree: measured 10.8 MB and 1,077 files for this
 # repository, created every couple of minutes while a wrapper runs. 50 of them cost 542 MB,
@@ -48,6 +51,45 @@ DEFAULT_MAX_BYTES = 100 * 1024 * 1024
 # for an operator who wants a longer history.
 MAX_RESTORE_SNAPSHOTS = 10
 _RUN_ID_PATTERN = re.compile(r"^restore-\d{8}-\d{6}-[0-9a-f]{6}$")
+
+
+def _blob_path(root: Path, digest: str) -> Path:
+    """Location of the content-addressed blob for a sha256 hex digest."""
+    return root / BLOBS_DIR / digest[:2] / digest
+
+
+def _store_blob(root: Path, source: Path) -> str:
+    """Stream `source` into the content-addressed store in one read pass.
+
+    The chunk written to the temp file is the same chunk hashed, so a large file
+    is read once instead of once for the copy and once for the hash. The blob is
+    published with an atomic replace only when it is absent; an existing blob is
+    left untouched and the temp file is removed.
+    """
+    blobs_root = root / BLOBS_DIR
+    blobs_root.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    fd, tmp_name = tempfile.mkstemp(prefix=".blob-", suffix=".tmp", dir=str(blobs_root))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as out, source.open("rb") as src:
+            for chunk in iter(lambda: src.read(65536), b""):
+                digest.update(chunk)
+                out.write(chunk)
+            out.flush()
+        sha = digest.hexdigest()
+        blob_path = _blob_path(root, sha)
+        if blob_path.is_file():
+            tmp_path.unlink(missing_ok=True)
+            return sha
+        blob_path.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(tmp_path, blob_path)
+        return sha
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
 
 LAST_PARTIAL_NOTE: str | None = None
 LAST_STOPPED_PATH: str | None = None
@@ -146,7 +188,15 @@ def _enforce_retention(store_root: Path) -> int:
     removed = 0
     for entry in snapshots[:excess]:
         try:
-            shutil.rmtree(entry)
+            if (entry / "files").is_dir():
+                # A legacy snapshot carries one copied file per captured path, so
+                # it still needs a recursive delete.
+                shutil.rmtree(entry)
+            else:
+                # A manifest-only snapshot holds nothing but its manifest: two
+                # metadata calls instead of walking a thousand files.
+                (entry / "manifest.json").unlink(missing_ok=True)
+                entry.rmdir()
         except OSError:
             continue
         removed += 1
@@ -196,8 +246,8 @@ def capture(
         run_id = new_run_id()
 
     store = abs_root / RESTORE_DIR / run_id
-    files_dir = store / "files"
-    files_dir.mkdir(parents=True, exist_ok=True)
+    cache = workspace_snapshot.load_stat_cache(abs_root)
+    cache_changed = False
 
     entries: list[Entry] = []
     total_bytes = 0
@@ -254,19 +304,27 @@ def capture(
                     LAST_STOPPED_PATH = rel_str
                     LAST_PARTIAL_NOTE = f"Stopped at {rel_str}: adding {file_size} bytes would exceed max_bytes ({max_bytes})"
                     break
-                dest = files_dir / rel_item
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(item_path, dest)
-                try:  # noqa: SIM105
-                    shutil.copymode(item_path, dest)
-                except OSError:
-                    pass
+                cached = cache.get(rel_str)
+                digest = None
+                if (
+                    cached is not None
+                    and cached[0] == st.st_mtime_ns
+                    and cached[1] == file_size
+                    and _blob_path(abs_root, cached[2]).is_file()
+                ):
+                    # The source stat is unchanged and the blob is already stored:
+                    # no need to read the file again.
+                    digest = cached[2]
+                if digest is None:
+                    digest = _store_blob(abs_root, item_path)
+                    cache[rel_str] = (st.st_mtime_ns, file_size, digest)
+                    cache_changed = True
                 total_bytes += file_size
                 entries.append(
                     Entry(
                         path=rel_str,
                         kind="file",
-                        value=_sha256(item_path),
+                        value=digest,
                         size=file_size,
                         mode=f"{stat.S_IMODE(st.st_mode):o}",
                     )
@@ -280,6 +338,8 @@ def capture(
             f"nothing to capture under {directory}: it is empty, or it sits "
             "inside a path the workspace snapshot ignores"
         )
+    if cache_changed:
+        workspace_snapshot.save_stat_cache(abs_root, cache)
 
     snapshot = Snapshot(
         run_id=run_id,
@@ -300,6 +360,7 @@ def capture(
         "entries": [dataclasses.asdict(e) for e in snapshot.entries],
     }
 
+    store.mkdir(parents=True, exist_ok=True)
     manifest_file = store / "manifest.json"
     with manifest_file.open("w", encoding="utf-8") as handle:
         json.dump(manifest_data, handle, indent=2)
@@ -498,6 +559,7 @@ def apply(
         and (snapshot.root / RESTORE_DIR / snapshot.run_id / "files").is_dir()
     ):
         store_files = snapshot.root / RESTORE_DIR / snapshot.run_id / "files"
+    legacy_store = store_files.is_dir()
 
     planned = plan(root_path, snapshot)
     entries_by_path: dict[str, Entry] = {e.path: e for e in snapshot.entries}
@@ -526,9 +588,18 @@ def apply(
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
         if entry.kind == "file":
-            source = store_files / path_str
-            if not source.is_file():
-                raise FileNotFoundError(f"Restore store file missing: {source}")
+            if legacy_store:
+                source = store_files / path_str
+                if not source.is_file():
+                    raise FileNotFoundError(f"Restore store file missing: {source}")
+            else:
+                source = _blob_path(abs_root, entry.value)
+                if not source.is_file():
+                    fallback = _blob_path(snapshot.root.resolve(), entry.value)
+                    if fallback.is_file():
+                        source = fallback
+                    else:
+                        raise FileNotFoundError(f"Restore blob missing: {source}")
             if target.is_symlink() or target.is_file():
                 target.unlink(missing_ok=True)
             shutil.copyfile(source, target)
