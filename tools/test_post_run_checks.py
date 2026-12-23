@@ -27,13 +27,22 @@ def _git(root: Path, *args: str) -> None:
     )
 
 
+_TEMPLATE: Path | None = None
+
+
+@pytest.fixture(autouse=True)
+def _template(git_template_repo):
+    """Expose the session git template to _git_repo."""
+    global _TEMPLATE
+    _TEMPLATE = git_template_repo
+
+
 def _git_repo(tmp_path: Path) -> Path:
     """A real repository whose HEAD already holds `tests/test_existing.py`."""
+    if _TEMPLATE is None:
+        pytest.skip("git is not available")
     root = tmp_path / "repo"
-    root.mkdir()
-    _git(root, "init", "-q")
-    _git(root, "config", "user.email", "tests@example.com")
-    _git(root, "config", "user.name", "Post Run Checks Tests")
+    shutil.copytree(_TEMPLATE, root)
     (root / "tests").mkdir()
     (root / "tests" / "test_existing.py").write_text(
         "def test_ok():\n    assert True\n", encoding="utf-8"

@@ -36,6 +36,10 @@ import pytest  # noqa: E402
 
 from tools import context_pack, opencode_delegate  # noqa: E402
 from tools import test_opencode_delegate_testkit as delegate_tests  # noqa: E402
+from tools.test_opencode_delegate_testkit import (  # noqa: E402
+    _registry_into_tmp,  # noqa: F401
+    _win_sandbox_unless_a_test_forces_wsl,  # noqa: F401
+)
 
 PLUGIN = ".opencode/plugins/harness/handoff-reader.js"
 NODE = shutil.which("node")
@@ -137,6 +141,22 @@ def test_wrapper_handoff_consumes_the_pack(tmp_path, monkeypatch):
     _pack(ws)
     monkeypatch.setattr(opencode_delegate, "ROOT", ws)
     delegate_tests._reach_the_wrapper(monkeypatch, tmp_path)
+
+    modules: list[object] = []
+    try:
+        import post_run_checks as top_level
+
+        modules.append(top_level)
+    except ImportError:  # pragma: no cover - script-dir import path
+        pass
+    try:
+        from tools import post_run_checks as packaged
+
+        modules.append(packaged)
+    except ImportError:  # pragma: no cover - defensive
+        pass
+    for module in modules:
+        monkeypatch.setattr(module, "main", lambda _argv=None: 0, raising=False)
 
     prompts: list[str] = []
 

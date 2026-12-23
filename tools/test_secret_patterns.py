@@ -25,9 +25,13 @@ Usage:
 
 from __future__ import annotations
 
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -110,39 +114,191 @@ _EXECUTOR_OFF_ROOT = Path(tempfile.mkdtemp(prefix="secretpat-exec-off-"))
 (_EXECUTOR_OFF_ROOT / ".solocode" / "executor-mode").write_text("off", encoding="utf-8")
 
 
+def _load_guard_module():
+    """Load tools/guard_hook.py once by path (it is not an importable package)."""
+    spec = importlib.util.spec_from_file_location("guard_hook_under_test", GUARD)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_GUARD_MODULE = _load_guard_module()
+
+
+@contextlib.contextmanager
+def _scoped_project_dir(project_dir: Path):
+    """Set CLAUDE_PROJECT_DIR for one guard call, restoring it afterwards."""
+    previous = os.environ.get("CLAUDE_PROJECT_DIR")
+    os.environ["CLAUDE_PROJECT_DIR"] = str(project_dir)
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("CLAUDE_PROJECT_DIR", None)
+        else:
+            os.environ["CLAUDE_PROJECT_DIR"] = previous
+
+
 def _run_guard(payload: dict) -> int:
-    proc = subprocess.run(  # noqa: S603 — fixed argv, no shell
-        [sys.executable, str(GUARD)],
-        input=json.dumps(payload),
-        capture_output=True,
-        text=True,
-        env={**os.environ, "CLAUDE_PROJECT_DIR": str(_EXECUTOR_OFF_ROOT)},
-    )
-    return proc.returncode
+    """Run guard_hook.main() in-process, returning its exit code."""
+    out = io.StringIO()
+    err = io.StringIO()
+    previous_stdin = sys.stdin
+    with _scoped_project_dir(_EXECUTOR_OFF_ROOT):
+        sys.stdin = io.StringIO(json.dumps(payload))
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    code = _GUARD_MODULE.main()
+                except SystemExit as exc:
+                    code = int(exc.code) if exc.code is not None else 0
+        finally:
+            sys.stdin = previous_stdin
+    return code
 
 
-def _run_secret_scan_js_proc(
-    content: str, file_path: str = "app.py"
-) -> subprocess.CompletedProcess:
-    """Invoke the Kilo secret-scan hook on a code file by default.
+def _require_node() -> None:
+    if shutil.which("node") is None:
+        pytest.skip("node is not on PATH")
 
-    The default used to be config.yml, where every finding escalates to a block,
-    so the code-file path -- the one that only warned -- was never exercised.
-    """
-    payload = {
-        "tool_name": "Write",
-        "tool_input": {"file_path": file_path, "content": content},
+
+# Runs the real hook file per case inside this one process, following the
+# _DRIVER pattern in tools/test_adversarial_harness.py. Each case supplies its
+# own cwd and stdin, because a hook may resolve its project root via
+# process.cwd() and reads its payload from stdin.
+_DRIVER = r"""
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const hookPath = process.argv[1];
+const source = fs.readFileSync(hookPath, 'utf8');
+
+class HookExit extends Error {
+  constructor(code) {
+    super('hook-exit');
+    this.code = code;
+  }
+}
+
+function runCase(spec) {
+  let stdout = '';
+  let stderr = '';
+  let code = 0;
+  const handlers = {};
+  const sandbox = {
+    require: require,
+    __dirname: path.dirname(hookPath),
+    __filename: hookPath,
+    console: console,
+    process: {
+      cwd: function () { return spec.cwd; },
+      env: process.env,
+      stdout: { write: function (chunk) { stdout += chunk; return true; } },
+      stderr: { write: function (chunk) { stderr += chunk; return true; } },
+      exit: function (value) { throw new HookExit(value === undefined ? 0 : value); },
+      stdin: {
+        setEncoding: function () {},
+        resume: function () {},
+        on: function (event, callback) { handlers[event] = callback; }
+      }
     }
-    return subprocess.run(
-        ["node", str(SECRET_SCAN_JS)],
-        input=json.dumps(payload),
+  };
+  vm.createContext(sandbox);
+  try {
+    vm.runInContext(source, sandbox, { filename: hookPath });
+    if (handlers.data) handlers.data(spec.stdin);
+    if (handlers.end) handlers.end();
+  } catch (error) {
+    if (error instanceof HookExit) {
+      code = error.code;
+    } else {
+      code = 1;
+      stderr += String((error && error.stack) || error);
+    }
+  }
+  return { code: code, stdout: stdout, stderr: stderr };
+}
+
+let input = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', function (chunk) { input += chunk; });
+process.stdin.on('end', function () {
+  const cases = JSON.parse(input);
+  process.stdout.write(JSON.stringify(cases.map(runCase)));
+});
+process.stdin.resume();
+"""
+
+
+def _run_cases(cases: list[dict], hook: Path) -> list[dict]:
+    """Run every case through the real hook inside a single node process."""
+    _require_node()
+    proc = subprocess.run(
+        ["node", "-e", _DRIVER, str(hook)],
+        input=json.dumps(cases),
         capture_output=True,
         text=True,
+        check=False,
     )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
 
 
-def _run_secret_scan_js(content: str, file_path: str = "app.py") -> int:
-    return _run_secret_scan_js_proc(content, file_path).returncode
+# The default file_path is a code file, not config.yml, where every finding
+# escalates to a block: the code-file path is the one that only warns, so it
+# must be exercised too.
+_BASIC_AUTH_URL_LINE = 'url = "https://admin:s3cr3tpass@db.internal"'
+_POSTGRES_URI_LINE = 'url = "postgres://user:s3cr3t@db.internal:5432/app"'
+_JSON_CONFIG_SAMPLE_LINE = '{"api_key": "sk-ant-api03-AbCdEf1234567890AbCdEfGh"}'
+
+
+def _secret_scan_pairs() -> list[tuple[str, str]]:
+    """Every (content, file_path) payload the module's node assertions need."""
+    pairs: list[tuple[str, str]] = []
+    pairs.extend((line, "app.py") for _sample_id, line in MUST_DETECT)
+    pairs.extend((line, "app.py") for _sample_id, line in MUST_NOT_DETECT)
+    pairs.extend((MUST_DETECT[0][1], path) for path in CODE_EXTENSIONS)
+    pairs.extend((line, ".env") for _sample_id, line in CONFIG_SECRETS)
+    pairs.extend((line, "app.py") for _sample_id, line in HEURISTIC_IN_CODE)
+    pairs.extend((line, "app.py") for line in CODE_SHAPES)
+    pairs.extend((line, ".env") for line in ALLOWLISTED_VALUES)
+    pairs.extend((line, ".env") for line in RUNTIME_REFERENCES)
+    pairs.extend((line, path) for _sample_id, line, path in BENIGN_URLS)
+    pairs.extend((line, path) for _sample_id, line, path in FORMAT_LOOKALIKES)
+    pairs.append((_BASIC_AUTH_URL_LINE, "app.py"))
+    pairs.append((_POSTGRES_URI_LINE, "app.py"))
+    pairs.append(("AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE", "app.py"))
+    pairs.append((MUST_DETECT[0][1], "README.md"))
+    pairs.append((_JSON_CONFIG_SAMPLE_LINE, "config.json"))
+    return list(dict.fromkeys(pairs))
+
+
+@pytest.fixture(scope="module")
+def secret_scan_results() -> dict[tuple[str, str], dict]:
+    """Every secret-scan.js case, in ONE node process for the module."""
+    pairs = _secret_scan_pairs()
+    cases = [
+        {
+            "cwd": str(ROOT),
+            "stdin": json.dumps(
+                {
+                    "tool_name": "Write",
+                    "tool_input": {"file_path": file_path, "content": content},
+                }
+            ),
+        }
+        for content, file_path in pairs
+    ]
+    results = _run_cases(cases, SECRET_SCAN_JS)
+    return {
+        pair: {
+            "returncode": result["code"],
+            "stdout": result["stdout"],
+            "stderr": result["stderr"],
+        }
+        for pair, result in zip(pairs, results, strict=True)
+    }
 
 
 # ── 1. CI gate: .github/scripts/security_scan.py ─────────────────────────
@@ -188,15 +344,19 @@ def test_guard_allows_non_secret(sample_id, line):
 
 
 @pytest.mark.parametrize("sample_id,line", MUST_DETECT, ids=[s[0] for s in MUST_DETECT])
-def test_kilo_secret_scan_blocks(sample_id, line):
-    assert _run_secret_scan_js(line) == 2, f"secret-scan.js allowed {sample_id}"
+def test_kilo_secret_scan_blocks(sample_id, line, secret_scan_results):
+    assert secret_scan_results[(line, "app.py")]["returncode"] == 2, (
+        f"secret-scan.js allowed {sample_id}"
+    )
 
 
 @pytest.mark.parametrize(
     "sample_id,line", MUST_NOT_DETECT, ids=[s[0] for s in MUST_NOT_DETECT]
 )
-def test_kilo_secret_scan_allows(sample_id, line):
-    assert _run_secret_scan_js(line) == 0, f"secret-scan.js false-blocked {sample_id}"
+def test_kilo_secret_scan_allows(sample_id, line, secret_scan_results):
+    assert secret_scan_results[(line, "app.py")]["returncode"] == 0, (
+        f"secret-scan.js false-blocked {sample_id}"
+    )
 
 
 # A format pattern identifies a credential by shape, so it blocks in code.
@@ -205,8 +365,10 @@ CODE_EXTENSIONS = ["app.py", "src/index.ts", "src/App.tsx", "deploy.sh", "main.g
 
 
 @pytest.mark.parametrize("file_path", CODE_EXTENSIONS)
-def test_kilo_secret_scan_blocks_a_format_secret_in_code_files(file_path):
-    assert _run_secret_scan_js(MUST_DETECT[0][1], file_path) == 2, (
+def test_kilo_secret_scan_blocks_a_format_secret_in_code_files(
+    file_path, secret_scan_results
+):
+    assert secret_scan_results[(MUST_DETECT[0][1], file_path)]["returncode"] == 2, (
         f"{file_path} let a format-identifiable secret through as a warning"
     )
 
@@ -254,8 +416,12 @@ CONFIG_SECRETS = [
 @pytest.mark.parametrize(
     "sample_id,line", CONFIG_SECRETS, ids=[s[0] for s in CONFIG_SECRETS]
 )
-def test_kilo_secret_scan_blocks_heuristic_secrets_in_config(sample_id, line):
-    assert _run_secret_scan_js(line, ".env") == 2, f"hook allowed {sample_id}"
+def test_kilo_secret_scan_blocks_heuristic_secrets_in_config(
+    sample_id, line, secret_scan_results
+):
+    assert secret_scan_results[(line, ".env")]["returncode"] == 2, (
+        f"hook allowed {sample_id}"
+    )
 
 
 # The same finding is a WARNING in code: `password = current_password` is
@@ -275,12 +441,14 @@ HEURISTIC_IN_CODE = [
 @pytest.mark.parametrize(
     "sample_id,line", HEURISTIC_IN_CODE, ids=[s[0] for s in HEURISTIC_IN_CODE]
 )
-def test_kilo_secret_scan_warns_but_does_not_block_heuristics_in_code(sample_id, line):
-    proc = _run_secret_scan_js_proc(line, "app.py")
-    assert proc.returncode == 0, f"false block on {sample_id}"
+def test_kilo_secret_scan_warns_but_does_not_block_heuristics_in_code(
+    sample_id, line, secret_scan_results
+):
+    proc = secret_scan_results[(line, "app.py")]
+    assert proc["returncode"] == 0, f"false block on {sample_id}"
     # A warning proves the pattern fired; silence would mean the test passes for
     # the wrong reason.
-    assert "WARNING" in proc.stderr, f"{sample_id} did not even warn"
+    assert "WARNING" in proc["stderr"], f"{sample_id} did not even warn"
 
 
 # Ordinary code must never block, whatever the pattern tier.
@@ -294,8 +462,10 @@ CODE_SHAPES = [
 
 
 @pytest.mark.parametrize("line", CODE_SHAPES)
-def test_kilo_secret_scan_allows_ordinary_code(line):
-    assert _run_secret_scan_js(line) == 0, f"false block on {line}"
+def test_kilo_secret_scan_allows_ordinary_code(line, secret_scan_results):
+    assert secret_scan_results[(line, "app.py")]["returncode"] == 0, (
+        f"false block on {line}"
+    )
 
 
 # Values that DO match a keyword pattern and are waived by the allowlist, which
@@ -312,9 +482,13 @@ ALLOWLISTED_VALUES = [
 
 
 @pytest.mark.parametrize("line", ALLOWLISTED_VALUES)
-def test_kilo_secret_scan_allows_placeholder_values_in_config(line):
+def test_kilo_secret_scan_allows_placeholder_values_in_config(
+    line, secret_scan_results
+):
     """In a config file these would block unless the allowlist waived them."""
-    assert _run_secret_scan_js(line, ".env") == 0, f"false block on {line}"
+    assert secret_scan_results[(line, ".env")]["returncode"] == 0, (
+        f"false block on {line}"
+    )
 
 
 # Runtime references are excluded by the patterns themselves (`(?!\$)` and
@@ -328,8 +502,10 @@ RUNTIME_REFERENCES = [
 
 
 @pytest.mark.parametrize("line", RUNTIME_REFERENCES)
-def test_kilo_secret_scan_ignores_runtime_references(line):
-    assert _run_secret_scan_js(line, ".env") == 0, f"false block on {line}"
+def test_kilo_secret_scan_ignores_runtime_references(line, secret_scan_results):
+    assert secret_scan_results[(line, ".env")]["returncode"] == 0, (
+        f"false block on {line}"
+    )
 
 
 # Promoting .vue/.html/.js/.ts to scanning turned a benign-URL false positive
@@ -353,8 +529,12 @@ BENIGN_URLS = [
 @pytest.mark.parametrize(
     "sample_id,line,file_path", BENIGN_URLS, ids=[s[0] for s in BENIGN_URLS]
 )
-def test_kilo_secret_scan_does_not_block_benign_urls(sample_id, line, file_path):
-    assert _run_secret_scan_js(line, file_path) == 0, f"false block on {sample_id}"
+def test_kilo_secret_scan_does_not_block_benign_urls(
+    sample_id, line, file_path, secret_scan_results
+):
+    assert secret_scan_results[(line, file_path)]["returncode"] == 0, (
+        f"false block on {sample_id}"
+    )
 
 
 # A format pattern must still identify a credential by SHAPE. These lines are
@@ -394,46 +574,55 @@ FORMAT_LOOKALIKES = [
     FORMAT_LOOKALIKES,
     ids=[s[0] for s in FORMAT_LOOKALIKES],
 )
-def test_kilo_secret_scan_does_not_block_format_lookalikes(sample_id, line, file_path):
-    assert _run_secret_scan_js(line, file_path) == 0, f"false block on {sample_id}"
-
-
-def test_basic_auth_still_matches_a_real_credential_url():
-    assert _run_secret_scan_js('url = "https://admin:s3cr3tpass@db.internal"') == 2
-
-
-def test_postgres_uri_still_matches_a_real_credential_url():
-    assert (
-        _run_secret_scan_js('url = "postgres://user:s3cr3t@db.internal:5432/app"') == 2
+def test_kilo_secret_scan_does_not_block_format_lookalikes(
+    sample_id, line, file_path, secret_scan_results
+):
+    assert secret_scan_results[(line, file_path)]["returncode"] == 0, (
+        f"false block on {sample_id}"
     )
 
 
-def test_kilo_secret_scan_still_blocks_the_aws_documented_example():
+def test_basic_auth_still_matches_a_real_credential_url(secret_scan_results):
+    assert secret_scan_results[(_BASIC_AUTH_URL_LINE, "app.py")]["returncode"] == 2
+
+
+def test_postgres_uri_still_matches_a_real_credential_url(secret_scan_results):
+    assert secret_scan_results[(_POSTGRES_URI_LINE, "app.py")]["returncode"] == 2
+
+
+def test_kilo_secret_scan_still_blocks_the_aws_documented_example(secret_scan_results):
     """`AKIAIOSFODNN7EXAMPLE` is in the must-detect corpus; a format pattern is
     never waived by the allowlist."""
-    assert _run_secret_scan_js("AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE") == 2
+    assert (
+        secret_scan_results[("AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE", "app.py")][
+            "returncode"
+        ]
+        == 2
+    )
 
 
-def test_kilo_secret_scan_warns_but_does_not_block_in_prose():
+def test_kilo_secret_scan_warns_but_does_not_block_in_prose(secret_scan_results):
     """Docs quote keys. A README edit must not be blocked over an example."""
-    proc = _run_secret_scan_js_proc(MUST_DETECT[0][1], "README.md")
-    assert proc.returncode == 0
-    assert "WARNING" in proc.stderr
+    proc = secret_scan_results[(MUST_DETECT[0][1], "README.md")]
+    assert proc["returncode"] == 0
+    assert "WARNING" in proc["stderr"]
 
 
-def test_kilo_secret_scan_blocks_a_json_config_secret_value():
+def test_kilo_secret_scan_blocks_a_json_config_secret_value(secret_scan_results):
     """`"api_key": "..."` is missed by all three scanners when the value has no
     recognisable prefix (a known gap), so this pins the half that works: a
     format-identifiable key inside a .json config."""
-    line = '{"api_key": "sk-ant-api03-AbCdEf1234567890AbCdEfGh"}'
-    assert _run_secret_scan_js(line, "config.json") == 2
+    assert (
+        secret_scan_results[(_JSON_CONFIG_SAMPLE_LINE, "config.json")]["returncode"]
+        == 2
+    )
 
 
 # ── 4. Cross-scanner parity invariant ────────────────────────────────────
 
 
 @pytest.mark.parametrize("sample_id,line", MUST_DETECT, ids=[s[0] for s in MUST_DETECT])
-def test_all_three_scanners_agree(sample_id, line):
+def test_all_three_scanners_agree(sample_id, line, secret_scan_results):
     """The drift that caused this file: a format covered by one detector and
     missed by another. Pin agreement, not just individual coverage."""
     verdicts = {
@@ -445,7 +634,7 @@ def test_all_three_scanners_agree(sample_id, line):
             }
         )
         == 2,
-        "secret-scan.js": _run_secret_scan_js(line) == 2,
+        "secret-scan.js": secret_scan_results[(line, "app.py")]["returncode"] == 2,
     }
     missed = [name for name, caught in verdicts.items() if not caught]
     assert not missed, f"{sample_id} caught by some scanners but missed by: {missed}"
@@ -611,3 +800,52 @@ def test_inline_allow_marker_skips_unsafe_but_never_secrets(tmp_path):
     assert any("SECRET" in finding.message for finding in findings), (
         "the marker excused a secret"
     )
+
+
+# ── Real CLI smoke tests ──────────────────────────────────────────────────
+# In-process calls cover the decisions; these spawns lock the real stdin,
+# environment and exit-code contract a host relies on.
+
+
+def _run_guard_cli(payload: dict) -> int:
+    """Run tools/guard_hook.py as a real process to lock the CLI contract."""
+    proc = subprocess.run(  # noqa: S603 — fixed argv, no shell
+        [sys.executable, str(GUARD)],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        env={**os.environ, "CLAUDE_PROJECT_DIR": str(_EXECUTOR_OFF_ROOT)},
+    )
+    return proc.returncode
+
+
+def test_guard_cli_smoke_blocks_a_secret_write():
+    payload = {
+        "tool_name": "Write",
+        "tool_input": {"file_path": "config.py", "content": MUST_DETECT[0][1]},
+    }
+    assert _run_guard_cli(payload) == 2
+
+
+def test_guard_cli_smoke_allows_a_benign_write():
+    payload = {
+        "tool_name": "Write",
+        "tool_input": {"file_path": "notes.md", "content": MUST_NOT_DETECT[0][1]},
+    }
+    assert _run_guard_cli(payload) == 0
+
+
+def test_secret_scan_js_cli_smoke():
+    """One real node spawn locks the secret-scan.js stdin/exit-code contract."""
+    _require_node()
+    payload = {
+        "tool_name": "Write",
+        "tool_input": {"file_path": "config.py", "content": MUST_DETECT[0][1]},
+    }
+    proc = subprocess.run(  # noqa: S603 — fixed argv, no shell
+        ["node", str(SECRET_SCAN_JS)],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 2

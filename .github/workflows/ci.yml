@@ -29,6 +29,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
 
       - name: Install dependencies
         run: |
@@ -73,7 +75,7 @@ jobs:
           # The log goes outside the checkout: tools/post_run_checks.py and
           # test_security_scan_rules.py scan the tree, so a fixture secret echoed into a
           # root-level log fails both of them.
-          python -m pytest tools/ -v --tb=short > "$RUNNER_TEMP/pytest.log" 2>&1
+          python -m pytest tools/ -v --tb=short -n auto --dist loadfile > "$RUNNER_TEMP/pytest.log" 2>&1
           rc=$?
           grep -E "^(FAILED|ERROR)" "$RUNNER_TEMP/pytest.log" | head -40 | while IFS= read -r line; do
             echo "::error::$line"
@@ -93,6 +95,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
 
       - name: Install dependencies
         run: |

@@ -12,6 +12,7 @@ Usage:
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -131,85 +132,33 @@ def test_guardrail_carries_the_evidence_boundary():
 
 # --- WSL sandbox contract ---------------------------------------------------
 # The fence lives in tools/wsl_sandbox.sh. Its static contract runs everywhere;
-# the live checks run only where WSL answers, probed once at import time.
+# the live checks probe WSL lazily, once per module, only when they run.
 
 PROBE_WINDOWS_PATH = Path("C:/Users/Public/wsl_sandbox_probe.txt")
 
 
-def _wsl_launcher() -> str | None:
-    """The WSL launcher whose `true` exits 0 within 60s, or None when absent."""
+@pytest.fixture(scope="module")
+def wsl_context():
+    """Probe WSL once: the launcher, whether the script is mounted, and uid."""
+    script = shlex.quote(model_api._wsl_path(TOOLS / "wsl_sandbox.sh"))
     for name in ("wsl.exe", "wsl"):
         try:
             probe = subprocess.run(
-                [name, "-e", "true"],
+                [name, "-e", "sh", "-c", f"test -f {script} && id -u"],
                 capture_output=True,
+                text=True,
                 timeout=60,
                 check=False,
             )
         except (OSError, subprocess.SubprocessError):
             continue
         if probe.returncode == 0:
-            return name
-    return None
-
-
-_WSL = _wsl_launcher()
-
-
-def _wsl_ready() -> bool:
-    """True only when WSL answered at import time and this checkout is mounted in WSL."""
-    if _WSL is None:
-        return False
-    script = model_api._wsl_path(TOOLS / "wsl_sandbox.sh")
-    try:
-        probe = subprocess.run(
-            [_WSL, "-e", "test", "-f", script],
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
-        return probe.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-_WSL_IS_ROOT: bool | None = None
-
-
-def _wsl_is_root() -> bool:
-    """True when WSL launches as root by default.
-
-    Cached for the session: the probe is a subprocess, and under a full-suite
-    load it once exceeded its own timeout. The old fallback answered "not
-    root" on that failure, which flipped the sandbox assertion below to the
-    opposite scenario and failed five tests that pass on their own. An unknown
-    answer now skips instead of asserting the wrong branch.
-    """
-    global _WSL_IS_ROOT
-    if _WSL_IS_ROOT is not None:
-        return _WSL_IS_ROOT
-    if not _WSL:
-        _WSL_IS_ROOT = False
-        return False
-    for _attempt in range(2):
-        try:
-            p = subprocess.run(
-                [_WSL, "-e", "id", "-u"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            _WSL_IS_ROOT = p.stdout.strip() == "0"
-            return _WSL_IS_ROOT
-        except (OSError, subprocess.SubprocessError):
-            continue
-    pytest.skip(
-        "cannot determine whether WSL runs as root, so the sandbox scenario is unknown"
-    )
-
-
-_WSL_READY = _wsl_ready()
+            return {
+                "launcher": name,
+                "ready": True,
+                "root": probe.stdout.strip() == "0",
+            }
+    return {"launcher": None, "ready": False, "root": None}
 
 
 def _sandbox_argv(*command: str) -> list[str]:
@@ -234,12 +183,66 @@ def test_wsl_sandbox_script_is_fail_closed():
     assert "warn: workspace bind failed" not in script
 
 
-@pytest.mark.skipif(not _WSL or not _WSL_READY, reason="WSL is not available")
-def test_wsl_sandbox_refuses_to_run_without_unshare():
+@pytest.fixture(scope="module")
+def wsl_sandbox_probes(wsl_context):
+    """Run all four unshare probes in ONE sandboxed WSL command."""
+    if not wsl_context["ready"]:
+        pytest.skip("WSL is not available")
+    script = "\n".join(
+        [
+            "printf 'outside='",
+            (
+                "touch /mnt/c/Users/Public/wsl_sandbox_probe.txt 2>/dev/null"
+                " && echo ESCAPED || echo blocked"
+            ),
+            "printf 'home='",
+            (
+                'touch "$HOME/wsl_sandbox_probe.txt" 2>/dev/null'
+                " && echo ESCAPED || echo blocked"
+            ),
+            "printf 'tmp='",
+            "findmnt -no FSTYPE /tmp 2>/dev/null || echo unknown",
+            "printf 'interop='",
+            "command -v cmd.exe >/dev/null 2>&1 && echo INTEROP || echo interop_hidden",
+        ]
+    )
+    try:
+        proc = subprocess.run(
+            [
+                wsl_context["launcher"],
+                "-e",
+                "unshare",
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "--pid",
+                "--fork",
+                "--",
+                *_sandbox_argv("sh", "-c", script),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+        results: dict[str, str] = {}
+        for line in proc.stdout.splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                results[key.strip()] = value.strip()
+        yield results
+    finally:
+        if PROBE_WINDOWS_PATH.exists():
+            PROBE_WINDOWS_PATH.unlink()
+
+
+def test_wsl_sandbox_refuses_to_run_without_unshare(wsl_context):
     """Every mount fails outside the userns, so the script must refuse with a hint."""
-    user_args = ["-u", "nobody"] if _wsl_is_root() else []
+    if not wsl_context["ready"]:
+        pytest.skip("WSL is not available")
+    user_args = ["-u", "nobody"] if wsl_context["root"] else []
     proc = subprocess.run(
-        [_WSL, *user_args, "-e", *_sandbox_argv("true")],
+        [wsl_context["launcher"], *user_args, "-e", *_sandbox_argv("true")],
         capture_output=True,
         text=True,
         timeout=300,
@@ -250,133 +253,30 @@ def test_wsl_sandbox_refuses_to_run_without_unshare():
     assert "unshare" in proc.stderr.lower()
 
 
-@pytest.mark.skipif(not _WSL or not _WSL_READY, reason="WSL is not available")
-def test_wsl_sandbox_blocks_a_write_outside_the_workspace():
+def test_wsl_sandbox_blocks_a_write_outside_the_workspace(wsl_sandbox_probes):
     """Inside the fence /mnt/c is a tmpfs, so a write to C: cannot land."""
-    probe = (
-        "touch /mnt/c/Users/Public/wsl_sandbox_probe.txt 2>/dev/null"
-        " && echo ESCAPED || echo blocked"
-    )
-    try:
-        proc = subprocess.run(
-            [
-                _WSL,
-                "-e",
-                "unshare",
-                "--user",
-                "--map-root-user",
-                "--mount",
-                "--pid",
-                "--fork",
-                "--",
-                *_sandbox_argv("sh", "-c", probe),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=300,
-            check=False,
-        )
-
-        assert "blocked" in proc.stdout
-        assert "ESCAPED" not in proc.stdout
-    finally:
-        if PROBE_WINDOWS_PATH.exists():
-            PROBE_WINDOWS_PATH.unlink()
+    outside = wsl_sandbox_probes.get("outside", "")
+    assert "blocked" in outside
+    assert "ESCAPED" not in outside
 
 
-@pytest.mark.skipif(not _WSL or not _WSL_READY, reason="WSL is not available")
-def test_wsl_sandbox_blocks_a_write_to_home():
+def test_wsl_sandbox_blocks_a_write_to_home(wsl_sandbox_probes):
     """Inside the fence /home is read-only, so the profile cannot be touched."""
-    probe = (
-        'touch "$HOME/wsl_sandbox_probe.txt" 2>/dev/null'
-        " && echo ESCAPED || echo blocked"
-    )
-    try:
-        proc = subprocess.run(
-            [
-                _WSL,
-                "-e",
-                "unshare",
-                "--user",
-                "--map-root-user",
-                "--mount",
-                "--pid",
-                "--fork",
-                "--",
-                *_sandbox_argv("sh", "-c", probe),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=300,
-            check=False,
-        )
-
-        assert "blocked" in proc.stdout
-        assert "ESCAPED" not in proc.stdout
-    finally:
-        if PROBE_WINDOWS_PATH.exists():
-            PROBE_WINDOWS_PATH.unlink()
+    home = wsl_sandbox_probes.get("home", "")
+    assert "blocked" in home
+    assert "ESCAPED" not in home
 
 
-@pytest.mark.skipif(not _WSL or not _WSL_READY, reason="WSL is not available")
-def test_wsl_sandbox_tmp_is_private():
+def test_wsl_sandbox_tmp_is_private(wsl_sandbox_probes):
     """The fence's private tmpfs must back the temporary directory."""
-    probe = "findmnt -no FSTYPE /tmp 2>/dev/null || echo unknown"
-    try:
-        proc = subprocess.run(
-            [
-                _WSL,
-                "-e",
-                "unshare",
-                "--user",
-                "--map-root-user",
-                "--mount",
-                "--pid",
-                "--fork",
-                "--",
-                *_sandbox_argv("sh", "-c", probe),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=300,
-            check=False,
-        )
-
-        assert proc.stdout.strip() == "tmpfs"
-    finally:
-        if PROBE_WINDOWS_PATH.exists():
-            PROBE_WINDOWS_PATH.unlink()
+    assert wsl_sandbox_probes.get("tmp", "") == "tmpfs"
 
 
-@pytest.mark.skipif(not _WSL or not _WSL_READY, reason="WSL is not available")
-def test_wsl_sandbox_hides_windows_interop():
+def test_wsl_sandbox_hides_windows_interop(wsl_sandbox_probes):
     """With /mnt/c overlaid, the Windows interop binaries are unreachable."""
-    probe = "command -v cmd.exe >/dev/null 2>&1 && echo INTEROP || echo interop_hidden"
-    try:
-        proc = subprocess.run(
-            [
-                _WSL,
-                "-e",
-                "unshare",
-                "--user",
-                "--map-root-user",
-                "--mount",
-                "--pid",
-                "--fork",
-                "--",
-                *_sandbox_argv("sh", "-c", probe),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=300,
-            check=False,
-        )
-
-        assert "interop_hidden" in proc.stdout
-        assert "INTEROP" not in proc.stdout
-    finally:
-        if PROBE_WINDOWS_PATH.exists():
-            PROBE_WINDOWS_PATH.unlink()
+    interop = wsl_sandbox_probes.get("interop", "")
+    assert "interop_hidden" in interop
+    assert "INTEROP" not in interop
 
 
 # --- truncated tool output --------------------------------------------------

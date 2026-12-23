@@ -68,6 +68,37 @@ def _win_sandbox_unless_a_test_forces_wsl(monkeypatch):
     )
 
 
+@pytest.fixture(autouse=True)
+def _stub_post_run_checks(request, monkeypatch):
+    """Keep tests from running the real post-run checks.
+
+    A test that specializes in post_run_checks opts out by requesting the
+    ``real_post_run_checks`` fixture.
+    """
+    if "real_post_run_checks" in request.fixturenames:
+        return
+    modules: list[object] = []
+    try:
+        import post_run_checks as top_level
+
+        modules.append(top_level)
+    except ImportError:  # pragma: no cover - script-dir import path
+        pass
+    try:
+        from tools import post_run_checks as packaged
+
+        modules.append(packaged)
+    except ImportError:  # pragma: no cover - defensive
+        pass
+    for module in modules:
+        monkeypatch.setattr(module, "main", lambda _argv=None: 0, raising=False)
+
+
+@pytest.fixture
+def real_post_run_checks():
+    """Opt out of _stub_post_run_checks for tests that exercise the checker."""
+
+
 class _FakeProc:
     """A complete subprocess.Popen stand-in.
 

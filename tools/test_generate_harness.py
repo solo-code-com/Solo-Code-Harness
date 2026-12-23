@@ -897,7 +897,7 @@ def test_the_conftest_leaves_a_normal_run_untouched_without_the_env_var(monkeypa
 
 
 def test_the_conftest_hook_ignores_an_xdist_worker(tmp_path, monkeypatch):
-    """Only the xdist controller writes counts, never a worker."""
+    """Only the xdist controller and gw0 write counts, never gw1+."""
     import importlib.util
 
     conftest_path = Path(__file__).resolve().parent / "conftest.py"
@@ -908,15 +908,100 @@ def test_the_conftest_hook_ignores_an_xdist_worker(tmp_path, monkeypatch):
     monkeypatch.setenv("HARNESS_TEST_COUNTS_OUT", str(out))
 
     class _Session:
-        config = type("_Config", (), {"workerinput": {}})()
+        config = type("_Config", (), {"workerinput": {"workerid": "gw1"}})()
 
         @property
         def items(self):
-            raise AssertionError("a worker must return before reading items")
+            raise AssertionError("a gw1 worker must return before reading items")
 
     module.pytest_collection_finish(_Session())
 
     assert not out.exists()
+
+
+def test_the_conftest_hook_writes_counts_from_the_gw0_worker(tmp_path, monkeypatch):
+    """Under xdist gw0 collects the whole suite and is the worker that writes counts."""
+    import importlib.util
+
+    conftest_path = Path(__file__).resolve().parent / "conftest.py"
+    spec = importlib.util.spec_from_file_location("tools_conftest", conftest_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    out = tmp_path / "counts.json"
+    monkeypatch.setenv("HARNESS_TEST_COUNTS_OUT", str(out))
+
+    class _Item:
+        def __init__(self, nodeid):
+            self.nodeid = nodeid
+
+    class _Session:
+        config = type("_Config", (), {"workerinput": {"workerid": "gw0"}})()
+        items = [
+            _Item("tools/test_a.py::test_one"),
+            _Item("tools/test_b.py::test_two"),
+        ]
+
+    module.pytest_collection_finish(_Session())
+
+    assert json.loads(out.read_text(encoding="utf-8")) == {
+        "tools/test_a.py": 1,
+        "tools/test_b.py": 1,
+    }
+
+
+def test_the_conftest_hook_writes_counts_for_the_controller_without_workerinput(
+    tmp_path, monkeypatch
+):
+    """Without xdist there is no workerinput, and the controller still writes counts."""
+    import importlib.util
+
+    conftest_path = Path(__file__).resolve().parent / "conftest.py"
+    spec = importlib.util.spec_from_file_location("tools_conftest", conftest_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    out = tmp_path / "counts.json"
+    monkeypatch.setenv("HARNESS_TEST_COUNTS_OUT", str(out))
+
+    class _Item:
+        def __init__(self, nodeid):
+            self.nodeid = nodeid
+
+    class _Session:
+        config = type("_Config", (), {})()
+        items = [_Item("tools/test_a.py::test_one")]
+
+    module.pytest_collection_finish(_Session())
+
+    assert json.loads(out.read_text(encoding="utf-8")) == {"tools/test_a.py": 1}
+
+
+def test_the_conftest_sessionstart_skips_materialise_for_a_worker(
+    tmp_path, monkeypatch
+):
+    """Workers must not regenerate the mirrors concurrently; the controller does it once."""
+    import importlib.util
+
+    conftest_path = Path(__file__).resolve().parent / "conftest.py"
+    spec = importlib.util.spec_from_file_location("tools_conftest", conftest_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    calls: list[int] = []
+    monkeypatch.setattr(module, "_materialise", lambda: calls.append(1) or 0)
+    monkeypatch.setattr(sys, "argv", ["pytest", "tools/"])
+
+    class _WorkerSession:
+        config = type("_Config", (), {"workerinput": {"workerid": "gw1"}})()
+
+    module.pytest_sessionstart(_WorkerSession())
+
+    assert calls == []
+
+    class _ControllerSession:
+        config = type("_Config", (), {})()
+
+    module.pytest_sessionstart(_ControllerSession())
+
+    assert calls == [1]
 
 
 def test_ensure_refuses_a_root_that_is_not_this_checkout(tmp_path, monkeypatch):

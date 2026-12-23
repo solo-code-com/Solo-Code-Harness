@@ -32,6 +32,7 @@ from test_opencode_delegate_testkit import (  # noqa: E402
     _ok_result,
     _reach_the_wrapper,
     _registry_into_tmp,  # noqa: F401
+    _stub_post_run_checks,  # noqa: F401
     _win_sandbox_unless_a_test_forces_wsl,  # noqa: F401
     no_real_kilo_arm,  # noqa: F401
 )
@@ -185,6 +186,7 @@ def test_wsl_ready_gives_up_after_two_probes(monkeypatch):
 def test_sandbox_auto_resolves_to_win_when_wsl_absent(monkeypatch, tmp_path):
     seen: dict = {}
     _reach_the_wrapper(monkeypatch, tmp_path)
+    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path)
     monkeypatch.setattr(opencode_delegate, "_wsl_ready", lambda: False)
 
     def fake_run(**kwargs):
@@ -193,7 +195,10 @@ def test_sandbox_auto_resolves_to_win_when_wsl_absent(monkeypatch, tmp_path):
 
     monkeypatch.setattr(opencode_delegate, "run_opencode_cli", fake_run)
 
-    assert opencode_delegate.main(["x", "--no-guardrail"]) == 0
+    assert (
+        opencode_delegate.main(["x", "--no-guardrail", "--directory", str(tmp_path)])
+        == 0
+    )
     assert seen["sandbox"] == "win"
 
 
@@ -203,6 +208,7 @@ def test_sandbox_auto_resolves_to_win_when_wsl_absent(monkeypatch, tmp_path):
 def test_sandbox_auto_resolves_to_wsl_when_ready(monkeypatch, tmp_path):
     seen: dict = {}
     _reach_the_wrapper(monkeypatch, tmp_path)
+    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path)
     monkeypatch.setattr(opencode_delegate, "_wsl_ready", lambda: True)
     monkeypatch.setattr(
         opencode_delegate,
@@ -219,7 +225,10 @@ def test_sandbox_auto_resolves_to_wsl_when_ready(monkeypatch, tmp_path):
 
     monkeypatch.setattr(opencode_delegate, "run_opencode_cli", fake_run)
 
-    assert opencode_delegate.main(["x", "--no-guardrail"]) == 0
+    assert (
+        opencode_delegate.main(["x", "--no-guardrail", "--directory", str(tmp_path)])
+        == 0
+    )
     assert seen["sandbox"] == "wsl"
     assert seen["model"] == opencode_delegate.WSL_DEFAULT_MODEL
 
@@ -232,6 +241,7 @@ def test_sandbox_auto_resolves_to_win_on_posix(monkeypatch, tmp_path):
         )
     seen: dict = {}
     _reach_the_wrapper(monkeypatch, tmp_path)
+    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path)
     monkeypatch.setattr(opencode_delegate, "_wsl_ready", lambda: True)
     monkeypatch.setattr(
         opencode_delegate, "resolve_model", lambda **kw: opencode_delegate.DEFAULT_MODEL
@@ -242,14 +252,25 @@ def test_sandbox_auto_resolves_to_win_on_posix(monkeypatch, tmp_path):
         return _ok_result()
 
     monkeypatch.setattr(opencode_delegate, "run_opencode_cli", fake_run)
-    assert opencode_delegate.main(["x", "--no-guardrail"]) == 0
+    assert (
+        opencode_delegate.main(["x", "--no-guardrail", "--directory", str(tmp_path)])
+        == 0
+    )
     assert seen["sandbox"] == "win"
 
 
-def test_sandbox_wsl_refuses_the_orchestrator_agent(capsys):
+def test_sandbox_wsl_refuses_the_orchestrator_agent(tmp_path, capsys):
     assert (
         opencode_delegate.main(
-            ["--sandbox", "wsl", "--agent", "solocode-orchestrator", "x"]
+            [
+                "--sandbox",
+                "wsl",
+                "--agent",
+                "solocode-orchestrator",
+                "--directory",
+                str(tmp_path),
+                "x",
+            ]
         )
         == 2
     )
@@ -271,6 +292,7 @@ def _reach_the_wsl_wrapper(monkeypatch, tmp_path):
 def test_wsl_substitutes_the_default_model(monkeypatch, tmp_path):
     seen: dict = {}
     _reach_the_wsl_wrapper(monkeypatch, tmp_path)
+    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path)
     monkeypatch.setattr(
         opencode_delegate, "resolve_model", lambda **kw: opencode_delegate.DEFAULT_MODEL
     )
@@ -281,7 +303,12 @@ def test_wsl_substitutes_the_default_model(monkeypatch, tmp_path):
 
     monkeypatch.setattr(opencode_delegate, "run_opencode_cli", fake_run)
 
-    assert opencode_delegate.main(["--sandbox", "wsl", "x", "--no-guardrail"]) == 0
+    assert (
+        opencode_delegate.main(
+            ["--sandbox", "wsl", "x", "--no-guardrail", "--directory", str(tmp_path)]
+        )
+        == 0
+    )
     assert seen["model"] == opencode_delegate.WSL_DEFAULT_MODEL
     assert seen["sandbox"] == "wsl"
 
@@ -289,6 +316,7 @@ def test_wsl_substitutes_the_default_model(monkeypatch, tmp_path):
 def test_wsl_keeps_an_explicit_model(monkeypatch, tmp_path):
     seen: dict = {}
     _reach_the_wsl_wrapper(monkeypatch, tmp_path)
+    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path)
     # resolve_model is stubbed repo-wide by the helper; this stub keeps `--model`.
     monkeypatch.setattr(opencode_delegate, "resolve_model", lambda **kw: kw["model"])
 
@@ -299,7 +327,12 @@ def test_wsl_keeps_an_explicit_model(monkeypatch, tmp_path):
     monkeypatch.setattr(opencode_delegate, "run_opencode_cli", fake_run)
 
     argv = ["--sandbox", "wsl", "--model", "deepseek/deepseek-flash"]
-    assert opencode_delegate.main([*argv, "x", "--no-guardrail"]) == 0
+    assert (
+        opencode_delegate.main(
+            [*argv, "x", "--no-guardrail", "--directory", str(tmp_path)]
+        )
+        == 0
+    )
     assert seen["model"] == "deepseek/deepseek-flash"
 
 
@@ -432,10 +465,14 @@ def test_run_wsl_builds_the_fence_and_passes_keys_through_env(monkeypatch):
     assert result["text"] == "PONG"
 
 
-def test_main_wsl_returns_1_when_the_linux_cli_is_absent(monkeypatch):
+def test_main_wsl_returns_1_when_the_linux_cli_is_absent(monkeypatch, tmp_path):
+    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path)
     monkeypatch.setattr(opencode_delegate, "resolve_wsl_binary", lambda _explicit: None)
 
-    assert opencode_delegate.main(["--sandbox", "wsl", "x"]) == 1
+    assert (
+        opencode_delegate.main(["--sandbox", "wsl", "x", "--directory", str(tmp_path)])
+        == 1
+    )
 
 
 def _wsl_available() -> bool:

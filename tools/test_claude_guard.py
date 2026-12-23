@@ -2,8 +2,10 @@
 """
 Claude Guard Hook Tests
 =======================
-Runs tools/guard_hook.py as a subprocess with JSON payloads on stdin and
-asserts the block/allow decision (exit code 2 = block, 0 = allow).
+Runs tools/guard_hook.py in-process with JSON payloads on stdin and asserts
+the block/allow decision (exit code 2 = block, 0 = allow). A few real CLI
+smoke tests still spawn the hook to lock the stdin/exit-code contract, and all
+gate-guard.js cases share one node driver process per module.
 
 Usage:
     python -m pytest tools/test_claude_guard.py -v
@@ -12,10 +14,13 @@ Usage:
 from __future__ import annotations
 
 import base64
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -43,20 +48,55 @@ _EXECUTOR_OFF_ROOT = Path(tempfile.mkdtemp(prefix="guard-exec-off-"))
 )
 
 
+def _load_guard_module():
+    """Load tools/guard_hook.py once by path (it is not an importable package)."""
+    spec = importlib.util.spec_from_file_location("guard_hook_under_test", GUARD)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_GUARD_MODULE = _load_guard_module()
+
+
+@contextlib.contextmanager
+def _scoped_project_dir(project_dir: Path):
+    """Set CLAUDE_PROJECT_DIR for one guard call, restoring it afterwards."""
+    previous = os.environ.get("CLAUDE_PROJECT_DIR")
+    os.environ["CLAUDE_PROJECT_DIR"] = str(project_dir)
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("CLAUDE_PROJECT_DIR", None)
+        else:
+            os.environ["CLAUDE_PROJECT_DIR"] = previous
+
+
+def _run_guard_detail(
+    payload: dict, *, project_dir: Path | None = None
+) -> tuple[int, str, str]:
+    """Run guard_hook.main() in-process, returning (code, stdout, stderr)."""
+    out = io.StringIO()
+    err = io.StringIO()
+    previous_stdin = sys.stdin
+    with _scoped_project_dir(project_dir or _EXECUTOR_OFF_ROOT):
+        sys.stdin = io.StringIO(json.dumps(payload))
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    code = _GUARD_MODULE.main()
+                except SystemExit as exc:
+                    code = int(exc.code) if exc.code is not None else 0
+        finally:
+            sys.stdin = previous_stdin
+    return code, out.getvalue(), err.getvalue()
+
+
 def _run_guard(payload: dict, *, project_dir: Path | None = None) -> int:
-    """Invoke the guard hook, returning its exit code."""
-    env = {
-        **os.environ,
-        "CLAUDE_PROJECT_DIR": str(project_dir or _EXECUTOR_OFF_ROOT),
-    }
-    proc = subprocess.run(
-        [sys.executable, str(GUARD)],
-        input=json.dumps(payload),
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    return proc.returncode
+    """Invoke guard_hook.main() in-process, returning its exit code."""
+    return _run_guard_detail(payload, project_dir=project_dir)[0]
 
 
 # ── Destructive commands (should BLOCK, exit 2) ──────────────────────────
@@ -551,16 +591,91 @@ PARITY_CORPUS: list[tuple[str, bool]] = [
 ]
 
 
-def _run_gate_guard_js(command: str) -> int:
-    """Invoke the Kilo guard hook the way the host does; exit 2 means blocked."""
-    payload = {"tool_name": "Bash", "tool_input": {"command": command}}
-    proc = subprocess.run(  # noqa: S603 — fixed argv, no shell
-        ["node", str(GATE_GUARD_JS)],
-        input=json.dumps(payload),
+def _require_node() -> None:
+    if shutil.which("node") is None:
+        pytest.skip("node is not on PATH")
+
+
+# Runs the real hook file per case inside this one process, following the
+# _DRIVER pattern in tools/test_adversarial_harness.py. Each case supplies its
+# own cwd and stdin, because a hook may resolve its project root via
+# process.cwd() and reads its payload from stdin.
+_DRIVER = r"""
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const hookPath = process.argv[1];
+const source = fs.readFileSync(hookPath, 'utf8');
+
+class HookExit extends Error {
+  constructor(code) {
+    super('hook-exit');
+    this.code = code;
+  }
+}
+
+function runCase(spec) {
+  let stdout = '';
+  let stderr = '';
+  let code = 0;
+  const handlers = {};
+  const sandbox = {
+    require: require,
+    __dirname: path.dirname(hookPath),
+    __filename: hookPath,
+    console: console,
+    process: {
+      cwd: function () { return spec.cwd; },
+      env: process.env,
+      stdout: { write: function (chunk) { stdout += chunk; return true; } },
+      stderr: { write: function (chunk) { stderr += chunk; return true; } },
+      exit: function (value) { throw new HookExit(value === undefined ? 0 : value); },
+      stdin: {
+        setEncoding: function () {},
+        resume: function () {},
+        on: function (event, callback) { handlers[event] = callback; }
+      }
+    }
+  };
+  vm.createContext(sandbox);
+  try {
+    vm.runInContext(source, sandbox, { filename: hookPath });
+    if (handlers.data) handlers.data(spec.stdin);
+    if (handlers.end) handlers.end();
+  } catch (error) {
+    if (error instanceof HookExit) {
+      code = error.code;
+    } else {
+      code = 1;
+      stderr += String((error && error.stack) || error);
+    }
+  }
+  return { code: code, stdout: stdout, stderr: stderr };
+}
+
+let input = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', function (chunk) { input += chunk; });
+process.stdin.on('end', function () {
+  const cases = JSON.parse(input);
+  process.stdout.write(JSON.stringify(cases.map(runCase)));
+});
+process.stdin.resume();
+"""
+
+
+def _run_cases(cases: list[dict], hook: Path) -> list[dict]:
+    """Run every case through the real hook inside a single node process."""
+    _require_node()
+    proc = subprocess.run(
+        ["node", "-e", _DRIVER, str(hook)],
+        input=json.dumps(cases),
         capture_output=True,
         text=True,
+        check=False,
     )
-    return proc.returncode
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
 
 
 @pytest.mark.parametrize(
@@ -568,11 +683,11 @@ def _run_gate_guard_js(command: str) -> int:
     PARITY_CORPUS,
     ids=[f"{'blk' if b else 'alw'}-{c}" for c, b in PARITY_CORPUS],
 )
-def test_guard_engines_agree(command, expected_blocked):
+def test_guard_engines_agree(command, expected_blocked, gate_guard_results):
     python_blocked = (
         _run_guard({"tool_name": "Bash", "tool_input": {"command": command}}) == 2
     )
-    js_blocked = _run_gate_guard_js(command) == 2
+    js_blocked = gate_guard_results[command]["code"] == 2
     assert js_blocked == python_blocked, (
         f"engine divergence on {command!r}: "
         f"guard.py={'block' if python_blocked else 'allow'} "
@@ -585,7 +700,7 @@ def test_guard_engines_agree(command, expected_blocked):
 
 
 @pytest.mark.parametrize("command", SECRET_COMMAND_CASES)
-def test_secret_in_command_blocks_both_engines(command):
+def test_secret_in_command_blocks_both_engines(command, gate_guard_results):
     """Claude already blocked these; Kilo must too.
 
     RED before gate-guard.js grew SECRET_PATTERNS (guard.py=2, gate-guard.js=0),
@@ -595,18 +710,18 @@ def test_secret_in_command_blocks_both_engines(command):
     assert _run_guard({"tool_name": "Bash", "tool_input": {"command": command}}) == 2, (
         f"guard.py (Claude) allowed a secret-shaped command: {command!r}"
     )
-    assert _run_gate_guard_js(command) == 2, (
+    assert gate_guard_results[command]["code"] == 2, (
         f"gate-guard.js (Kilo) allowed a secret-shaped command: {command!r}"
     )
 
 
 @pytest.mark.parametrize("command", SECRET_PLACEHOLDER_CASES)
-def test_secret_placeholder_in_command_allows_both_engines(command):
+def test_secret_placeholder_in_command_allows_both_engines(command, gate_guard_results):
     """The twins: naming a masked key is data, not a literal secret."""
     assert _run_guard({"tool_name": "Bash", "tool_input": {"command": command}}) == 0, (
         f"guard.py (Claude) over-blocked a placeholder search: {command!r}"
     )
-    assert _run_gate_guard_js(command) == 0, (
+    assert gate_guard_results[command]["code"] == 0, (
         f"gate-guard.js (Kilo) over-blocked a placeholder search: {command!r}"
     )
 
@@ -636,12 +751,14 @@ OVER_BLOCKED_COMMANDS = [
 
 
 @pytest.mark.parametrize("command", OVER_BLOCKED_COMMANDS)
-def test_ordinary_command_allowed_by_both_engines(command):
+def test_ordinary_command_allowed_by_both_engines(command, gate_guard_results):
     """A guard that refuses a plain debug one-liner gets switched off."""
     assert _run_guard({"tool_name": "Bash", "tool_input": {"command": command}}) == 0, (
         f"guard.py over-blocked {command!r}"
     )
-    assert _run_gate_guard_js(command) == 0, f"gate-guard.js over-blocked {command!r}"
+    assert gate_guard_results[command]["code"] == 0, (
+        f"gate-guard.js over-blocked {command!r}"
+    )
 
 
 # The tightening must not lose the shape it was meant to catch: a real
@@ -660,9 +777,34 @@ STILL_BLOCKED_AFTER_TIGHTENING = [
 
 
 @pytest.mark.parametrize("command", STILL_BLOCKED_AFTER_TIGHTENING)
-def test_real_credential_still_blocked_by_both_engines(command):
+def test_real_credential_still_blocked_by_both_engines(command, gate_guard_results):
     assert _run_guard({"tool_name": "Bash", "tool_input": {"command": command}}) == 2
-    assert _run_gate_guard_js(command) == 2
+    assert gate_guard_results[command]["code"] == 2
+
+
+def _gate_guard_commands() -> list[str]:
+    """Unique command list every node-backed assertion in this module needs."""
+    commands = [command for command, _blocked in PARITY_CORPUS]
+    commands.extend(OVER_BLOCKED_COMMANDS)
+    commands.extend(STILL_BLOCKED_AFTER_TIGHTENING)
+    return list(dict.fromkeys(commands))
+
+
+@pytest.fixture(scope="module")
+def gate_guard_results() -> dict[str, dict]:
+    """Every gate-guard.js case, in ONE node process for the module."""
+    commands = _gate_guard_commands()
+    cases = [
+        {
+            "cwd": str(ROOT),
+            "stdin": json.dumps(
+                {"tool_name": "Bash", "tool_input": {"command": command}}
+            ),
+        }
+        for command in commands
+    ]
+    results = _run_cases(cases, GATE_GUARD_JS)
+    return dict(zip(commands, results, strict=True))
 
 
 # ── Unquoted secrets (should BLOCK, exit 2) ──────────────────────────────
@@ -992,60 +1134,45 @@ def test_executor_mode_exemption_is_not_a_substring_hole(tmp_path):
 def test_protected_config_denial_outranks_executor_mode(tmp_path):
     """Both would block; the security message must be the one shown."""
     root = _exec_root(tmp_path, "on")
-    proc = subprocess.run(  # noqa: S603 — fixed argv, no shell
-        [sys.executable, str(GUARD)],
-        input=json.dumps(
-            {
-                "tool_name": "Write",
-                "tool_input": {"file_path": ".ruff.toml", "content": "x"},
-            }
-        ),
-        capture_output=True,
-        text=True,
-        env={**os.environ, "CLAUDE_PROJECT_DIR": str(root)},
+    code, _out, err = _run_guard_detail(
+        {
+            "tool_name": "Write",
+            "tool_input": {"file_path": ".ruff.toml", "content": "x"},
+        },
+        project_dir=root,
     )
-    assert proc.returncode == 2
-    assert "protected config file" in proc.stderr
+    assert code == 2
+    assert "protected config file" in err
 
 
 def test_secret_denial_outranks_executor_mode(tmp_path):
     root = _exec_root(tmp_path, "on")
-    proc = subprocess.run(  # noqa: S603 — fixed argv, no shell
-        [sys.executable, str(GUARD)],
-        input=json.dumps(
-            {
-                "tool_name": "Write",
-                "tool_input": {
-                    "file_path": "cfg.py",
-                    "content": 'K = "AKIAIOSFODNN7EXAMPLE"',
-                },
-            }
-        ),
-        capture_output=True,
-        text=True,
-        env={**os.environ, "CLAUDE_PROJECT_DIR": str(root)},
+    code, _out, err = _run_guard_detail(
+        {
+            "tool_name": "Write",
+            "tool_input": {
+                "file_path": "cfg.py",
+                "content": 'K = "AKIAIOSFODNN7EXAMPLE"',
+            },
+        },
+        project_dir=root,
     )
-    assert proc.returncode == 2
-    assert "possible secret" in proc.stderr
+    assert code == 2
+    assert "possible secret" in err
 
 
 def test_executor_mode_denial_names_the_delegation_command(tmp_path):
     """The block is only useful if it tells the operator what to do instead."""
     root = _exec_root(tmp_path, "on")
-    proc = subprocess.run(  # noqa: S603 — fixed argv, no shell
-        [sys.executable, str(GUARD)],
-        input=json.dumps(
-            {
-                "tool_name": "Edit",
-                "tool_input": {"file_path": "src/app.py", "new_string": "x"},
-            }
-        ),
-        capture_output=True,
-        text=True,
-        env={**os.environ, "CLAUDE_PROJECT_DIR": str(root)},
+    _code, _out, err = _run_guard_detail(
+        {
+            "tool_name": "Edit",
+            "tool_input": {"file_path": "src/app.py", "new_string": "x"},
+        },
+        project_dir=root,
     )
-    assert "opencode_delegate.py" in proc.stderr
-    assert ".solocode/executor-mode" in proc.stderr
+    assert "opencode_delegate.py" in err
+    assert ".solocode/executor-mode" in err
 
 
 # ── Base64-obfuscated payloads ───────────────────────────────────────────
@@ -1108,3 +1235,55 @@ def test_python_c_still_allowed_after_base64_detection():
     """`python -c` is exempt by design; only text that really decodes is read."""
     command = 'python -c "import os; print(os.getcwd())"'
     assert _run_guard({"tool_name": "Bash", "tool_input": {"command": command}}) == 0
+
+
+# ── Real CLI smoke tests ──────────────────────────────────────────────────
+# In-process calls cover the decisions; these spawns lock the real stdin,
+# environment and exit-code contract a host relies on.
+
+
+def _run_guard_cli(payload: dict, *, project_dir: Path | None = None) -> int:
+    """Run tools/guard_hook.py as a real process to lock the CLI contract."""
+    proc = subprocess.run(  # noqa: S603 — fixed argv, no shell
+        [sys.executable, str(GUARD)],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "CLAUDE_PROJECT_DIR": str(project_dir or _EXECUTOR_OFF_ROOT),
+        },
+    )
+    return proc.returncode
+
+
+def test_cli_smoke_allows_a_safe_command():
+    payload = {"tool_name": "Bash", "tool_input": {"command": "ls -la"}}
+    assert _run_guard_cli(payload) == 0
+
+
+def test_cli_smoke_blocks_a_destructive_command():
+    payload = {"tool_name": "Bash", "tool_input": {"command": "rm -rf /"}}
+    assert _run_guard_cli(payload) == 2
+
+
+def test_cli_smoke_blocks_executor_mode_write(tmp_path):
+    root = _exec_root(tmp_path, "on")
+    payload = {
+        "tool_name": "Edit",
+        "tool_input": {"file_path": "src/app.py", "new_string": "x"},
+    }
+    assert _run_guard_cli(payload, project_dir=root) == 2
+
+
+def test_gate_guard_js_cli_smoke():
+    """One real node spawn locks the gate-guard.js stdin/exit-code contract."""
+    _require_node()
+    payload = {"tool_name": "Bash", "tool_input": {"command": "rm -rf /"}}
+    proc = subprocess.run(  # noqa: S603 — fixed argv, no shell
+        ["node", str(GATE_GUARD_JS)],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 2

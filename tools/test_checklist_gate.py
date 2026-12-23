@@ -1063,3 +1063,82 @@ def test_run_check_batch_reraises_after_every_task_ran(capsys) -> None:
     assert sorted(ran) == ["exploding", "survivor"]
     assert getattr(module._THREAD_LOG, "lines", None) is None
     assert "survivor line" in capsys.readouterr().out
+
+
+def test_pytest_parallel_args_uses_xdist_when_available(monkeypatch) -> None:
+    module = _load_checklist()
+    monkeypatch.setattr(
+        module.importlib.util,
+        "find_spec",
+        lambda name: object() if name == "xdist" else None,
+    )
+
+    assert module._pytest_parallel_args() == ["-n", "auto", "--dist", "loadfile"]
+
+
+def test_pytest_parallel_args_is_empty_without_xdist(monkeypatch) -> None:
+    module = _load_checklist()
+    monkeypatch.setattr(module.importlib.util, "find_spec", lambda name: None)
+
+    assert module._pytest_parallel_args() == []
+
+
+def _direct_pytest_command(module, tmp_path, monkeypatch) -> list[str]:
+    """Run main() far enough to capture the direct Pytest run_check command."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "test_x.py").write_text("", encoding="utf-8")
+    seen: list[list[str]] = []
+
+    def fake_run_check(name, command, timeout=120, required=True):
+        if name == "Pytest":
+            seen.append(command)
+        return {
+            "name": name,
+            "passed": True,
+            "output": "",
+            "stderr": "",
+            "skipped": False,
+        }
+
+    monkeypatch.setattr(module, "ensure_mirrors", lambda path: None)
+    monkeypatch.setattr(module, "run_check_batch", lambda tasks, sequential=False: [])
+    monkeypatch.setattr(module, "run_check", fake_run_check)
+    monkeypatch.setattr(module, "coverage_ratchet_check", lambda *a, **k: None)
+    monkeypatch.setattr(module, "runtime_contract_check", lambda path: None)
+    monkeypatch.setattr(module, "print_summary", lambda results: True)
+    monkeypatch.setattr(sys, "argv", ["checklist.py", str(tmp_path)])
+    with pytest.raises(SystemExit):
+        module.main()
+    assert len(seen) == 1
+    return seen[0]
+
+
+def test_the_direct_pytest_command_receives_the_flags_when_xdist_is_available(
+    tmp_path, monkeypatch
+) -> None:
+    """A project the ratchet does not cover runs pytest with xdist when it is installed."""
+    module = _load_checklist()
+    monkeypatch.setattr(
+        module.importlib.util,
+        "find_spec",
+        lambda name: object() if name == "xdist" else None,
+    )
+
+    command = _direct_pytest_command(module, tmp_path, monkeypatch)
+
+    assert command[:4] == [sys.executable, "-m", "pytest", str(tmp_path / "tools")]
+    assert command[-4:] == ["-n", "auto", "--dist", "loadfile"]
+
+
+def test_the_direct_pytest_command_omits_the_flags_without_xdist(
+    tmp_path, monkeypatch
+) -> None:
+    module = _load_checklist()
+    monkeypatch.setattr(module.importlib.util, "find_spec", lambda name: None)
+
+    command = _direct_pytest_command(module, tmp_path, monkeypatch)
+
+    assert command[:4] == [sys.executable, "-m", "pytest", str(tmp_path / "tools")]
+    assert "-n" not in command
+    assert "--dist" not in command

@@ -15,6 +15,7 @@ Priority:
 import argparse
 import ast
 import contextlib
+import importlib.util
 import json
 import os
 import subprocess
@@ -266,6 +267,13 @@ def runtime_contract_check(project_path: Path) -> dict | None:
             "skipped": True,
         }
     return result
+
+
+def _pytest_parallel_args() -> list[str]:
+    """Run pytest under xdist when it is installed, otherwise stay sequential."""
+    if importlib.util.find_spec("xdist") is None:
+        return []
+    return ["-n", "auto", "--dist", "loadfile"]
 
 
 def pytest_covered_by_ratchet(project_path: Path, fast: bool) -> bool:
@@ -875,7 +883,13 @@ def main():
         results.append(
             run_check(
                 "Pytest",
-                [sys.executable, "-m", "pytest", str(tools_dir)],
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    str(tools_dir),
+                    *_pytest_parallel_args(),
+                ],
                 timeout=1200,
             )
         )

@@ -6,6 +6,9 @@
 # Resolve Python: try python3, then python, then py (Windows launcher)
 PY := $(shell command -v python3 2>/dev/null || command -v python 2>/dev/null || echo py)
 
+# Parallel pytest only when the optional dev dependency pytest-xdist is installed.
+PYTEST_XDIST := $(shell $(PY) -c "import importlib.util; print('-n auto --dist loadfile' if importlib.util.find_spec('xdist') else '')" 2>/dev/null)
+
 .PHONY: help setup generate validate garden lint-budget stdlib-only text-hygiene bypass-claims prose lint-pin test test-integration portfolio retention eval check check-fast security-scan gitleaks
 
 help:
@@ -69,7 +72,7 @@ lint-pin:
 	$(PY) -m pre_commit run ruff --all-files
 
 test:
-	$(PY) -m pytest tools/ -v
+	$(PY) -m pytest tools/ -v $(PYTEST_XDIST)
 
 test-integration:
 	$(PY) tools/test_integration.py
@@ -108,7 +111,7 @@ check:
 	$(PY) tools/garden.py || exit 1
 	@echo ""
 	@echo "=== Harness Tests (auto-discovers all tools/test_*.py) ==="
-	$(PY) -m pytest tools/ -q || exit 1
+	$(PY) -m pytest tools/ -q $(PYTEST_XDIST) || exit 1
 	@echo ""
 	@echo "=== Security Scan ==="
 	$(PY) .github/scripts/security_scan.py . || exit 1

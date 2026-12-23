@@ -1853,3 +1853,104 @@ def test_collect_test_counts_falls_back_when_the_cache_does_not_cover_the_reques
     }
     assert len(collect_calls) == 1
     assert "tools/test_a.py" in collect_calls[0]
+
+
+def test_pytest_parallel_args_uses_xdist_when_available(monkeypatch):
+    """With xdist installed, pytest runs one loadfile group per file."""
+    monkeypatch.setattr(
+        coverage_gate.importlib.util,
+        "find_spec",
+        lambda name: object() if name == "xdist" else None,
+    )
+
+    assert coverage_gate._pytest_parallel_args() == ["-n", "auto", "--dist", "loadfile"]
+
+
+def test_pytest_parallel_args_is_empty_without_xdist(monkeypatch):
+    """Without xdist the pytest command stays sequential."""
+    monkeypatch.setattr(coverage_gate.importlib.util, "find_spec", lambda name: None)
+
+    assert coverage_gate._pytest_parallel_args() == []
+
+
+def test_run_coverage_argv_includes_parallel_flags_when_xdist_is_available(
+    tmp_path, monkeypatch
+):
+    seen = {}
+
+    class _Proc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        seen["argv"] = cmd
+        (tmp_path / "coverage.json").write_text('{"files": {}}', encoding="utf-8")
+        return _Proc()
+
+    monkeypatch.setattr(
+        coverage_gate.importlib.util,
+        "find_spec",
+        lambda name: object() if name == "xdist" else None,
+    )
+    monkeypatch.setattr(coverage_gate.subprocess, "run", fake_run)
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(coverage_gate, "COVERAGE_FILE", tmp_path / ".coverage")
+
+    coverage_gate.run_coverage()
+
+    assert "-n" in seen["argv"]
+    assert "auto" in seen["argv"]
+    assert "--dist" in seen["argv"]
+    assert "loadfile" in seen["argv"]
+
+
+def test_run_coverage_argv_omits_parallel_flags_without_xdist(tmp_path, monkeypatch):
+    seen = {}
+
+    class _Proc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        seen["argv"] = cmd
+        (tmp_path / "coverage.json").write_text('{"files": {}}', encoding="utf-8")
+        return _Proc()
+
+    monkeypatch.setattr(coverage_gate.importlib.util, "find_spec", lambda name: None)
+    monkeypatch.setattr(coverage_gate.subprocess, "run", fake_run)
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(coverage_gate, "COVERAGE_FILE", tmp_path / ".coverage")
+
+    coverage_gate.run_coverage()
+
+    assert "-n" not in seen["argv"]
+    assert "--dist" not in seen["argv"]
+
+
+def test_run_coverage_cleanup_removes_xdist_shards(tmp_path, monkeypatch):
+    """xdist leaves one `.coverage.*` shard per worker; the finally block clears them."""
+
+    class _Proc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        (tmp_path / "coverage.json").write_text('{"files": {}}', encoding="utf-8")
+        return _Proc()
+
+    shard_one = tmp_path / ".coverage.host.1001"
+    shard_two = tmp_path / ".coverage.host.1002"
+    shard_one.write_text("", encoding="utf-8")
+    shard_two.write_text("", encoding="utf-8")
+    monkeypatch.setattr(coverage_gate.subprocess, "run", fake_run)
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(coverage_gate, "COVERAGE_FILE", tmp_path / ".coverage")
+
+    coverage_gate.run_coverage()
+
+    assert not shard_one.exists()
+    assert not shard_two.exists()
+    assert not (tmp_path / "coverage.json").exists()

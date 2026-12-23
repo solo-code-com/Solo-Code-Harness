@@ -22,6 +22,8 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 from functools import cache
 from pathlib import Path
@@ -53,8 +55,10 @@ def _materialise(root: Path = ROOT) -> int:
     return generate_harness.ensure_mirrors_if_stale(root)
 
 
-def pytest_sessionstart(session) -> None:  # noqa: ARG001 - pytest's hook signature
+def pytest_sessionstart(session) -> None:
     """Repair the mirrors once per session, before the first test runs."""
+    if hasattr(session.config, "workerinput"):
+        return
     if _collect_only(sys.argv):
         return
     _materialise()
@@ -66,18 +70,64 @@ def pytest_collection_finish(session) -> None:
     run_coverage() sets HARNESS_TEST_COUNTS_OUT to a temp file so its single
     coverage run also yields the counts a second `--collect-only` run used to
     produce. An unset variable keeps a normal pytest run untouched, and an xdist
-    worker returns early because the controller aggregates the collection.
+    worker returns early because the controller aggregates the collection: under
+    xdist the controller does not run this hook, gw0 collects the whole suite and
+    writes the counts, and gw1+ return early.
     """
     out = os.environ.get("HARNESS_TEST_COUNTS_OUT")
     if not out:
         return
-    if hasattr(session.config, "workerinput"):
+    workerinput = getattr(session.config, "workerinput", None)
+    if workerinput is not None and workerinput.get("workerid") != "gw0":
         return
     counts: dict[str, int] = {}
     for item in session.items:
         path = item.nodeid.split("::", 1)[0].replace("\\", "/")
         counts[path] = counts.get(path, 0) + 1
     Path(out).write_text(json.dumps(counts), encoding="utf-8")
+
+
+#: Tracked baseline files in the session git template, keyed by repo-relative
+#: path. Tests that copy the template rely on these paths being committed on
+#: HEAD and present in the index, with no `test_*.py` file among them.
+GIT_TEMPLATE_BASELINE = {
+    "tools/base.py": "one\n",
+    "tools/extra.py": "alpha\n",
+}
+
+
+def _template_git(root: Path, *args: str) -> None:
+    subprocess.run(  # noqa: S603 - fixed argv, no shell
+        ["git", *args],  # noqa: S607 - git resolved from PATH on purpose
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.fixture(scope="session")
+def git_template_repo(tmp_path_factory) -> Path | None:
+    """One minimal git repository per test session.
+
+    Built once instead of running init/config/add/commit per test; tests copy
+    the directory and rely on the committed layout in GIT_TEMPLATE_BASELINE.
+    Returns None when git is not available.
+    """
+    if shutil.which("git") is None:
+        return None
+    root = tmp_path_factory.mktemp("git_template")
+    _template_git(root, "init", "-q")
+    _template_git(root, "config", "user.email", "tests@example.com")
+    _template_git(root, "config", "user.name", "Solo-Code Tests")
+    _template_git(root, "config", "commit.gpgsign", "false")
+    for relative, content in GIT_TEMPLATE_BASELINE.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    _template_git(root, "add", *GIT_TEMPLATE_BASELINE)
+    _template_git(root, "commit", "-q", "-m", "baseline")
+    return root
 
 
 @pytest.fixture(scope="session")

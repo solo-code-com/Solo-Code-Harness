@@ -41,6 +41,7 @@ from test_opencode_delegate_testkit import (  # noqa: E402
     _reach_the_wrapper,
     _registry_into_tmp,  # noqa: F401
     _scope_argv,
+    _stub_post_run_checks,  # noqa: F401
     _usage_rows,
     _win_sandbox_unless_a_test_forces_wsl,  # noqa: F401
     no_real_kilo_arm,  # noqa: F401
@@ -360,6 +361,7 @@ def test_a_launch_failure_records_no_session(monkeypatch, tmp_path):
 
 def test_one_invocation_writes_a_start_then_finish_row(monkeypatch, tmp_path):
     log = tmp_path / "opencode-usage.jsonl"
+    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path)
     monkeypatch.setattr(opencode_delegate, "USAGE_LOG", log)
     monkeypatch.setattr(opencode_delegate, "find_opencode_binary", lambda: "opencode")
     monkeypatch.setattr(opencode_delegate, "_load_project_env", lambda: None)
@@ -381,7 +383,10 @@ def test_one_invocation_writes_a_start_then_finish_row(monkeypatch, tmp_path):
         },
     )
 
-    assert opencode_delegate.main(["x", "--no-guardrail"]) == 0
+    assert (
+        opencode_delegate.main(["x", "--no-guardrail", "--directory", str(tmp_path)])
+        == 0
+    )
 
     rows = _usage_rows(log)
     assert len(rows) == 2
@@ -395,6 +400,7 @@ def test_one_invocation_writes_a_start_then_finish_row(monkeypatch, tmp_path):
 def test_three_calls_in_one_process_release_each_lease(monkeypatch, tmp_path):
     """Three calls must not exhaust a lane that admits two concurrent runs."""
     log = tmp_path / "opencode-usage.jsonl"
+    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path)
     monkeypatch.setattr(opencode_delegate, "USAGE_LOG", log)
     monkeypatch.setattr(shared_state, "DB_PATH", tmp_path / "state.db")
     monkeypatch.setattr(opencode_delegate, "find_opencode_binary", lambda: "opencode")
@@ -417,13 +423,15 @@ def test_three_calls_in_one_process_release_each_lease(monkeypatch, tmp_path):
         },
     )
 
+    argv = ["x", "--no-guardrail", "--directory", str(tmp_path)]
     for _ in range(3):
-        assert opencode_delegate.main(["x", "--no-guardrail"]) == 0
+        assert opencode_delegate.main(argv) == 0
 
 
 def test_start_row_exists_before_the_worker_is_spawned(monkeypatch, tmp_path):
     """The start row is on disk by the time the worker subprocess is spawned."""
     log = tmp_path / "opencode-usage.jsonl"
+    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path)
     monkeypatch.setattr(opencode_delegate, "USAGE_LOG", log)
     monkeypatch.setattr(opencode_delegate, "find_opencode_binary", lambda: "opencode")
     monkeypatch.setattr(opencode_delegate, "_load_project_env", lambda: None)
@@ -444,7 +452,10 @@ def test_start_row_exists_before_the_worker_is_spawned(monkeypatch, tmp_path):
 
     monkeypatch.setattr(opencode_delegate.subprocess, "Popen", fake_popen)
 
-    assert opencode_delegate.main(["x", "--no-guardrail"]) == 0
+    assert (
+        opencode_delegate.main(["x", "--no-guardrail", "--directory", str(tmp_path)])
+        == 0
+    )
 
     assert seen_at_spawn["rows"]
     start = seen_at_spawn["rows"][-1]
@@ -458,6 +469,7 @@ def test_unwritable_usage_log_does_not_break_the_run(monkeypatch, tmp_path):
     """A start write that raises OSError must not crash the wrapper."""
     blocked = tmp_path / "usage-log-is-a-directory"
     blocked.mkdir()
+    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path)
     monkeypatch.setattr(opencode_delegate, "USAGE_LOG", blocked)
     monkeypatch.setattr(opencode_delegate, "find_opencode_binary", lambda: "opencode")
     monkeypatch.setattr(opencode_delegate, "_load_project_env", lambda: None)
@@ -479,12 +491,16 @@ def test_unwritable_usage_log_does_not_break_the_run(monkeypatch, tmp_path):
         },
     )
 
-    assert opencode_delegate.main(["x", "--no-guardrail"]) == 0
+    assert (
+        opencode_delegate.main(["x", "--no-guardrail", "--directory", str(tmp_path)])
+        == 0
+    )
 
 
 def test_crash_after_start_leaves_one_unpaired_start(monkeypatch, tmp_path):
     """A runner that dies after log_start leaves a start row with no finish."""
     log = tmp_path / "opencode-usage.jsonl"
+    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path)
     monkeypatch.setattr(opencode_delegate, "USAGE_LOG", log)
     monkeypatch.setattr(opencode_delegate, "find_opencode_binary", lambda: "opencode")
     monkeypatch.setattr(opencode_delegate, "_load_project_env", lambda: None)
@@ -500,7 +516,9 @@ def test_crash_after_start_leaves_one_unpaired_start(monkeypatch, tmp_path):
     monkeypatch.setattr(opencode_delegate, "run_opencode_cli", fake_run)
 
     with pytest.raises(RuntimeError, match="worker died mid-run"):
-        opencode_delegate.main(["--no-guardrail", "do the thing"])
+        opencode_delegate.main(
+            ["--no-guardrail", "do the thing", "--directory", str(tmp_path)]
+        )
 
     rows = _usage_rows(log)
     assert len(rows) == 1
@@ -863,10 +881,11 @@ def test_enforce_scope_requires_non_root_directory(monkeypatch, tmp_path):
         )
 
 
-def test_main_returns_1_when_no_windows_binary_exists(monkeypatch, capsys):
+def test_main_returns_1_when_no_windows_binary_exists(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path)
     monkeypatch.setattr(opencode_delegate, "find_opencode_binary", lambda: None)
 
-    assert opencode_delegate.main(["x"]) == 1
+    assert opencode_delegate.main(["x", "--directory", str(tmp_path)]) == 1
     assert "not found" in capsys.readouterr().err
 
 

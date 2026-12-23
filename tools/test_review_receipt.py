@@ -96,23 +96,31 @@ def _git(root: Path, *args: str) -> None:
     )
 
 
+_TEMPLATE: Path | None = None
+
+
+@pytest.fixture(autouse=True)
+def _template(git_template_repo):
+    """Expose the session git template to _repo/_target_repo."""
+    global _TEMPLATE
+    _TEMPLATE = git_template_repo
+
+
+def _copy_template(tmp_path: Path, name: str) -> Path:
+    """Copy the session template; skip when git is not available."""
+    if _TEMPLATE is None:
+        pytest.skip("git is not available")
+    root = tmp_path / name
+    shutil.copytree(_TEMPLATE, root)
+    return root
+
+
 def _repo(tmp_path: Path, policy: dict | None = None) -> Path:
     """A git repository with two committed code files and a policy file."""
-    root = tmp_path / "repo"
-    root.mkdir()
-    _git(root, "init", "-q")
-    _git(root, "config", "user.email", "tests@example.com")
-    _git(root, "config", "user.name", "Review Receipt Tests")
+    root = _copy_template(tmp_path, "repo")
 
-    tools_dir = root / "tools"
-    tools_dir.mkdir()
-    (tools_dir / "base.py").write_text("one\n", encoding="utf-8")
-    (tools_dir / "extra.py").write_text("alpha\n", encoding="utf-8")
-    _git(root, "add", "tools/base.py", "tools/extra.py")
-    _git(root, "commit", "-q", "-m", "baseline")
-
-    config_dir = tools_dir / "config"
-    config_dir.mkdir()
+    config_dir = root / "tools" / "config"
+    config_dir.mkdir(parents=True)
     (config_dir / "review-policy.json").write_text(
         json.dumps(policy or POLICY), encoding="utf-8"
     )
@@ -135,11 +143,8 @@ def _target_repo(tmp_path: Path) -> Path:
     how a target project looks: the changed files are `src/app.py` and
     `tests/test_app.py`, never harness paths.
     """
-    root = tmp_path / "target"
-    root.mkdir()
-    _git(root, "init", "-q")
-    _git(root, "config", "user.email", "tests@example.com")
-    _git(root, "config", "user.name", "Review Receipt Tests")
+    root = _copy_template(tmp_path, "target")
+    _git(root, "rm", "-r", "-q", "tools")
 
     (root / "src").mkdir()
     (root / "src" / "app.py").write_text("one\n", encoding="utf-8")

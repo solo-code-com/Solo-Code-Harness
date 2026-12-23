@@ -55,6 +55,7 @@ Usage:
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -327,6 +328,13 @@ def _coverage_env() -> dict[str, str]:
     return env
 
 
+def _pytest_parallel_args() -> list[str]:
+    """Run pytest under xdist when it is installed, otherwise stay sequential."""
+    if importlib.util.find_spec("xdist") is None:
+        return []
+    return ["-n", "auto", "--dist", "loadfile"]
+
+
 def run_coverage(
     test_paths: list[str] | None = None,
     cov_targets: list[str] | None = None,
@@ -366,6 +374,7 @@ def run_coverage(
         "--cov-report=json",
         "--cov-report=term-missing",
         "-q",
+        *_pytest_parallel_args(),
     ]
 
     counts_fd, counts_name = tempfile.mkstemp(
@@ -435,6 +444,12 @@ def run_coverage(
             # Clean up coverage files
             coverage_json.unlink(missing_ok=True)
             COVERAGE_FILE.unlink(missing_ok=True)
+            # xdist workers write one shard per worker (`.coverage.hostname.pid`).
+            try:
+                for shard in ROOT.glob(".coverage.*"):
+                    shard.unlink(missing_ok=True)
+            except OSError:
+                pass
 
         # The hook writes the collected counts during this same run; a missing or
         # unreadable file means the hook did not run, so collect_test_counts() falls

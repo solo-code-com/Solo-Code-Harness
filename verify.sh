@@ -153,8 +153,13 @@ for cand in python3 python py; do
   if "$cand" -c "import sys" >/dev/null 2>&1; then PY="$cand"; break; fi
 done
 if [ -n "$PY" ] && ! is_wsl; then
+  if "$PY" -c "import xdist" >/dev/null 2>&1; then
+    PYTEST_PARALLEL="-n auto --dist loadfile"
+  else
+    PYTEST_PARALLEL=""
+  fi
   if $PY tools/garden.py >"$TEMP_DIR/garden.log" 2>&1; then ok "garden  clean"; else bad "garden co drift"; fi
-  if $PY -m pytest tools/ -q >"$TEMP_DIR/harness.log" 2>&1; then ok "harness tests  pass"; else bad "harness tests fail"; fi
+  if $PY -m pytest tools/ -q $PYTEST_PARALLEL >"$TEMP_DIR/harness.log" 2>&1; then ok "harness tests  pass"; else bad "harness tests fail"; fi
 else
   warn "garden + tests (chay tu PowerShell)"
 fi

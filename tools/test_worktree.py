@@ -49,17 +49,21 @@ def _git_cmd(cwd: Path | None, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+_TEMPLATE: Path | None = None
+
+
+@pytest.fixture(autouse=True)
+def _template(git_template_repo):
+    """Expose the session git template to init_repo."""
+    global _TEMPLATE
+    _TEMPLATE = git_template_repo
+
+
 def init_repo(path: Path) -> Path:
-    """Initialise a temporary git repository with a commit."""
-    path.mkdir(parents=True, exist_ok=True)
-    _git_cmd(None, "init", str(path))
-    _git_cmd(path, "config", "user.email", "test@example.com")
-    _git_cmd(path, "config", "user.name", "Test User")
-    _git_cmd(path, "config", "commit.gpgsign", "false")
-    test_file = path / "README.md"
-    test_file.write_text("initial content", encoding="utf-8")
-    _git_cmd(path, "add", "README.md")
-    _git_cmd(path, "commit", "-m", "initial commit")
+    """Copy the session git template into `path`."""
+    if _TEMPLATE is None:
+        pytest.skip("git is not available")
+    shutil.copytree(_TEMPLATE, path)
     return path
 
 

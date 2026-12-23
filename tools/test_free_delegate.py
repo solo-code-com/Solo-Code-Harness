@@ -225,6 +225,7 @@ def test_admission_refusal_stops_write_before_spawn(tmp_path, monkeypatch, capsy
     env_file = tmp_path / ".env"
     env_file.write_text("FREEMODEL_API=fe_test\n", encoding="utf-8")
     (tmp_path / "work").mkdir()
+    monkeypatch.setattr(fd, "ROOT", tmp_path)
     monkeypatch.setattr(fd, "find_env_file", lambda _start: env_file)
     monkeypatch.setattr(fd, "resolve_binary", lambda *a, **k: [sys.executable])
     monkeypatch.setattr(fd, "acquire_admission", lambda: None)
@@ -247,6 +248,7 @@ def test_a_lock_refusal_returns_the_admission_slot(tmp_path, monkeypatch):
     env_file.write_text("FREEMODEL_API=fe_test\n", encoding="utf-8")
     (tmp_path / "work").mkdir()
     released = []
+    monkeypatch.setattr(fd, "ROOT", tmp_path)
     monkeypatch.setattr(fd, "find_env_file", lambda _start: env_file)
     # resolve_binary runs before the lock is tried, so a machine without the
     # `claude` CLI would exit 2 here and never reach the path under test.
@@ -256,6 +258,41 @@ def test_a_lock_refusal_returns_the_admission_slot(tmp_path, monkeypatch):
     monkeypatch.setattr(fd, "release_admission", released.append)
 
     args = _delegate_args(write=True, directory=str(tmp_path / "work"))
+    assert fd.delegate(args) == fd.LOCK_EXIT_CODE
+    assert released == [41]
+
+
+def test_write_refusals_happen_before_snapshot_and_capture(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("FREEMODEL_API=fe_test\n", encoding="utf-8")
+    (tmp_path / "work").mkdir()
+    monkeypatch.setattr(fd, "ROOT", tmp_path)
+    monkeypatch.setattr(fd, "find_env_file", lambda _start: env_file)
+    monkeypatch.setattr(fd, "resolve_binary", lambda *a, **k: [sys.executable])
+    monkeypatch.setattr(
+        fd,
+        "snapshot_root",
+        lambda: pytest.fail("a refusal must not pay for a snapshot"),
+    )
+    monkeypatch.setattr(
+        fd,
+        "capture",
+        lambda *_a, **_k: pytest.fail("a refusal must not pay for a capture"),
+    )
+
+    monkeypatch.setattr(fd, "acquire_admission", lambda: None)
+    args = _delegate_args(
+        write=True, restore_on_failure=True, directory=str(tmp_path / "work")
+    )
+    assert fd.delegate(args) == fd.ADMISSION_EXIT_CODE
+
+    released = []
+    monkeypatch.setattr(fd, "acquire_admission", lambda: 41)
+    monkeypatch.setattr(fd, "acquire_lock", lambda *_a, **_k: False)
+    monkeypatch.setattr(fd, "release_admission", released.append)
+    args = _delegate_args(
+        write=True, restore_on_failure=True, directory=str(tmp_path / "work")
+    )
     assert fd.delegate(args) == fd.LOCK_EXIT_CODE
     assert released == [41]
 

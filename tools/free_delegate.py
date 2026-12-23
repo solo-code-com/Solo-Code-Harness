@@ -67,13 +67,14 @@ def _git_porcelain(directory: Path) -> str:
     return proc.stdout
 
 
-def _control_violations(directory: Path) -> list[str]:
+def _control_violations(directory: Path, porcelain: str | None = None) -> list[str]:
     """Control paths changed in the directory."""
     try:
         import control_paths
     except ImportError:  # pragma: no cover - script-dir import path
         from tools import control_paths  # type: ignore[no-redef]
-    porcelain = _git_porcelain(directory)
+    if porcelain is None:
+        porcelain = _git_porcelain(directory)
     return control_paths.violations(porcelain)
 
 
@@ -603,7 +604,8 @@ def delegate(args: argparse.Namespace) -> int:
     with contextlib.suppress(Exception):
         before_protected_state = protected_state.fingerprint(ROOT)
     if not args.allow_control_paths:
-        _dirty = _control_violations(Path(args.directory))
+        before_porcelain = _git_porcelain(Path(args.directory))
+        _dirty = _control_violations(Path(args.directory), porcelain=before_porcelain)
         if _dirty:
             with contextlib.suppress(Exception):
                 digest_root = _load_sibling("worktree").repo_root(Path(args.directory))
@@ -611,7 +613,6 @@ def delegate(args: argparse.Namespace) -> int:
                     before_control_digests = control_paths.content_digests(
                         digest_root, _dirty
                     )
-        before_porcelain = _git_porcelain(Path(args.directory))
     start = Path.cwd()
     env_file = find_env_file(start)
     if env_file is None:
@@ -690,21 +691,10 @@ def delegate(args: argparse.Namespace) -> int:
             f"to the repository root, which is this run's working directory. Do not "
             f"create or edit anything outside {fence}/.\n\n{prompt}"
         )
-    before = snapshot_root() if write or args.enforce_scope else None
-    if args.enforce_scope and before is None:
-        _stderr(
-            "scope: snapshot unavailable before the run, so --enforce-scope cannot "
-            f"verify anything; refusing to start (exit {SCOPE_EXIT_CODE})"
-        )
-        return SCOPE_EXIT_CODE
-    run_id = capture(directory) if (write and args.restore_on_failure) else None
-    if run_id:
-        _stderr(
-            f"free_delegate: snapshot {run_id} (restore with tools/restore.py apply {run_id} --yes)"
-        )
-
     # A writing run holds the shared-state directory lock until it finishes, so two
-    # arms cannot edit one tree at once. The lock is released in the finally.
+    # arms cannot edit one tree at once. Admission and the lock are taken before
+    # snapshot_root()/capture() so a refusal fails fast without paying for either.
+    # The lock is released in the finally.
     # The token is the lock's session_id: without it, two runs of the same arm match
     # each other as the same holder and the second overwrites the first lock.
     run_token = f"free-{args.platform}-{os.getpid()}-{os.urandom(3).hex()}"
@@ -726,6 +716,19 @@ def delegate(args: argparse.Namespace) -> int:
             return LOCK_EXIT_CODE
         locked = True
     try:
+        before = snapshot_root() if write or args.enforce_scope else None
+        if args.enforce_scope and before is None:
+            _stderr(
+                "scope: snapshot unavailable before the run, so --enforce-scope cannot "
+                f"verify anything; refusing to start (exit {SCOPE_EXIT_CODE})"
+            )
+            return SCOPE_EXIT_CODE
+        run_id = capture(directory) if (write and args.restore_on_failure) else None
+        if run_id:
+            _stderr(
+                f"free_delegate: snapshot {run_id} (restore with tools/restore.py apply {run_id} --yes)"
+            )
+
         attempts: list[dict] = []
         text = ""
         rc = PROVIDER_EXIT_CODE
