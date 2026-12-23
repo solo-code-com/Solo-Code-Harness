@@ -165,6 +165,16 @@ Once verified, integrate results:
 
 ---
 
+## Selection and Evidence
+
+- Before fanning out, declare the selection rule: `first-pass` (take the first acceptable result), `rank-all` (rank every result), or `best-of` (pick the best). A race fan-out (the same brief to two or more workers) is the one exception to the Step 3 `versions: false` rule: it sets `versions: true` and declares its selection rule first.
+- A verification brief names the exact commits it checks (`base_sha`, `head_sha`). A verification report that omits them is sent back once. A second miss is recorded as a gap, and a gap never counts as a pass. Implementation workers keep the Step 2 report template.
+- A measurement brief names the method (sample count, what one sample is, order). The worker records all three in its report.
+- Verification worker reports use PASS, ISSUES or BLOCKED, each with the command run and the output it printed. Drop any claim or finding that no command proves.
+- If a worker goes unavailable without reporting a failure, continue with the remaining N-1 and record the gap. A worker that reports failure still stops the batch per Safety Rules.
+
+---
+
 ## Anti-patterns
 
 | Don't | Do Instead |
