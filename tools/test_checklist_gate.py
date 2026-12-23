@@ -748,7 +748,7 @@ def test_ruff_step_passes_only_the_declared_files(tmp_path, monkeypatch) -> None
 
     checklist.ruff_step(tmp_path)
 
-    assert seen == [["ruff", "check", "--no-cache", "/p/tools/a.py"]]
+    assert seen == [["ruff", "check", "/p/tools/a.py"]]
 
 
 def test_ruff_step_lints_the_whole_project_when_scope_is_none(
@@ -763,7 +763,26 @@ def test_ruff_step_lints_the_whole_project_when_scope_is_none(
 
     checklist.ruff_step(tmp_path)
 
-    assert seen == [["ruff", "check", "--no-cache", str(tmp_path)]]
+    assert seen == [["ruff", "check", str(tmp_path)]]
+
+
+def test_ruff_step_adds_no_cache_only_when_requested(tmp_path, monkeypatch) -> None:
+    """Both scopes stay cache-sharing locally and cold with no_cache=True."""
+    checklist = _load_checklist()
+    seen: list[list[str]] = []
+    monkeypatch.setattr(
+        checklist, "run_check", lambda name, cmd, timeout=120: seen.append(cmd) or {}
+    )
+
+    monkeypatch.setattr(checklist, "lint_scope", lambda p: ["/p/tools/a.py"])
+    checklist.ruff_step(tmp_path, no_cache=True)
+    monkeypatch.setattr(checklist, "lint_scope", lambda p: None)
+    checklist.ruff_step(tmp_path, no_cache=True)
+
+    assert seen == [
+        ["ruff", "check", "--no-cache", "/p/tools/a.py"],
+        ["ruff", "check", "--no-cache", str(tmp_path)],
+    ]
 
 
 def test_ruff_step_skips_a_target_with_no_harness_python(
@@ -857,7 +876,7 @@ def test_guard_hook_syntax_check_skips_when_the_hook_is_absent(
 
 
 def test_guard_hook_syntax_check_passes_a_valid_hook(tmp_path) -> None:
-    """The real ast.parse subprocess runs, so a parseable file reports PASS."""
+    """A parseable hook reports PASS in the run_check result shape."""
     module = _load_checklist()
     tools = tmp_path / "tools"
     tools.mkdir()
@@ -868,10 +887,13 @@ def test_guard_hook_syntax_check_passes_a_valid_hook(tmp_path) -> None:
     assert result is not None
     assert result["name"] == "Guard Hook Syntax"
     assert result["passed"] is True
+    assert result["output"] == ""
+    assert result["stderr"] == ""
+    assert result["skipped"] is False
 
 
 def test_guard_hook_syntax_check_fails_a_broken_hook(tmp_path) -> None:
-    """A syntax error must fail the gate, not skip it: that is what it is for."""
+    """A syntax error must fail the gate, with the message as its output."""
     module = _load_checklist()
     tools = tmp_path / "tools"
     tools.mkdir()
@@ -880,7 +902,10 @@ def test_guard_hook_syntax_check_fails_a_broken_hook(tmp_path) -> None:
     result = module.guard_hook_syntax_check(tmp_path)
 
     assert result is not None
+    assert result["name"] == "Guard Hook Syntax"
     assert result["passed"] is False
+    assert result["skipped"] is False
+    assert "line 1" in result["output"]
 
 
 def test_runtime_contract_skips_without_feature_map(tmp_path):

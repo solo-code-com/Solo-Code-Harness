@@ -1704,3 +1704,152 @@ def test_a_total_below_the_floor_fails_the_gate(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "60.00%" in out
     assert "below the 70.0% floor" in out
+
+
+def test_coverage_env_enables_sysmon_on_python_3_12(monkeypatch):
+    """sysmon is the lower-overhead coverage core and is opt-in only on 3.12+."""
+    monkeypatch.setattr(coverage_gate.sys, "version_info", (3, 12, 0))
+    monkeypatch.delenv("COVERAGE_CORE", raising=False)
+    monkeypatch.setenv("HARNESS_TEST_ENV_PROBE", "1")
+
+    env = coverage_gate._coverage_env()
+
+    assert env["COVERAGE_CORE"] == "sysmon"
+    assert env["HARNESS_TEST_ENV_PROBE"] == "1"
+
+
+def test_coverage_env_respects_an_explicit_coverage_core(monkeypatch):
+    monkeypatch.setattr(coverage_gate.sys, "version_info", (3, 12, 0))
+    monkeypatch.setenv("COVERAGE_CORE", "ctrace")
+
+    assert coverage_gate._coverage_env()["COVERAGE_CORE"] == "ctrace"
+
+
+def test_coverage_env_leaves_pre_312_alone(monkeypatch):
+    monkeypatch.setattr(coverage_gate.sys, "version_info", (3, 11, 0))
+    monkeypatch.delenv("COVERAGE_CORE", raising=False)
+
+    assert "COVERAGE_CORE" not in coverage_gate._coverage_env()
+
+
+def test_run_coverage_reports_a_missing_pytest_module(tmp_path, monkeypatch):
+    """The main run's stderr identifies a missing pytest, not a test failure."""
+
+    class _Proc:
+        returncode = 1
+        stdout = ""
+        stderr = "No module named pytest\n"
+
+    monkeypatch.setattr(coverage_gate.subprocess, "run", lambda *a, **k: _Proc())
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(coverage_gate, "COVERAGE_FILE", tmp_path / ".coverage")
+    monkeypatch.setattr(coverage_gate, "_COLLECTED_COUNTS_CACHE", None)
+
+    with pytest.raises(RuntimeError, match="pytest not installed"):
+        coverage_gate.run_coverage()
+
+
+def test_collect_test_counts_reuses_the_last_coverage_run(monkeypatch, tmp_path):
+    """The hook's JSON is cached so no second collect-only process is started."""
+    coverage_json = tmp_path / "coverage.json"
+    seen: dict[str, object] = {}
+
+    class _Proc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        seen["calls"] = int(seen.get("calls", 0)) + 1
+        out = kwargs["env"]["HARNESS_TEST_COUNTS_OUT"]
+        seen["out"] = out
+        Path(out).write_text(
+            json.dumps({"tools/test_a.py": 2, "tools/test_b.py": 1}),
+            encoding="utf-8",
+        )
+        coverage_json.write_text(json.dumps({"files": {}}), encoding="utf-8")
+        return _Proc()
+
+    monkeypatch.setattr(coverage_gate, "_COLLECTED_COUNTS_CACHE", None)
+    monkeypatch.setattr(coverage_gate.subprocess, "run", fake_run)
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(coverage_gate, "COVERAGE_FILE", tmp_path / ".coverage")
+
+    coverage_gate.run_coverage()
+
+    assert seen["calls"] == 1
+    assert not Path(str(seen["out"])).exists()
+    assert coverage_gate.collect_test_counts() == {
+        "tools/test_a.py": 2,
+        "tools/test_b.py": 1,
+    }
+    assert seen["calls"] == 1
+
+
+def test_collect_test_counts_filters_a_cached_subset_request(monkeypatch, tmp_path):
+    """A subset cache is only trusted when the run selected those same paths."""
+    coverage_json = tmp_path / "coverage.json"
+
+    class _Proc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        env = kwargs.get("env")
+        if env is None:
+            pytest.fail("same-subset request must be served from cache")
+        out = env["HARNESS_TEST_COUNTS_OUT"]
+        Path(out).write_text(
+            json.dumps({"tools/test_a.py": 2, "tools/test_other.py": 9}),
+            encoding="utf-8",
+        )
+        coverage_json.write_text(json.dumps({"files": {}}), encoding="utf-8")
+        return _Proc()
+
+    monkeypatch.setattr(coverage_gate, "_COLLECTED_COUNTS_CACHE", None)
+    monkeypatch.setattr(coverage_gate.subprocess, "run", fake_run)
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(coverage_gate, "COVERAGE_FILE", tmp_path / ".coverage")
+
+    coverage_gate.run_coverage(["tools/test_a.py"], ["tools.a"])
+
+    assert coverage_gate.collect_test_counts(["tools/test_a.py"]) == {
+        "tools/test_a.py": 2
+    }
+
+
+def test_collect_test_counts_falls_back_when_the_cache_does_not_cover_the_request(
+    monkeypatch, tmp_path
+):
+    """A whole-suite cache does not answer a subset request; collect-only still does."""
+    coverage_json = tmp_path / "coverage.json"
+    collect_calls: list[list[str]] = []
+
+    class _Proc:
+        returncode = 0
+        stdout = "tools/test_x.py::test_one\n"
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        env = kwargs.get("env")
+        if env is None:
+            collect_calls.append(list(cmd))
+            return _Proc()
+        out = env["HARNESS_TEST_COUNTS_OUT"]
+        Path(out).write_text(json.dumps({"tools/test_a.py": 2}), encoding="utf-8")
+        coverage_json.write_text(json.dumps({"files": {}}), encoding="utf-8")
+        return _Proc()
+
+    monkeypatch.setattr(coverage_gate, "_COLLECTED_COUNTS_CACHE", None)
+    monkeypatch.setattr(coverage_gate.subprocess, "run", fake_run)
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(coverage_gate, "COVERAGE_FILE", tmp_path / ".coverage")
+
+    coverage_gate.run_coverage()
+
+    assert coverage_gate.collect_test_counts(["tools/test_a.py"]) == {
+        "tools/test_x.py": 1
+    }
+    assert len(collect_calls) == 1
+    assert "tools/test_a.py" in collect_calls[0]

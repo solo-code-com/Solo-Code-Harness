@@ -843,6 +843,82 @@ def test_the_conftest_skips_collect_only_and_foreign_roots(tmp_path):
     assert module._materialise(tmp_path) == 0  # no .kilo/ here
 
 
+def test_the_conftest_writes_test_counts_when_the_env_var_names_a_file(
+    tmp_path, monkeypatch
+):
+    """run_coverage() gets per-file counts from the same run through this hook."""
+    import importlib.util
+
+    conftest_path = Path(__file__).resolve().parent / "conftest.py"
+    spec = importlib.util.spec_from_file_location("tools_conftest", conftest_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    out = tmp_path / "counts.json"
+    monkeypatch.setenv("HARNESS_TEST_COUNTS_OUT", str(out))
+
+    class _Item:
+        def __init__(self, nodeid):
+            self.nodeid = nodeid
+
+    class _Session:
+        config = type("_Config", (), {})()
+        items = [
+            _Item("tools/test_a.py::test_one"),
+            _Item("tools\\test_a.py::test_two"),
+            _Item("tools/test_b.py::test_three"),
+        ]
+
+    module.pytest_collection_finish(_Session())
+
+    assert json.loads(out.read_text(encoding="utf-8")) == {
+        "tools/test_a.py": 2,
+        "tools/test_b.py": 1,
+    }
+
+
+def test_the_conftest_leaves_a_normal_run_untouched_without_the_env_var(monkeypatch):
+    """An unset HARNESS_TEST_COUNTS_OUT must make the hook a no-op."""
+    import importlib.util
+
+    conftest_path = Path(__file__).resolve().parent / "conftest.py"
+    spec = importlib.util.spec_from_file_location("tools_conftest", conftest_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.delenv("HARNESS_TEST_COUNTS_OUT", raising=False)
+
+    class _Session:
+        config = type("_Config", (), {})()
+
+        @property
+        def items(self):
+            raise AssertionError("unset env var must return before reading items")
+
+    module.pytest_collection_finish(_Session())
+
+
+def test_the_conftest_hook_ignores_an_xdist_worker(tmp_path, monkeypatch):
+    """Only the xdist controller writes counts, never a worker."""
+    import importlib.util
+
+    conftest_path = Path(__file__).resolve().parent / "conftest.py"
+    spec = importlib.util.spec_from_file_location("tools_conftest", conftest_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    out = tmp_path / "counts.json"
+    monkeypatch.setenv("HARNESS_TEST_COUNTS_OUT", str(out))
+
+    class _Session:
+        config = type("_Config", (), {"workerinput": {}})()
+
+        @property
+        def items(self):
+            raise AssertionError("a worker must return before reading items")
+
+    module.pytest_collection_finish(_Session())
+
+    assert not out.exists()
+
+
 def test_ensure_refuses_a_root_that_is_not_this_checkout(tmp_path, monkeypatch):
     """main() always writes ROOT_DIR, so probing another tree would repair the wrong one."""
     (tmp_path / ".kilo").mkdir()

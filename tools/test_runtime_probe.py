@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -142,6 +143,75 @@ def test_run_probes_with_a_feature_filter_runs_only_that_feature(tmp_path):
 
     assert "tier-gate" in report["features"]
     assert "context-pack" not in report["features"]
+
+
+def test_run_probes_runs_independent_probes_concurrently(tmp_path, monkeypatch):
+    """Each probe waits for the other to start: a sequential loop times out.
+
+    The events are the proof of overlap, not a wall-clock bound: probe `a` only
+    reports a pass once probe `b` has entered `_run_one`, and vice versa.
+    """
+    started = {"a": threading.Event(), "b": threading.Event()}
+
+    def fake_run_one(probe, root, timeout):
+        probe_id = str(probe["id"])
+        other = "b" if probe_id == "a" else "a"
+        started[probe_id].set()
+        met = started[other].wait(timeout=5)
+        return {
+            "id": probe_id,
+            "status": "pass" if met else "fail",
+            "exit": 0 if met else 1,
+            "duration_ms": 0,
+            "reason": None,
+            "stdout_tail": "",
+            "stderr_tail": "",
+        }
+
+    monkeypatch.setattr(runtime_probe, "_run_one", fake_run_one)
+    feature_map = {
+        "schema": 1,
+        "features": {"tier-gate": _feature(_probe("a", ""), _probe("b", ""))},
+    }
+
+    report = runtime_probe.run_probes(feature_map, root=tmp_path, index_tree="deadbeef")
+
+    assert report["summary"] == {"total": 2, "pass": 2, "fail": 0, "ok": True}
+
+
+def test_run_probes_preserves_declaration_order(tmp_path, monkeypatch):
+    """Features and probes keep the feature map's order, not completion order."""
+
+    def fake_run_one(probe, root, timeout):
+        return {
+            "id": str(probe["id"]),
+            "status": "pass",
+            "exit": 0,
+            "duration_ms": 0,
+            "reason": None,
+            "stdout_tail": "",
+            "stderr_tail": "",
+        }
+
+    monkeypatch.setattr(runtime_probe, "_run_one", fake_run_one)
+    feature_map = {
+        "schema": 1,
+        "features": {
+            "zeta": _feature(_probe("z-first", ""), _probe("z-second", "")),
+            "alpha": _feature(_probe("a-first", "")),
+        },
+    }
+
+    report = runtime_probe.run_probes(feature_map, root=tmp_path, index_tree="deadbeef")
+
+    assert list(report["features"]) == ["zeta", "alpha"]
+    assert [probe["id"] for probe in report["features"]["zeta"]["probes"]] == [
+        "z-first",
+        "z-second",
+    ]
+    assert [probe["id"] for probe in report["features"]["alpha"]["probes"]] == [
+        "a-first",
+    ]
 
 
 def test_write_report_round_trips_through_read_report(tmp_path):

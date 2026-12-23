@@ -38,9 +38,11 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import json
 import re
 import subprocess  # noqa: S404 - fixed argv, no shell
 import sys
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -108,6 +110,87 @@ def _command_gate(
     return Gate(gate_id, runner, files)
 
 
+def _review_receipt_gates(root: Path) -> list[Gate]:
+    """The two review gates share one `verify --with-advisory` subprocess.
+
+    Running `verify --advisory` and `verify` separately measured the same change
+    set twice. One memoised subprocess reports both gates: the advisory gate keeps
+    its always-PASS semantics and firing message, and the receipt gate reflects the
+    real verify exit code. A missing script skips both with the usual reason.
+    """
+    script = "tools/review_receipt.py"
+    target = root / script
+    if not target.is_file():
+        reason = f"{script} not found"
+        return [
+            Gate("review-advisory", _unused_runner, None, reason),
+            Gate("review-receipt", _unused_runner, None, reason),
+        ]
+
+    cached: list[tuple[int, str, dict[str, object] | None, str]] = []
+    lock = threading.Lock()
+
+    def run_once() -> tuple[int, str, dict[str, object] | None, str]:
+        """One shared run; the lock guarantees the second caller reuses it."""
+        with lock:
+            if cached:
+                return cached[0]
+            try:
+                proc = subprocess.run(  # noqa: S603 - list argv, no shell
+                    [sys.executable, str(target), "verify", "--with-advisory"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    cwd=root,
+                    timeout=GATE_TIMEOUT,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                outcome = (-1, str(exc), None, str(exc))
+                cached.append(outcome)
+                return outcome
+            output = (proc.stdout or "") + (proc.stderr or "")
+            try:
+                parsed = json.loads(proc.stdout or "")
+            except ValueError as exc:
+                error = f"cannot parse review_receipt --with-advisory output: {exc}"
+                outcome = (proc.returncode, output, None, error)
+            else:
+                if isinstance(parsed, dict):
+                    outcome = (proc.returncode, output, parsed, "")
+                else:
+                    error = "review_receipt --with-advisory output is not a JSON object"
+                    outcome = (proc.returncode, output, None, error)
+            cached.append(outcome)
+            return outcome
+
+    def advisory_runner(names: Sequence[str]) -> tuple[int, str]:
+        _code, output, payload, error = run_once()
+        if payload is None:
+            return 1, error or output
+        advisory = payload.get("advisory")
+        if not isinstance(advisory, dict):
+            return 1, "review_receipt --with-advisory payload has no advisory block"
+        message = advisory.get("message")
+        return 0, message if isinstance(message, str) else ""
+
+    def receipt_runner(names: Sequence[str]) -> tuple[int, str]:
+        code, output, payload, error = run_once()
+        if payload is None:
+            return 1, error or output
+        verdict = payload.get("verify")
+        if isinstance(verdict, dict):
+            reason = verdict.get("reason")
+            return code, reason if isinstance(reason, str) else ""
+        return code, str(payload.get("error") or output)
+
+    return [
+        Gate("review-advisory", advisory_runner),
+        Gate("review-receipt", receipt_runner),
+    ]
+
+
 def build_gates(root: Path = ROOT) -> list[Gate]:
     """The five gates that always run, in the order they are reported.
 
@@ -124,15 +207,7 @@ def build_gates(root: Path = ROOT) -> list[Gate]:
             (".", "--strict"),
             root=root,
         ),
-        _command_gate(
-            "review-advisory",
-            "tools/review_receipt.py",
-            ("verify", "--advisory"),
-            root=root,
-        ),
-        _command_gate(
-            "review-receipt", "tools/review_receipt.py", ("verify",), root=root
-        ),
+        *_review_receipt_gates(root),
         _command_gate("prose-lint", "tools/prose_lint.py", root=root),
     ]
 

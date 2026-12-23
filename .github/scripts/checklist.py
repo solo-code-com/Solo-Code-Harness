@@ -13,6 +13,7 @@ Priority:
 """
 
 import argparse
+import ast
 import contextlib
 import json
 import os
@@ -115,19 +116,23 @@ def lint_scope(project_path: Path) -> list[str] | None:
     return None if value is None else [str(item) for item in value]
 
 
-def ruff_step(project_path: Path) -> dict:
-    """Run the Ruff gate over the harness-owned files, or the whole project."""
+def ruff_step(project_path: Path, no_cache: bool = False) -> dict:
+    """Run the Ruff gate over the harness-owned files, or the whole project.
+
+    `--no-cache` is only passed when the caller asks for it: a local loop gets
+    ruff's cache, while CI and `--full` runs always lint cold.
+    """
     targets = lint_scope(project_path)
     if targets == []:
         print_warning("No harness Python files in this target, skipping Ruff")
         return {"name": "Ruff Linter", "passed": True, "output": "", "skipped": True}
     if targets is not None:
         print_warning(f"Ruff Linter: target mode, {len(targets)} harness file(s)")
-    return run_check(
-        "Ruff Linter",
-        ["ruff", "check", "--no-cache", *(targets or [str(project_path)])],
-        timeout=120,
-    )
+    command = ["ruff", "check"]
+    if no_cache:
+        command.append("--no-cache")
+    command.extend(targets or [str(project_path)])
+    return run_check("Ruff Linter", command, timeout=120)
 
 
 class Colors:
@@ -470,9 +475,9 @@ def run_check(
         }
 
 
-#: The static gates are read-only and independent, so four at a time overlaps
-#: their subprocess waits without starting every ruff/eslint worker at once.
-STATIC_GATE_WORKERS = 4
+#: The static gates are read-only and independent, so several at a time overlaps
+#: their subprocess waits without starting an unbounded number of workers at once.
+STATIC_GATE_WORKERS = min(8, os.cpu_count() or 4)
 
 
 def run_check_batch(
@@ -659,21 +664,35 @@ def guard_hook_syntax_check(project_path: Path) -> dict | None:
     """Parse tools/guard_hook.py so a syntax error fails the gate.
 
     A deployed target on the governance profile ships no tools/guard_hook.py,
-    so a missing file is a legitimate skip, not a failure.
+    so a missing file is a legitimate skip, not a failure. Parsing happens in
+    process: a syntax error is one ast.parse call away and a subprocess only
+    added start-up cost.
     """
     guard_hook = project_path / "tools" / "guard_hook.py"
     if not guard_hook.exists():
         print_warning("tools/guard_hook.py not found, skipping Guard Hook check")
         return None
-    return run_check(
-        "Guard Hook Syntax",
-        [
-            sys.executable,
-            "-c",
-            f"import ast, pathlib; ast.parse(pathlib.Path({repr(str(guard_hook))}).read_text(encoding='utf-8'))",
-        ],
-        timeout=30,
-    )
+    name = "Guard Hook Syntax"
+    print_step(f"Running: {name}")
+    try:
+        ast.parse(guard_hook.read_text(encoding="utf-8"))
+    except (SyntaxError, UnicodeDecodeError, OSError) as exc:
+        print_error(f"{name}: FAILED")
+        return {
+            "name": name,
+            "passed": False,
+            "output": str(exc),
+            "stderr": "",
+            "skipped": False,
+        }
+    print_success(f"{name}: PASSED")
+    return {
+        "name": name,
+        "passed": True,
+        "output": "",
+        "stderr": "",
+        "skipped": False,
+    }
 
 
 CI_ENV_VARS = (
@@ -764,7 +783,7 @@ def main():
     def ruff_gate() -> dict | None:
         # P1: Lint & Type Check
         print_header("P1: CODE QUALITY")
-        return ruff_step(project_path)
+        return ruff_step(project_path, no_cache=args.full or ci_reason() is not None)
 
     def eslint_gate() -> dict | None:
         if not npm.exists():

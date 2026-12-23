@@ -218,6 +218,66 @@ def test_build_gates_returns_the_five_always_run_ids_in_order(tmp_path):
     )
 
 
+def test_the_review_gates_share_one_review_receipt_subprocess(
+    tmp_path, capsys, monkeypatch
+):
+    """One `verify --with-advisory` run feeds both review gates, in gate order."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    counter = tmp_path / "calls.txt"
+    (tools / "review_receipt.py").write_text(
+        "import json\n"
+        "from pathlib import Path\n"
+        f"counter = Path({repr(str(counter))})\n"
+        "existing = counter.read_text(encoding='utf-8') if counter.exists() else ''\n"
+        "counter.write_text(existing + 'x', encoding='utf-8')\n"
+        "print(json.dumps({\n"
+        '    "advisory": {"row": {}, "message": "[review-advisory] fired"},\n'
+        '    "verify": {"exit_code": 1, "reason": "no receipt for tree abc"},\n'
+        '    "exit_code": 1,\n'
+        "}))\n"
+        "raise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(hook_runner, "ensure_mirrors_if_stale", lambda root: 0)
+
+    code = hook_runner.main(
+        ["--only", "review-advisory", "--only", "review-receipt", "--jobs", "2"],
+        gates=hook_runner.build_gates(tmp_path),
+        root=tmp_path,
+        snapshot=lambda: "",
+    )
+    out = capsys.readouterr().out
+
+    assert code == 1
+    assert counter.read_text(encoding="utf-8") == "x"
+    assert "  PASS  review-advisory" in out
+    assert "no receipt for tree abc" in out
+    assert out.index("review-advisory") < out.index("review-receipt")
+
+
+def test_the_shared_review_runner_fails_both_gates_on_unparseable_output(
+    tmp_path, capsys, monkeypatch
+):
+    """A broken payload is not a pass for either gate."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "review_receipt.py").write_text("print('not json')\n", encoding="utf-8")
+    monkeypatch.setattr(hook_runner, "ensure_mirrors_if_stale", lambda root: 0)
+
+    code = hook_runner.main(
+        ["--only", "review-advisory", "--only", "review-receipt", "--jobs", "2"],
+        gates=hook_runner.build_gates(tmp_path),
+        root=tmp_path,
+        snapshot=lambda: "",
+    )
+    out = capsys.readouterr().out
+
+    assert code == 1
+    assert out.count("FAIL") == 2
+    assert "cannot parse" in out
+
+
 def test_the_runner_materialises_mirrors_before_it_snapshots(tmp_path, monkeypatch):
     """A missing mirror tree is repaired before any gate reads it."""
     order = []
@@ -269,3 +329,107 @@ def test_the_runner_starts_when_python_runs_it_as_a_script():
     assert result.returncode == 0, result.stderr
     assert "review-advisory" in result.stdout
     assert "ModuleNotFoundError" not in result.stderr
+
+
+def test_the_shared_review_runner_fails_both_gates_when_the_subprocess_cannot_start(
+    tmp_path, capsys, monkeypatch
+):
+    """An OSError launching the shared subprocess is a failure for both gates."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "review_receipt.py").write_text("print('{}')\n", encoding="utf-8")
+
+    def broken_run(*args, **kwargs):
+        raise OSError("boom")
+
+    monkeypatch.setattr(hook_runner, "ensure_mirrors_if_stale", lambda root: 0)
+    monkeypatch.setattr(hook_runner.subprocess, "run", broken_run)
+
+    code = hook_runner.main(
+        ["--only", "review-advisory", "--only", "review-receipt", "--jobs", "2"],
+        gates=hook_runner.build_gates(tmp_path),
+        root=tmp_path,
+        snapshot=lambda: "",
+    )
+    out = capsys.readouterr().out
+
+    assert code == 1
+    assert out.count("FAIL") == 2
+    assert "boom" in out
+
+
+def test_the_shared_review_runner_fails_both_gates_on_non_object_json(
+    tmp_path, capsys, monkeypatch
+):
+    """Valid JSON that is not a dict fails both gates instead of passing."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "review_receipt.py").write_text("print('[1, 2]')\n", encoding="utf-8")
+    monkeypatch.setattr(hook_runner, "ensure_mirrors_if_stale", lambda root: 0)
+
+    code = hook_runner.main(
+        ["--only", "review-advisory", "--only", "review-receipt", "--jobs", "2"],
+        gates=hook_runner.build_gates(tmp_path),
+        root=tmp_path,
+        snapshot=lambda: "",
+    )
+    out = capsys.readouterr().out
+
+    assert code == 1
+    assert out.count("FAIL") == 2
+    assert "JSON object" in out
+
+
+def test_the_advisory_gate_fails_when_the_payload_has_no_advisory_block(
+    tmp_path, capsys, monkeypatch
+):
+    """A dict payload without an advisory block is an advisory failure."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "review_receipt.py").write_text(
+        "import json\n"
+        "print(json.dumps({'verify': {'exit_code': 0, 'reason': 'ok'}}))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(hook_runner, "ensure_mirrors_if_stale", lambda root: 0)
+
+    code = hook_runner.main(
+        ["--only", "review-advisory", "--only", "review-receipt", "--jobs", "2"],
+        gates=hook_runner.build_gates(tmp_path),
+        root=tmp_path,
+        snapshot=lambda: "",
+    )
+    out = capsys.readouterr().out
+
+    assert code == 1
+    assert "no advisory block" in out
+
+
+def test_the_receipt_gate_falls_back_to_the_error_text_without_a_verify_block(
+    tmp_path, capsys, monkeypatch
+):
+    """A dict payload without `verify` reports the payload error as detail."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "review_receipt.py").write_text(
+        "import json\n"
+        "print(json.dumps({\n"
+        '    "advisory": {"row": {}, "message": "[review-advisory] fired"},\n'
+        '    "error": "verify stage aborted",\n'
+        "}))\n"
+        "raise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(hook_runner, "ensure_mirrors_if_stale", lambda root: 0)
+
+    code = hook_runner.main(
+        ["--only", "review-advisory", "--only", "review-receipt", "--jobs", "2"],
+        gates=hook_runner.build_gates(tmp_path),
+        root=tmp_path,
+        snapshot=lambda: "",
+    )
+    out = capsys.readouterr().out
+
+    assert code == 1
+    assert "review-receipt" in out
+    assert "verify stage aborted" in out

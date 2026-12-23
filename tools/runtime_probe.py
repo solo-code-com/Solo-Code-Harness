@@ -41,6 +41,7 @@ predate per-invariant blocking.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import subprocess  # noqa: S404 - fixed argv, no shell, runs the project's own probes
@@ -296,19 +297,40 @@ def run_probes(
     total = 0
     passed = 0
     failed = 0
+
+    # Collect every (feature, probe) pair in declaration order first, so the
+    # results can be assembled back in that order however the threads finish.
+    planned: list[tuple[str, dict[str, object], list[dict[str, object]]]] = []
+    work: list[dict[str, object]] = []
     for feature_id, entry in features.items():
         if selected is not None and feature_id not in selected:
             continue
         if not isinstance(entry, dict):
             continue
-        probes_out: list[dict[str, object]] = []
-        feature_ok = True
         probes = entry.get("probes")
-        for probe in probes if isinstance(probes, list) else []:
-            if not isinstance(probe, dict):
-                continue
-            result = _run_one(probe, Path(root), timeout)
-            probes_out.append(result)
+        probes_out = [
+            probe
+            for probe in (probes if isinstance(probes, list) else [])
+            if isinstance(probe, dict)
+        ]
+        planned.append((feature_id, entry, probes_out))
+        work.extend(probes_out)
+
+    if work:
+        workers = min(8, os.cpu_count() or 4)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(
+                pool.map(lambda probe: _run_one(probe, Path(root), timeout), work)
+            )
+    else:
+        results = []
+
+    offset = 0
+    for feature_id, entry, probes_out in planned:
+        feature_ok = True
+        chunk = results[offset : offset + len(probes_out)]
+        offset += len(probes_out)
+        for result in chunk:
             total += 1
             if result["status"] == "pass":
                 passed += 1
@@ -319,7 +341,7 @@ def run_probes(
             "module": entry.get("module", ""),
             "risk": entry.get("risk", ""),
             "status": "pass" if feature_ok else "fail",
-            "probes": probes_out,
+            "probes": chunk,
         }
 
     return {

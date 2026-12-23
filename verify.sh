@@ -18,6 +18,28 @@ is_wsl() { grep -qi microsoft /proc/version 2>/dev/null; }
 TEMP_DIR="${TMPDIR:-${TEMP:-/tmp}}"
 mkdir -p "$TEMP_DIR" 2>/dev/null || true
 
+# Dev-loop flags: delegate to the checklist's narrowed modes and exit with its status.
+ARG="${1:-}"
+if [ -n "$ARG" ]; then
+  case "$ARG" in
+    --fast|--affected)
+      DELEGATE_PY=""
+      for cand in python3 python py; do
+        if "$cand" -c "import sys" >/dev/null 2>&1; then DELEGATE_PY="$cand"; break; fi
+      done
+      if [ -z "$DELEGATE_PY" ]; then
+        echo "  FAIL  no python interpreter found on PATH" >&2
+        exit 2
+      fi
+      exec "$DELEGATE_PY" .github/scripts/checklist.py . "$ARG"
+      ;;
+    *)
+      echo "Usage: verify.sh [--fast | --affected]" >&2
+      exit 2
+      ;;
+  esac
+fi
+
 echo "=== Solo-Code-Harness Verification ==="
 if is_wsl; then echo "  (WSL detected — .exe-native tests will SKIP)" ; fi
 echo
@@ -38,12 +60,6 @@ if is_wsl; then
   warn "guard tests (chay 'pytest tools/' tu PowerShell)"
   warn "ruff check (chay 'ruff check .' tu PowerShell)"
 else
-  GUARD_LOG="$TEMP_DIR/guard.log"
-  if python -m pytest tools/test_claude_guard.py -q >"$GUARD_LOG" 2>&1; then
-    ok "guard hook tests  pass"
-  else
-    bad "guard hook tests fail"
-  fi
   # Lint only harness-owned Python; vendored SDKs live at the repo root and
   # are not ours to lint (ruff's own exclude list can't know about them).
   if ruff check tools/ .github/scripts/ >"$TEMP_DIR/ruff.log" 2>&1; then
@@ -139,7 +155,6 @@ done
 if [ -n "$PY" ] && ! is_wsl; then
   if $PY tools/garden.py >"$TEMP_DIR/garden.log" 2>&1; then ok "garden  clean"; else bad "garden co drift"; fi
   if $PY -m pytest tools/ -q >"$TEMP_DIR/harness.log" 2>&1; then ok "harness tests  pass"; else bad "harness tests fail"; fi
-  if $PY tools/test_integration.py >"$TEMP_DIR/integration.log" 2>&1; then ok "integration tests  pass"; else bad "integration tests fail"; fi
 else
   warn "garden + tests (chay tu PowerShell)"
 fi

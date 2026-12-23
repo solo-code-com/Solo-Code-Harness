@@ -20,13 +20,18 @@ a healthy tree); the generator is reached only when that probe finds damage.
 from __future__ import annotations
 
 import importlib
+import json
+import os
 import sys
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
+_REPO_ROOT = ROOT.resolve()
 
 
 def _collect_only(argv: list[str]) -> bool:
@@ -55,8 +60,34 @@ def pytest_sessionstart(session) -> None:  # noqa: ARG001 - pytest's hook signat
     _materialise()
 
 
+def pytest_collection_finish(session) -> None:
+    """Record per-file collected-test counts when the gate asks for them.
+
+    run_coverage() sets HARNESS_TEST_COUNTS_OUT to a temp file so its single
+    coverage run also yields the counts a second `--collect-only` run used to
+    produce. An unset variable keeps a normal pytest run untouched, and an xdist
+    worker returns early because the controller aggregates the collection.
+    """
+    out = os.environ.get("HARNESS_TEST_COUNTS_OUT")
+    if not out:
+        return
+    if hasattr(session.config, "workerinput"):
+        return
+    counts: dict[str, int] = {}
+    for item in session.items:
+        path = item.nodeid.split("::", 1)[0].replace("\\", "/")
+        counts[path] = counts.get(path, 0) + 1
+    Path(out).write_text(json.dumps(counts), encoding="utf-8")
+
+
+@pytest.fixture(scope="session")
+def _shared_state_dir(tmp_path_factory) -> Path:
+    """One temp directory per session; every test still gets its own database."""
+    return tmp_path_factory.mktemp("shared_state")
+
+
 @pytest.fixture(autouse=True)
-def _isolate_shared_state(tmp_path, monkeypatch):
+def _isolate_shared_state(_shared_state_dir, monkeypatch):
     """Point every SharedState at a per-test database.
 
     SharedState defaults to .solocode/shared-state.db, and the delegation
@@ -64,7 +95,7 @@ def _isolate_shared_state(tmp_path, monkeypatch):
     run beside a live delegation fails on the lane limit and writes rows into
     the operator's database.
     """
-    db = tmp_path / "shared-state.db"
+    db = _shared_state_dir / f"{uuid4().hex}.db"
     # Two module objects can exist for this one file: `tools.shared_state` and a
     # bare `shared_state` imported when tools/ is on sys.path itself. They are
     # distinct objects with distinct DB_PATH globals, so patching only the one
@@ -87,8 +118,9 @@ def _isolate_shared_state(tmp_path, monkeypatch):
         monkeypatch.setattr(module, "DB_PATH", db, raising=False)
 
 
-def _restore_modules() -> list[object]:
-    """Both imported copies of tools/restore.py, importing them when needed."""
+@cache
+def _restore_modules() -> tuple[object, ...]:
+    """Both imported copies of tools/restore.py, imported once per session."""
     tools_dir = str(Path(__file__).resolve().parent)
     if tools_dir not in sys.path:  # pragma: no cover - on sys.path in a pytest run
         sys.path.insert(0, tools_dir)
@@ -98,7 +130,7 @@ def _restore_modules() -> list[object]:
             modules.append(importlib.import_module(name))
         except ImportError:  # pragma: no cover - script-dir import path
             continue
-    return modules
+    return tuple(modules)
 
 
 @pytest.fixture(autouse=True)
@@ -115,7 +147,7 @@ def _keep_capture_off_this_checkout(monkeypatch):
     at a test's own tree still runs for real; one aimed at this checkout
     returns a stand-in, so the wrapper's reporting path still executes.
     """
-    repo = ROOT.resolve()
+    repo = _REPO_ROOT
 
     def _inside(path: object) -> bool:
         try:
@@ -134,6 +166,28 @@ def _keep_capture_off_this_checkout(monkeypatch):
         monkeypatch.setattr(module, "capture", guarded)
 
 
+@cache
+def _post_run_check_modules() -> tuple[object, ...]:
+    """Both imported copies of tools/post_run_checks.py, imported once per session."""
+    # The wrappers do `import post_run_checks` (top-level, tools/ is on
+    # sys.path) while other callers use `from tools import post_run_checks`.
+    # Those are two distinct module objects for the same file, so patch both.
+    modules: list[object] = []
+    try:
+        import post_run_checks as top_level
+
+        modules.append(top_level)
+    except ImportError:  # pragma: no cover - script-dir import path
+        pass
+    try:
+        from tools import post_run_checks as packaged
+
+        modules.append(packaged)
+    except ImportError:  # pragma: no cover - defensive
+        pass
+    return tuple(modules)
+
+
 @pytest.fixture(autouse=True)
 def _isolate_existing_test_check(request, monkeypatch):
     """A dirty checkout must not fail a test that merely runs a wrapper.
@@ -148,21 +202,5 @@ def _isolate_existing_test_check(request, monkeypatch):
     """
     if request.node.path.name == "test_post_run_checks.py":
         return
-    # The wrappers do `import post_run_checks` (top-level, tools/ is on
-    # sys.path) while other callers use `from tools import post_run_checks`.
-    # Those are two distinct module objects for the same file, so patch both.
-    modules = []
-    try:
-        import post_run_checks as top_level
-
-        modules.append(top_level)
-    except ImportError:  # pragma: no cover - script-dir import path
-        pass
-    try:
-        from tools import post_run_checks as packaged
-
-        modules.append(packaged)
-    except ImportError:  # pragma: no cover - defensive
-        pass
-    for module in modules:
+    for module in _post_run_check_modules():
         monkeypatch.setattr(module, "existing_test_issues", lambda *args, **kwargs: [])

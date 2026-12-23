@@ -570,11 +570,18 @@ def test_the_conftest_fixture_isolates_every_module_object(tmp_path):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from tools import shared_state as packaged
 
-    assert packaged.DB_PATH.parent == tmp_path
+    # The fixture shares one session-scoped directory across tests while giving
+    # every test a unique database file, so the parent is the sibling
+    # `shared_stateN` directory rather than this test's own tmp_path.
+    session_dir = packaged.DB_PATH.parent
+    assert session_dir != tmp_path
+    assert session_dir.parent == tmp_path.parent
+    assert session_dir.name.startswith("shared_state")
+    assert packaged.DB_PATH.suffix == ".db"
     try:
         import shared_state as bare  # type: ignore[import-not-found]
     except ImportError:  # pragma: no cover - single-object layout
         return
     if bare is packaged:  # pragma: no cover - single-object layout
         return
-    assert bare.DB_PATH.parent == tmp_path
+    assert bare.DB_PATH.parent == session_dir

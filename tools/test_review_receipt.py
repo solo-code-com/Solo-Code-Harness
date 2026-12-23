@@ -546,6 +546,73 @@ def test_advisory_stats_counts_rows_and_ratio(tmp_path: Path, capsys) -> None:
     assert "ratio: 0.5" in out
 
 
+def test_with_advisory_logs_one_row_and_exits_with_verify_code(
+    tmp_path: Path, capsys
+) -> None:
+    """One run yields both outcomes: one advisory row and the real verify exit."""
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _over_threshold(root)
+
+    assert tool.main(["verify", "--with-advisory"], root=root) == 1
+
+    rows = _advisory_rows(tool, root)
+    assert len(rows) == 1
+    assert rows[0]["required"] is True
+    assert rows[0]["had_receipt"] is False
+    assert rows[0]["error"] is None
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["exit_code"] == 1
+    assert payload["verify"]["exit_code"] == 1
+    assert payload["advisory"]["row"] == rows[0]
+    assert "review required" in payload["advisory"]["message"]
+
+
+def test_with_advisory_under_threshold_exits_0_and_logs_one_row(
+    tmp_path: Path, capsys
+) -> None:
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _write(root, "tools/base.py", "one\ntwo\n")
+
+    assert tool.main(["verify", "--with-advisory"], root=root) == 0
+
+    rows = _advisory_rows(tool, root)
+    assert len(rows) == 1
+    assert rows[0]["required"] is False
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["exit_code"] == 0
+    assert payload["advisory"]["message"] is None
+
+
+def test_with_advisory_receipt_error_logs_error_row_and_exits_2(
+    tmp_path: Path, capsys
+) -> None:
+    tool = _load_tool()
+    root = _repo(tmp_path)
+    _over_threshold(root)
+
+    assert tool.main(["verify", "--with-advisory"], root=root, git=MISSING_GIT) == 2
+
+    rows = _advisory_rows(tool, root)
+    assert len(rows) == 1
+    assert rows[0]["error"] is not None
+    assert "git is not available" in rows[0]["error"]
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["exit_code"] == 2
+    assert payload["verify"] is None
+    assert "git is not available" in payload["error"]
+
+
+def test_advisory_and_with_advisory_together_exit_2(tmp_path: Path, capsys) -> None:
+    tool = _load_tool()
+    root = _repo(tmp_path)
+
+    assert tool.main(["verify", "--advisory", "--with-advisory"], root=root) == 2
+    assert "mutually exclusive" in capsys.readouterr().err
+    assert _advisory_rows(tool, root) == []
+
+
 def test_advisory_stats_missing_log_prints_zeros(tmp_path: Path, capsys) -> None:
     """No log yet: stats prints zeros and exits 0."""
     tool = _load_tool()

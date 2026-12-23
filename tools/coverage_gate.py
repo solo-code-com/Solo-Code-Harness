@@ -56,9 +56,11 @@ Usage:
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -68,6 +70,10 @@ BUDGET_FILE = ROOT / "tools" / "config" / "coverage-budget.json"
 #: read from coverage.json's `totals` block. None until a real run sets it, so a
 #: caller that monkeypatched `run_coverage` leaves nothing stale behind.
 LAST_TOTAL_COVERAGE: float | None = None
+#: Collected-test counts from the most recent successful `run_coverage()` call,
+#: stored together with the test paths that run selected (None = whole suite).
+#: Cleared at the start of every run so a failed run never serves stale counts.
+_COLLECTED_COUNTS_CACHE: tuple[list[str] | None, dict[str, int]] | None = None
 COVERAGE_FILE = ROOT / ".coverage"
 
 # Live-API tests: coverage depends on whether the provider answered, so a drop here
@@ -308,6 +314,19 @@ def _test_failure_detail(output: str) -> tuple[int, int, str]:
     return failed, collected + failed, reason or "the suite exited with an error"
 
 
+def _coverage_env() -> dict[str, str]:
+    """Environment for the main coverage run, enabling sysmon on Python 3.12+.
+
+    `COVERAGE_CORE=sysmon` selects coverage.py's lower-overhead core. It is passed
+    only to the main coverage subprocess, never to collect-only or other runs, and
+    an explicit COVERAGE_CORE in the environment always wins.
+    """
+    env = dict(os.environ)
+    if sys.version_info >= (3, 12) and "COVERAGE_CORE" not in os.environ:
+        env["COVERAGE_CORE"] = "sysmon"
+    return env
+
+
 def run_coverage(
     test_paths: list[str] | None = None,
     cov_targets: list[str] | None = None,
@@ -320,25 +339,15 @@ def run_coverage(
     A test subset must pass `cov_targets` as DOTTED module names: `--cov=tools/
     garden.py` makes pytest-cov report "No data to report" and write no
     coverage.json (measured), while `--cov=tools.garden` works.
+    The run also records per-file collected-test counts through the
+    HARNESS_TEST_COUNTS_OUT hook in tools/conftest.py, so collect_test_counts()
+    can reuse them instead of a second collect-only pytest process.
     Also records the run's overall percentage in LAST_TOTAL_COVERAGE when
     coverage.json carries a totals block.
     """
-    global LAST_TOTAL_COVERAGE
+    global LAST_TOTAL_COVERAGE, _COLLECTED_COUNTS_CACHE
     LAST_TOTAL_COVERAGE = None
-
-    # Check if pytest-cov is available
-    check_proc = subprocess.run(
-        [sys.executable, "-m", "pytest", "--version"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-
-    if check_proc.returncode != 0:
-        raise RuntimeError(
-            "pytest not installed. Install with: pip install pytest pytest-cov"
-        )
+    _COLLECTED_COUNTS_CACHE = None
 
     selected = ["tools/"] if test_paths is None else list(test_paths)
     ignores = [] if test_paths is not None else ["--ignore=deepseek-harness-master"]
@@ -359,52 +368,88 @@ def run_coverage(
         "-q",
     ]
 
-    # Run pytest with coverage
-    proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
-        argv,
-        capture_output=True,
-        text=True,
-        # The suite measured ~866s locally (1935 tests) before the coverage
-        # instrumentation, which adds roughly half again. 1800 leaves room for a
-        # slower runner and still finishes inside the outer budget in checklist.py,
-        # which must stay above this number or the inner limit can never be reached.
-        timeout=1800,
-        check=False,
-        cwd=ROOT,
+    counts_fd, counts_name = tempfile.mkstemp(
+        prefix="harness-test-counts-", suffix=".json"
     )
-
-    # A red suite still writes coverage.json, so measuring after this point would
-    # report a green ratchet over a failing run. Exit codes 1 means "tests failed";
-    # 5 means "no tests collected", which is its own failure here, because a budget
-    # whose tests vanished must not read as maintained.
-    if proc.returncode != 0:
-        failed, collected, summary = _test_failure_detail(proc.stdout or "")
-        if proc.returncode == 5 or collected == 0:
-            raise TestRunFailed("no tests collected", 0)
-        raise TestRunFailed(summary, failed or 1)
-
-    # Coverage writes to coverage.json by default
-    coverage_json = ROOT / "coverage.json"
-
-    if not coverage_json.exists():
-        # Check if pytest-cov is the issue
-        if "--cov" in proc.stderr or "unrecognized arguments" in proc.stderr:
-            raise RuntimeError(
-                "pytest-cov not installed. Install with: pip install pytest-cov"
-            )
-        raise RuntimeError(
-            f"coverage.json not found. pytest output:\n{proc.stdout}\n{proc.stderr}"
-        )
+    os.close(counts_fd)
+    counts_file = Path(counts_name)
+    env = _coverage_env()
+    env["HARNESS_TEST_COUNTS_OUT"] = str(counts_file)
 
     try:
-        data = json.loads(coverage_json.read_text(encoding="utf-8"))
-        totals = data.get("totals")
-        if isinstance(totals, dict) and "percent_covered" in totals:
-            LAST_TOTAL_COVERAGE = round(float(totals["percent_covered"]), 2)
+        # Run pytest with coverage
+        proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            argv,
+            capture_output=True,
+            text=True,
+            env=env,
+            # The suite measured ~866s locally (1935 tests) before the coverage
+            # instrumentation, which adds roughly half again. 1800 leaves room for a
+            # slower runner and still finishes inside the outer budget in checklist.py,
+            # which must stay above this number or the inner limit can never be reached.
+            timeout=1800,
+            check=False,
+            cwd=ROOT,
+        )
+
+        # A missing pytest module is reported as a failed run with the standard
+        # "No module named pytest" message; name the install command instead of
+        # blaming the tests. Case-insensitive because the wording varies by Python.
+        if (
+            proc.returncode != 0
+            and "no module named pytest" in (proc.stderr or "").lower()
+        ):
+            raise RuntimeError(
+                "pytest not installed. Install with: pip install pytest pytest-cov"
+            )
+
+        # A red suite still writes coverage.json, so measuring after this point would
+        # report a green ratchet over a failing run. Exit codes 1 means "tests failed";
+        # 5 means "no tests collected", which is its own failure here, because a budget
+        # whose tests vanished must not read as maintained.
+        if proc.returncode != 0:
+            failed, collected, summary = _test_failure_detail(proc.stdout or "")
+            if proc.returncode == 5 or collected == 0:
+                raise TestRunFailed("no tests collected", 0)
+            raise TestRunFailed(summary, failed or 1)
+
+        # Coverage writes to coverage.json by default
+        coverage_json = ROOT / "coverage.json"
+
+        if not coverage_json.exists():
+            # Check if pytest-cov is the issue
+            if "--cov" in proc.stderr or "unrecognized arguments" in proc.stderr:
+                raise RuntimeError(
+                    "pytest-cov not installed. Install with: pip install pytest-cov"
+                )
+            raise RuntimeError(
+                f"coverage.json not found. pytest output:\n{proc.stdout}\n{proc.stderr}"
+            )
+
+        try:
+            data = json.loads(coverage_json.read_text(encoding="utf-8"))
+            totals = data.get("totals")
+            if isinstance(totals, dict) and "percent_covered" in totals:
+                LAST_TOTAL_COVERAGE = round(float(totals["percent_covered"]), 2)
+        finally:
+            # Clean up coverage files
+            coverage_json.unlink(missing_ok=True)
+            COVERAGE_FILE.unlink(missing_ok=True)
+
+        # The hook writes the collected counts during this same run; a missing or
+        # unreadable file means the hook did not run, so collect_test_counts() falls
+        # back to its own collect-only subprocess.
+        try:
+            collected_counts = json.loads(counts_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            collected_counts = {}
+        if isinstance(collected_counts, dict) and collected_counts:
+            _COLLECTED_COUNTS_CACHE = (
+                None if test_paths is None else list(test_paths),
+                collected_counts,
+            )
     finally:
-        # Clean up coverage files
-        coverage_json.unlink(missing_ok=True)
-        COVERAGE_FILE.unlink(missing_ok=True)
+        counts_file.unlink(missing_ok=True)
 
     # Extract per-file coverage
     files_coverage = {}
@@ -556,16 +601,35 @@ def affected_coverage(changed: list[str]) -> int:
 def collect_test_counts(test_paths: list[str] | None = None) -> dict[str, int]:
     """Count how many tests each test file collects on this platform.
 
-    `pytest --collect-only -q` prints one `path::test_name` line per collected test,
-    plus a trailing `N tests collected` summary that contains no `::` and is ignored
-    by construction. A run that fails prints one warning and returns {} rather than
-    reporting "no tests", so a collection error can never make the count check look
-    satisfied.
+    Reuses the counts recorded by the most recent successful `run_coverage()`
+    when that run covers the request: a whole-suite cache serves only a
+    whole-suite request, and a subset cache is filtered to the requested paths
+    only when the cached run selected those same paths. Otherwise this falls
+    back to `pytest --collect-only -q -p no:cacheprovider`.
+
+    The collect-only fallback prints one `path::test_name` line per collected
+    test, plus a trailing `N tests collected` summary that contains no `::` and
+    is ignored by construction. A run that fails prints one warning and returns
+    {} rather than reporting "no tests", so a collection error can never make
+    the count check look satisfied.
 
     `test_paths` narrows the collection to those files; the caller passes the same
     repo-relative paths the coverage run used. Existing callers pass nothing and keep
     the whole-suite behaviour.
     """
+    if _COLLECTED_COUNTS_CACHE is not None:
+        cached_selected, cached_counts = _COLLECTED_COUNTS_CACHE
+        if test_paths is None:
+            if cached_selected is None:
+                return dict(cached_counts)
+        elif cached_selected is not None and list(test_paths) == cached_selected:
+            requested = {Path(path).as_posix() for path in test_paths}
+            return {
+                path: count
+                for path, count in cached_counts.items()
+                if path in requested
+            }
+
     selected = ["tools/"] if test_paths is None else list(test_paths)
     try:
         proc = subprocess.run(  # noqa: S603 - fixed argv, no shell

@@ -71,6 +71,7 @@ Usage:
     python tools/review_receipt.py verify
     python tools/review_receipt.py verify --json
     python tools/review_receipt.py verify --advisory
+    python tools/review_receipt.py verify --with-advisory
     python tools/review_receipt.py stats
 """
 
@@ -824,6 +825,45 @@ def _append_advisory_row(root: Path, row: dict[str, object]) -> None:
         pass
 
 
+def _new_advisory_row() -> dict[str, object]:
+    """The advisory row every measurement starts from, before verify() runs."""
+    return {
+        "ts": _utc_now(),
+        "required": False,
+        "had_receipt": False,
+        "changed_files": 0,
+        "changed_lines": 0,
+        "tree_hash": "",
+        "error": None,
+    }
+
+
+def _apply_verify_result(
+    row: dict[str, object], result: dict[str, object]
+) -> str | None:
+    """Fill `row` from one verify() verdict and return the advisory message.
+
+    Shared by `verify --advisory` and `verify --with-advisory` so the row
+    fields and the firing message cannot drift apart. Returns None when review
+    is not required or a receipt exists.
+    """
+    required = bool(result["required"])
+    row["required"] = required
+    row["changed_files"] = result["changed_files"]
+    row["changed_lines"] = result["changed_lines"]
+    row["tree_hash"] = str(result["tree_hash"])
+    had_receipt = required and result.get("receipt") is not None
+    row["had_receipt"] = had_receipt
+    if required and not had_receipt:
+        return (
+            f"[review-advisory] review required: {result['changed_files']} "
+            f"file(s) / {result['changed_lines']} line(s), no receipt for "
+            f"{result['tree_hash']} - run: python tools/review_receipt.py "
+            "record --reviewer NAME --model MODEL"
+        )
+    return None
+
+
 def advisory_verify(root: Path = ROOT, git: str = GIT, verbose: bool = False) -> int:
     """Measure instead of gate: the same decision as verify, never non-zero.
 
@@ -833,33 +873,12 @@ def advisory_verify(root: Path = ROOT, git: str = GIT, verbose: bool = False) ->
     `error` field rather than an exit code, so the measurement never blocks a
     commit.
     """
-    row: dict[str, object] = {
-        "ts": _utc_now(),
-        "required": False,
-        "had_receipt": False,
-        "changed_files": 0,
-        "changed_lines": 0,
-        "tree_hash": "",
-        "error": None,
-    }
+    row = _new_advisory_row()
     try:
         result = verify(root, git)
-        required = bool(result["required"])
-        row["required"] = required
-        row["changed_files"] = result["changed_files"]
-        row["changed_lines"] = result["changed_lines"]
-        row["tree_hash"] = str(result["tree_hash"])
-        had_receipt = required and result.get("receipt") is not None
-        row["had_receipt"] = had_receipt
-
-        if required and not had_receipt:
-            print(
-                f"[review-advisory] review required: {result['changed_files']} "
-                f"file(s) / {result['changed_lines']} line(s), no receipt for "
-                f"{result['tree_hash']} - run: python tools/review_receipt.py "
-                "record --reviewer NAME --model MODEL",
-                file=sys.stderr,
-            )
+        message = _apply_verify_result(row, result)
+        if message is not None:
+            print(message, file=sys.stderr)
         elif verbose:
             print(result["reason"])
     except ReceiptError as exc:
@@ -867,6 +886,40 @@ def advisory_verify(root: Path = ROOT, git: str = GIT, verbose: bool = False) ->
 
     _append_advisory_row(root, row)
     return 0
+
+
+def verify_with_advisory(
+    root: Path = ROOT, git: str = GIT
+) -> tuple[int, dict[str, object]]:
+    """Run verify() once, append one advisory row, and return the real verdict.
+
+    The hook runner needs both outcomes from one subprocess: the advisory
+    measurement and the real verify gate. `verify` is computed exactly once, the
+    row is built by the same helper `--advisory` uses, and the returned exit code
+    is verify's own, so an operational failure (ReceiptError) still exits 2 while
+    its row records the error.
+    """
+    row = _new_advisory_row()
+    try:
+        result = verify(root, git)
+    except ReceiptError as exc:
+        row["error"] = str(exc)
+        _append_advisory_row(root, row)
+        return 2, {
+            "advisory": {"row": row, "message": None},
+            "verify": None,
+            "error": str(exc),
+            "exit_code": 2,
+        }
+
+    message = _apply_verify_result(row, result)
+    _append_advisory_row(root, row)
+    exit_code = int(result["exit_code"])
+    return exit_code, {
+        "advisory": {"row": row, "message": message},
+        "verify": result,
+        "exit_code": exit_code,
+    }
 
 
 def stats(root: Path = ROOT) -> dict[str, object]:
@@ -961,6 +1014,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="measure without blocking: always exit 0 and log one row",
     )
     check.add_argument(
+        "--with-advisory",
+        action="store_true",
+        help=(
+            "one verify run that also logs one advisory row and prints both "
+            "outcomes as JSON; exits with the real verify code"
+        ),
+    )
+    check.add_argument(
         "--verbose",
         action="store_true",
         help="with --advisory, also print when review is not required or present",
@@ -973,6 +1034,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None, root: Path = ROOT, git: str = GIT) -> int:
     """CLI entry point. `root` and `git` exist so tests can fence a temp repo."""
     args = build_parser().parse_args(argv)
+
+    if args.command == "verify" and args.advisory and args.with_advisory:
+        print(
+            "[FAIL] --advisory and --with-advisory are mutually exclusive",
+            file=sys.stderr,
+        )
+        return 2
 
     try:
         if args.command == "record":
@@ -994,6 +1062,10 @@ def main(argv: list[str] | None = None, root: Path = ROOT, git: str = GIT) -> in
             print(f"ratio: {report['ratio']}")
             print(f"most recent required-without-receipt: {report['most_recent']}")
             return 0
+        if args.command == "verify" and args.with_advisory:
+            code, payload = verify_with_advisory(root, git)
+            print(json.dumps(payload, indent=2))
+            return code
         if args.advisory:
             return advisory_verify(root, git, args.verbose)
         result = verify(root, git)
