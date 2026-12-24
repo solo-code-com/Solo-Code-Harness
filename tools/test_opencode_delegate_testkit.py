@@ -10,9 +10,7 @@ Not collected by pytest (the module name does not start with ``test_``).
 
 from __future__ import annotations
 
-import json
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 
@@ -25,6 +23,7 @@ for _entry in (str(ROOT), str(TOOLS)):
         sys.path.insert(0, _entry)
 
 import session_registry  # noqa: E402
+from _delegate_test_helpers import _FakeProc, _usage_rows  # noqa: E402,F401
 
 from tools import opencode_delegate  # noqa: E402
 
@@ -99,68 +98,6 @@ def real_post_run_checks():
     """Opt out of _stub_post_run_checks for tests that exercise the checker."""
 
 
-class _FakeProc:
-    """A complete subprocess.Popen stand-in.
-
-    Patching subprocess.Popen is process-wide, and admission reclaim reaches
-    subprocess.run through session_registry._is_zombie on POSIX, so the double
-    must satisfy run()'s protocol, not only the delegate's communicate() call.
-    """
-
-    def __init__(
-        self,
-        *args,
-        stdout="",
-        stderr="",
-        returncode=0,
-        pid=4242,
-        timeout=False,
-        **_kwargs,
-    ):
-        # run() reads process.args when it builds its CompletedProcess.
-        self.args = args[0] if args else []
-        self.pid = pid
-        self.returncode = None
-        self._stdout = stdout
-        self._stderr = stderr
-        self._returncode = returncode
-        self._timeout = timeout
-        self._child_created = True
-        self.killed = False
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_exc):
-        return False
-
-    def communicate(self, input=None, timeout: int | None = None):
-        if self._timeout:
-            # One-shot: in a real run the timeout path kills the tree, so the next
-            # communicate() returns instead of raising again.
-            self._timeout = False
-            raise subprocess.TimeoutExpired(cmd="opencode", timeout=timeout or 0)
-        self.returncode = self._returncode
-        return self._stdout, self._stderr
-
-    def poll(self):
-        return self._returncode
-
-    def wait(self, timeout=None):
-        return self._returncode
-
-    def kill(self):
-        self.killed = True
-
-
-def _usage_rows(path: Path) -> list[dict]:
-    return [
-        json.loads(line)
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-
-
 # ── post-run scope report ────────────────────────────────────────────────────
 
 
@@ -176,6 +113,24 @@ def _reach_the_wrapper(monkeypatch, tmp_path):
         "resolve_model",
         lambda **kw: kw.get("model") or opencode_delegate.DEFAULT_MODEL,
     )
+
+
+def _reach_post_run(monkeypatch, tmp_path):
+    """main() with a stubbed snapshot, porcelain and post-run checks."""
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
+    _reach_the_wrapper(monkeypatch, tmp_path)
+    monkeypatch.setattr(opencode_delegate, "_snapshot", lambda _root: {})
+    monkeypatch.setattr(opencode_delegate, "_git_porcelain", lambda _root: "")
+    monkeypatch.setattr(opencode_delegate, "_porcelain_or_none", lambda _root: "")
+    try:
+        import post_run_checks
+
+        monkeypatch.setattr(post_run_checks, "main", lambda _argv: 0)
+    except ImportError:
+        pass
+    return ws
 
 
 def _ok_result() -> dict:

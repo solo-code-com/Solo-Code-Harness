@@ -11,9 +11,9 @@
 [harness]
 version = "4.4.0"
 source = "solo-code-io/solo-code-cli"
-generated_at = "2026-12-24T04:11:49Z"
+generated_at = "2026-12-24T05:18:57Z"
 mode = "root"
-content_fingerprint = "sha256:ef713b3429fd990abdadbe0ea02b75b1e5798ec3f473e13b63f23f7f4427583c"
+content_fingerprint = "sha256:4cf5ed67fd6167ae42b5a1b9a4f0b9812a4dcc10f6ecee45ba79dedc49c8ec20"
 # sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
 
 # --- ENGINE STATUS (v4.4.0) ---
@@ -79,6 +79,7 @@ paths = [
     "tools/__init__.py",
     "tools/_common.py",
     "tools/_delegate_core.py",
+    "tools/_delegate_test_helpers.py",
     "tools/affected_tests.py",
     "tools/agent_scope.py",
     "tools/antigravity_delegate.py",

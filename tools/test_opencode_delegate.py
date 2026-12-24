@@ -35,9 +35,14 @@ import protected_state  # noqa: E402
 import restore  # noqa: E402
 import session_control  # noqa: E402
 import session_registry  # noqa: E402
+from _delegate_test_helpers import (  # noqa: E402
+    _control_repo,
+    _handoff_repo,
+)
 from test_opencode_delegate_testkit import (  # noqa: E402
     _FakeProc,
     _ok_result,
+    _reach_post_run,
     _reach_the_wrapper,
     _registry_into_tmp,  # noqa: F401
     _scope_argv,
@@ -47,61 +52,50 @@ from test_opencode_delegate_testkit import (  # noqa: E402
     no_real_kilo_arm,  # noqa: F401
 )
 
-from tools import context_pack, opencode_delegate, shared_state  # noqa: E402
+from tools import opencode_delegate, shared_state  # noqa: E402
 
 
-def test_prefer_real_executable_ignores_retired_v1_package(tmp_path):
+@pytest.mark.parametrize(
+    ("filename", "platform", "wrapped", "expected"),
+    [
+        (
+            "opencode.cmd",
+            "win32",
+            "node_modules/opencode-ai/bin/opencode.exe",
+            "opencode.cmd",
+        ),
+        (
+            "opencode.cmd",
+            "win32",
+            "node_modules/@opencode/cli/bin/opencode.exe",
+            "node_modules/@opencode/cli/bin/opencode.exe",
+        ),
+        ("opencode.cmd", "win32", None, "opencode.cmd"),
+        ("opencode.exe", "win32", None, "opencode.exe"),
+        ("opencode", "linux", None, "opencode"),
+    ],
+    ids=[
+        "ignores-retired-v1-package",
+        "resolves-v2-npm-shim",
+        "keeps-shim-without-wrapped-exe",
+        "ignores-non-shim",
+        "noop-on-posix",
+    ],
+)
+def test_prefer_real_executable(tmp_path, filename, platform, wrapped, expected):
     # The v1 package `opencode-ai` is no longer a recognised wrapper target: the
     # v2 cutover resolves only `@opencode/cli`, so a shim wrapping only v1 stays
     # a shim rather than silently launching the old CLI.
-    shim = tmp_path / "opencode.cmd"
+    shim = tmp_path / filename
     shim.write_text("@echo off\n", encoding="utf-8")
-    v1 = tmp_path / "node_modules" / "opencode-ai" / "bin" / "opencode.exe"
-    v1.parent.mkdir(parents=True)
-    v1.write_text("", encoding="utf-8")
+    if wrapped is not None:
+        real = tmp_path / wrapped
+        real.parent.mkdir(parents=True)
+        real.write_text("", encoding="utf-8")
 
     assert opencode_delegate._prefer_real_executable(
-        str(shim), platform="win32"
-    ) == str(shim)
-
-
-def test_prefer_real_executable_resolves_v2_npm_shim(tmp_path):
-    shim = tmp_path / "opencode.cmd"
-    shim.write_text("@echo off\n", encoding="utf-8")
-    real = tmp_path / "node_modules" / "@opencode" / "cli" / "bin" / "opencode.exe"
-    real.parent.mkdir(parents=True)
-    real.write_text("", encoding="utf-8")
-
-    assert opencode_delegate._prefer_real_executable(
-        str(shim), platform="win32"
-    ) == str(real)
-
-
-def test_prefer_real_executable_keeps_shim_without_wrapped_exe(tmp_path):
-    shim = tmp_path / "opencode.cmd"
-    shim.write_text("@echo off\n", encoding="utf-8")
-
-    assert opencode_delegate._prefer_real_executable(
-        str(shim), platform="win32"
-    ) == str(shim)
-
-
-def test_prefer_real_executable_ignores_non_shim(tmp_path):
-    exe = tmp_path / "opencode.exe"
-    exe.write_text("", encoding="utf-8")
-
-    assert opencode_delegate._prefer_real_executable(str(exe), platform="win32") == str(
-        exe
-    )
-
-
-def test_prefer_real_executable_noop_on_posix(tmp_path):
-    shim = tmp_path / "opencode"
-    shim.write_text("", encoding="utf-8")
-
-    assert opencode_delegate._prefer_real_executable(
-        str(shim), platform="linux"
-    ) == str(shim)
+        str(shim), platform=platform
+    ) == str(tmp_path / expected)
 
 
 # ── model resolution ──────────────────────────────────────────────────────────
@@ -115,50 +109,33 @@ class _FakeEngine:
         return {"solocode-orchestrator": {"model": "openrouter/jev-router"}}
 
 
-def test_resolve_model_gives_the_orchestrator_its_own_model(monkeypatch):
-    monkeypatch.setattr(opencode_delegate, "_load_sibling", lambda name: _FakeEngine())
-
-    assert (
-        opencode_delegate.resolve_model(
-            free=False, model=None, agent="solocode-orchestrator"
+@pytest.mark.parametrize(
+    ("free", "model", "agent", "patch", "expected"),
+    [
+        (False, None, "solocode-orchestrator", "sibling", "openrouter/jev-router"),
+        (False, "opencode-go/x", "solocode-orchestrator", None, "opencode-go/x"),
+        (False, None, "solo-code-engineer", None, None),
+        (True, "m", "solocode-orchestrator", None, opencode_delegate.FREE_MODEL),
+        (False, None, None, "override", opencode_delegate.DEFAULT_MODEL),
+    ],
+    ids=[
+        "orchestrator-own-model",
+        "explicit-model",
+        "other-agents-alone",
+        "free-wins",
+        "default-without-agent",
+    ],
+)
+def test_resolve_model(monkeypatch, free, model, agent, patch, expected):
+    if patch == "sibling":
+        monkeypatch.setattr(
+            opencode_delegate, "_load_sibling", lambda name: _FakeEngine()
         )
-        == "openrouter/jev-router"
-    )
-
-
-def test_resolve_model_prefers_an_explicit_model():
-    assert (
-        opencode_delegate.resolve_model(
-            free=False, model="opencode-go/x", agent="solocode-orchestrator"
-        )
-        == "opencode-go/x"
-    )
-
-
-def test_resolve_model_leaves_other_agents_alone():
-    assert (
-        opencode_delegate.resolve_model(
-            free=False, model=None, agent="solo-code-engineer"
-        )
-        is None
-    )
-
-
-def test_resolve_model_free_wins_over_everything():
-    assert (
-        opencode_delegate.resolve_model(
-            free=True, model="m", agent="solocode-orchestrator"
-        )
-        == opencode_delegate.FREE_MODEL
-    )
-
-
-def test_resolve_model_defaults_without_agent_or_override(monkeypatch):
-    monkeypatch.setattr(opencode_delegate, "_model_override", lambda role: None)
+    elif patch == "override":
+        monkeypatch.setattr(opencode_delegate, "_model_override", lambda role: None)
 
     assert (
-        opencode_delegate.resolve_model(free=False, model=None, agent=None)
-        == opencode_delegate.DEFAULT_MODEL
+        opencode_delegate.resolve_model(free=free, model=model, agent=agent) == expected
     )
 
 
@@ -889,98 +866,113 @@ def test_main_returns_1_when_no_windows_binary_exists(monkeypatch, tmp_path, cap
     assert "not found" in capsys.readouterr().err
 
 
-def test_find_opencode_binary_prefers_the_bundled_workspace_exe(monkeypatch, tmp_path):
-    candidate = (
-        tmp_path
-        / ".solocode"
-        / "npm"
-        / "node_modules"
-        / "@opencode"
-        / "cli"
-        / "bin"
-        / "opencode.exe"
-    )
-    candidate.parent.mkdir(parents=True)
-    candidate.write_text("", encoding="utf-8")
-    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path)
-    monkeypatch.setattr(opencode_delegate.os, "access", lambda _p, _m: True)
-    monkeypatch.setattr(opencode_delegate.shutil, "which", lambda _name: None)
-
-    assert opencode_delegate.find_opencode_binary() == str(candidate)
-
-
-def test_find_opencode_binary_falls_back_to_the_posix_bin_shim(monkeypatch, tmp_path):
-    candidate = tmp_path / ".solocode" / "npm" / "node_modules" / ".bin" / "opencode"
-    candidate.parent.mkdir(parents=True)
-    candidate.write_text("", encoding="utf-8")
-    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path)
-    monkeypatch.setattr(opencode_delegate.os, "access", lambda _p, _m: True)
-    monkeypatch.setattr(opencode_delegate.shutil, "which", lambda _name: None)
-
-    assert opencode_delegate.find_opencode_binary() == str(candidate)
-
-
-def test_find_opencode_binary_returns_a_path_hit_on_windows(monkeypatch, tmp_path):
-    exe = tmp_path / "opencode.exe"
-    exe.write_text("", encoding="utf-8")
-    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path / "empty-root")
-    monkeypatch.setattr(opencode_delegate.sys, "platform", "win32")
+@pytest.mark.parametrize(
+    ("files", "root", "platform", "which", "access", "expected", "forbidden"),
+    [
+        (
+            (".solocode/npm/node_modules/@opencode/cli/bin/opencode.exe",),
+            "tmp",
+            None,
+            {},
+            True,
+            ".solocode/npm/node_modules/@opencode/cli/bin/opencode.exe",
+            None,
+        ),
+        (
+            (".solocode/npm/node_modules/.bin/opencode",),
+            "tmp",
+            None,
+            {},
+            True,
+            ".solocode/npm/node_modules/.bin/opencode",
+            None,
+        ),
+        (
+            ("opencode.exe",),
+            "empty-root",
+            "win32",
+            {"opencode": "opencode.exe"},
+            None,
+            "opencode.exe",
+            None,
+        ),
+        (
+            (
+                "node/node",
+                "node/node_modules/@opencode/cli/bin/opencode.exe",
+            ),
+            "empty-root",
+            "linux",
+            {
+                "opencode": "/mnt/c/Users/u/opencode",
+                "node": "node/node",
+            },
+            None,
+            "node/node_modules/@opencode/cli/bin/opencode.exe",
+            "/mnt/c/Users/u/opencode",
+        ),
+        (
+            (
+                "node/node",
+                "node/node_modules/@opencode/cli/bin/opencode.exe",
+            ),
+            "empty-root",
+            None,
+            {"node": "node/node"},
+            None,
+            "node/node_modules/@opencode/cli/bin/opencode.exe",
+            None,
+        ),
+        (
+            (),
+            "empty-root",
+            None,
+            {},
+            False,
+            None,
+            None,
+        ),
+    ],
+    ids=[
+        "bundled-workspace-exe",
+        "posix-bin-shim",
+        "path-hit-on-windows",
+        "skips-wsl-mount-hit",
+        "cli-next-to-node",
+        "nothing-installed",
+    ],
+)
+def test_find_opencode_binary(
+    monkeypatch, tmp_path, files, root, platform, which, access, expected, forbidden
+):
+    for relative in files:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("", encoding="utf-8")
     monkeypatch.setattr(
-        opencode_delegate.shutil,
-        "which",
-        lambda name: str(exe) if name == "opencode" else None,
+        opencode_delegate, "ROOT", tmp_path if root == "tmp" else tmp_path / root
     )
+    if platform is not None:
+        monkeypatch.setattr(opencode_delegate.sys, "platform", platform)
+    if access is not None:
+        monkeypatch.setattr(opencode_delegate.os, "access", lambda _p, _m: access)
 
-    assert opencode_delegate.find_opencode_binary() == str(exe)
+    def which_lookup(name):
+        hit = which.get(name)
+        if hit is None:
+            return None
+        return hit if hit.startswith("/") else str(tmp_path / hit)
 
-
-def test_find_opencode_binary_skips_a_wsl_mount_hit(monkeypatch, tmp_path):
-    node = tmp_path / "node" / "node"
-    node.parent.mkdir()
-    node.write_text("", encoding="utf-8")
-    candidate = (
-        node.parent / "node_modules" / "@opencode" / "cli" / "bin" / "opencode.exe"
-    )
-    candidate.parent.mkdir(parents=True)
-    candidate.write_text("", encoding="utf-8")
-    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path / "empty-root")
-    monkeypatch.setattr(opencode_delegate.sys, "platform", "linux")
-    hits = {"opencode": "/mnt/c/Users/u/opencode", "node": str(node)}
-    monkeypatch.setattr(opencode_delegate.shutil, "which", lambda name: hits.get(name))
+    monkeypatch.setattr(opencode_delegate.shutil, "which", which_lookup)
 
     found = opencode_delegate.find_opencode_binary()
 
-    assert found == str(candidate)
-    assert found != "/mnt/c/Users/u/opencode"
-
-
-def test_find_opencode_binary_finds_the_cli_next_to_node(monkeypatch, tmp_path):
-    node = tmp_path / "node" / "node"
-    node.parent.mkdir()
-    node.write_text("", encoding="utf-8")
-    candidate = (
-        node.parent / "node_modules" / "@opencode" / "cli" / "bin" / "opencode.exe"
-    )
-    candidate.parent.mkdir(parents=True)
-    candidate.write_text("", encoding="utf-8")
-    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path / "empty-root")
-    monkeypatch.setattr(
-        opencode_delegate.shutil,
-        "which",
-        lambda name: str(node) if name == "node" else None,
-    )
-
-    assert opencode_delegate.find_opencode_binary() == str(candidate)
-
-
-def test_find_opencode_binary_returns_none_when_nothing_is_installed(
-    monkeypatch, tmp_path
-):
-    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path / "empty-root")
-    monkeypatch.setattr(opencode_delegate.os, "access", lambda _p, _m: False)
-    monkeypatch.setattr(opencode_delegate.shutil, "which", lambda _name: None)
-
-    assert opencode_delegate.find_opencode_binary() is None
+    if expected is None:
+        assert found is None
+    else:
+        assert found == str(tmp_path / expected)
+    if forbidden is not None:
+        assert found != forbidden
 
 
 # ── --record-receipt ─────────────────────────────────────────────────────────
@@ -1059,21 +1051,25 @@ def test_record_receipt_marks_a_failed_run(monkeypatch, tmp_path, capsys):
     assert "Error: worker exploded" in capsys.readouterr().err
 
 
-def test_the_run_log_never_claims_auto_for_the_orchestrator():
+@pytest.mark.parametrize(
+    ("agent", "model", "expected_agent", "expects_auto"),
+    [
+        (None, "opencode-go/deepseek-v4.1-flash", "solocode-orchestrator", False),
+        ("solo-code-engineer", "m", "solo-code-engineer", True),
+    ],
+    ids=["orchestrator-no-auto", "writable-agent-auto"],
+)
+def test_the_run_log_describes_agent_and_auto(
+    agent, model, expected_agent, expects_auto
+):
     """The log is built from the same resolver as the argv, so it cannot claim --auto."""
-    log = opencode_delegate._describe_run(
-        None, "opencode-go/deepseek-v4.1-flash", "win"
-    )
+    log = opencode_delegate._describe_run(agent, model, "win")
 
-    assert "--agent solocode-orchestrator" in log
-    assert "--auto" not in log
-
-
-def test_the_run_log_marks_auto_for_a_writable_agent():
-    log = opencode_delegate._describe_run("solo-code-engineer", "m", "win")
-
-    assert "--agent solo-code-engineer" in log
-    assert "--auto" in log
+    assert f"--agent {expected_agent}" in log
+    if expects_auto:
+        assert "--auto" in log
+    else:
+        assert "--auto" not in log
 
 
 def test_destructive_prompt_is_refused_before_spawning(monkeypatch, tmp_path, capsys):
@@ -1109,20 +1105,7 @@ def test_credential_path_prompt_is_refused_before_spawning(
 def test_allow_credential_paths_bypasses_credential_check(
     monkeypatch, tmp_path, capsys
 ):
-    ws = tmp_path / "ws"
-    (ws / "src").mkdir(parents=True)
-    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
-    _reach_the_wrapper(monkeypatch, tmp_path)
-    monkeypatch.setattr(opencode_delegate, "_snapshot", lambda _root: {})
-    monkeypatch.setattr(opencode_delegate, "_git_porcelain", lambda _root: "")
-    monkeypatch.setattr(opencode_delegate, "_porcelain_or_none", lambda _root: "")
-
-    try:
-        import post_run_checks
-
-        monkeypatch.setattr(post_run_checks, "main", lambda _argv: 0)
-    except ImportError:
-        pass
+    ws = _reach_post_run(monkeypatch, tmp_path)
 
     called: list[str] = []
 
@@ -1155,20 +1138,7 @@ def test_allow_credential_paths_bypasses_credential_check(
 
 
 def test_protected_state_change_blocks_the_run(monkeypatch, tmp_path, capsys):
-    ws = tmp_path / "ws"
-    (ws / "src").mkdir(parents=True)
-    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
-    _reach_the_wrapper(monkeypatch, tmp_path)
-    monkeypatch.setattr(opencode_delegate, "_snapshot", lambda _root: {})
-    monkeypatch.setattr(opencode_delegate, "_git_porcelain", lambda _root: "")
-    monkeypatch.setattr(opencode_delegate, "_porcelain_or_none", lambda _root: "")
-
-    try:
-        import post_run_checks
-
-        monkeypatch.setattr(post_run_checks, "main", lambda _argv: 0)
-    except ImportError:
-        pass
+    ws = _reach_post_run(monkeypatch, tmp_path)
 
     monkeypatch.setattr(
         opencode_delegate, "run_opencode_cli", lambda **_kw: _ok_result()
@@ -1202,20 +1172,7 @@ def test_protected_state_change_blocks_the_run(monkeypatch, tmp_path, capsys):
 
 
 def test_protected_state_unchanged_lets_the_run_finish(monkeypatch, tmp_path):
-    ws = tmp_path / "ws"
-    (ws / "src").mkdir(parents=True)
-    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
-    _reach_the_wrapper(monkeypatch, tmp_path)
-    monkeypatch.setattr(opencode_delegate, "_snapshot", lambda _root: {})
-    monkeypatch.setattr(opencode_delegate, "_git_porcelain", lambda _root: "")
-    monkeypatch.setattr(opencode_delegate, "_porcelain_or_none", lambda _root: "")
-
-    try:
-        import post_run_checks
-
-        monkeypatch.setattr(post_run_checks, "main", lambda _argv: 0)
-    except ImportError:
-        pass
+    ws = _reach_post_run(monkeypatch, tmp_path)
 
     monkeypatch.setattr(
         opencode_delegate, "run_opencode_cli", lambda **_kw: _ok_result()
@@ -1237,21 +1194,9 @@ def test_protected_state_unchanged_lets_the_run_finish(monkeypatch, tmp_path):
     assert code == 0
 
 
-def test_ignored_write_blocks_the_run(monkeypatch, tmp_path, capsys):
-    ws = tmp_path / "ws"
-    (ws / "src").mkdir(parents=True)
-    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
-    _reach_the_wrapper(monkeypatch, tmp_path)
-    monkeypatch.setattr(opencode_delegate, "_snapshot", lambda _root: {})
-    monkeypatch.setattr(opencode_delegate, "_git_porcelain", lambda _root: "")
-    monkeypatch.setattr(opencode_delegate, "_porcelain_or_none", lambda _root: "")
-
-    try:
-        import post_run_checks
-
-        monkeypatch.setattr(post_run_checks, "main", lambda _argv: 0)
-    except ImportError:
-        pass
+@pytest.mark.parametrize("allow", [False, True], ids=["blocked", "allowed-by-flag"])
+def test_ignored_write_gate(monkeypatch, tmp_path, capsys, allow):
+    ws = _reach_post_run(monkeypatch, tmp_path)
 
     monkeypatch.setattr(
         opencode_delegate, "run_opencode_cli", lambda **_kw: _ok_result()
@@ -1262,86 +1207,32 @@ def test_ignored_write_blocks_the_run(monkeypatch, tmp_path, capsys):
         lambda _root, _since: ["node_modules/pkg/index.js"],
     )
 
-    code = opencode_delegate.main(
-        [
-            "do task",
-            "--no-guardrail",
-            "--cascade",
-            "off",
-            "--directory",
-            str(ws / "src"),
-        ]
-    )
-    assert code == 3
+    argv = ["do task", "--no-guardrail", "--cascade", "off"]
+    if allow:
+        argv.append("--allow-ignored-writes")
+    argv += ["--directory", str(ws / "src")]
+    code = opencode_delegate.main(argv)
+
     err = capsys.readouterr().err
-    assert (
-        "[ignored-writes] the run wrote into a generated tree: node_modules/pkg/index.js"
-        in err
-    )
-    assert (
-        "[ignored-writes] re-run with --allow-ignored-writes if that was intended"
-        in err
-    )
-
-
-def test_ignored_write_allowed_by_flag(monkeypatch, tmp_path, capsys):
-    ws = tmp_path / "ws"
-    (ws / "src").mkdir(parents=True)
-    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
-    _reach_the_wrapper(monkeypatch, tmp_path)
-    monkeypatch.setattr(opencode_delegate, "_snapshot", lambda _root: {})
-    monkeypatch.setattr(opencode_delegate, "_git_porcelain", lambda _root: "")
-    monkeypatch.setattr(opencode_delegate, "_porcelain_or_none", lambda _root: "")
-
-    try:
-        import post_run_checks
-
-        monkeypatch.setattr(post_run_checks, "main", lambda _argv: 0)
-    except ImportError:
-        pass
-
-    monkeypatch.setattr(
-        opencode_delegate, "run_opencode_cli", lambda **_kw: _ok_result()
-    )
-    monkeypatch.setattr(
-        protected_state,
-        "recent_ignored_writes",
-        lambda _root, _since: ["node_modules/pkg/index.js"],
-    )
-
-    code = opencode_delegate.main(
-        [
-            "do task",
-            "--no-guardrail",
-            "--allow-ignored-writes",
-            "--cascade",
-            "off",
-            "--directory",
-            str(ws / "src"),
-        ]
-    )
-    assert code == 0
-    err = capsys.readouterr().err
-    assert "[ignored-writes] allowed: node_modules/pkg/index.js" in err
+    if allow:
+        assert code == 0
+        assert "[ignored-writes] allowed: node_modules/pkg/index.js" in err
+    else:
+        assert code == 3
+        assert (
+            "[ignored-writes] the run wrote into a generated tree: node_modules/pkg/index.js"
+            in err
+        )
+        assert (
+            "[ignored-writes] re-run with --allow-ignored-writes if that was intended"
+            in err
+        )
 
 
 def test_protected_state_still_checked_with_allow_control_paths(
     monkeypatch, tmp_path, capsys
 ):
-    ws = tmp_path / "ws"
-    (ws / "src").mkdir(parents=True)
-    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
-    _reach_the_wrapper(monkeypatch, tmp_path)
-    monkeypatch.setattr(opencode_delegate, "_snapshot", lambda _root: {})
-    monkeypatch.setattr(opencode_delegate, "_git_porcelain", lambda _root: "")
-    monkeypatch.setattr(opencode_delegate, "_porcelain_or_none", lambda _root: "")
-
-    try:
-        import post_run_checks
-
-        monkeypatch.setattr(post_run_checks, "main", lambda _argv: 0)
-    except ImportError:
-        pass
+    ws = _reach_post_run(monkeypatch, tmp_path)
 
     monkeypatch.setattr(
         opencode_delegate, "run_opencode_cli", lambda **_kw: _ok_result()
@@ -1376,20 +1267,7 @@ def test_protected_state_still_checked_with_allow_control_paths(
 
 
 def test_snapshot_writes_captures_by_default(monkeypatch, tmp_path, capsys):
-    ws = tmp_path / "ws"
-    (ws / "src").mkdir(parents=True)
-    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
-    _reach_the_wrapper(monkeypatch, tmp_path)
-    monkeypatch.setattr(opencode_delegate, "_snapshot", lambda _root: {})
-    monkeypatch.setattr(opencode_delegate, "_git_porcelain", lambda _root: "")
-    monkeypatch.setattr(opencode_delegate, "_porcelain_or_none", lambda _root: "")
-
-    try:
-        import post_run_checks
-
-        monkeypatch.setattr(post_run_checks, "main", lambda _argv: 0)
-    except ImportError:
-        pass
+    ws = _reach_post_run(monkeypatch, tmp_path)
 
     monkeypatch.setattr(
         opencode_delegate, "run_opencode_cli", lambda **_kw: _ok_result()
@@ -1414,20 +1292,7 @@ def test_snapshot_writes_captures_by_default(monkeypatch, tmp_path, capsys):
 
 
 def test_no_snapshot_writes_skips_capture(monkeypatch, tmp_path, capsys):
-    ws = tmp_path / "ws"
-    (ws / "src").mkdir(parents=True)
-    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
-    _reach_the_wrapper(monkeypatch, tmp_path)
-    monkeypatch.setattr(opencode_delegate, "_snapshot", lambda _root: {})
-    monkeypatch.setattr(opencode_delegate, "_git_porcelain", lambda _root: "")
-    monkeypatch.setattr(opencode_delegate, "_porcelain_or_none", lambda _root: "")
-
-    try:
-        import post_run_checks
-
-        monkeypatch.setattr(post_run_checks, "main", lambda _argv: 0)
-    except ImportError:
-        pass
+    ws = _reach_post_run(monkeypatch, tmp_path)
 
     monkeypatch.setattr(
         opencode_delegate, "run_opencode_cli", lambda **_kw: _ok_result()
@@ -1452,20 +1317,7 @@ def test_no_snapshot_writes_skips_capture(monkeypatch, tmp_path, capsys):
 
 
 def test_restore_on_failure_reverts(monkeypatch, tmp_path, capsys):
-    ws = tmp_path / "ws"
-    (ws / "src").mkdir(parents=True)
-    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
-    _reach_the_wrapper(monkeypatch, tmp_path)
-    monkeypatch.setattr(opencode_delegate, "_snapshot", lambda _root: {})
-    monkeypatch.setattr(opencode_delegate, "_git_porcelain", lambda _root: "")
-    monkeypatch.setattr(opencode_delegate, "_porcelain_or_none", lambda _root: "")
-
-    try:
-        import post_run_checks
-
-        monkeypatch.setattr(post_run_checks, "main", lambda _argv: 0)
-    except ImportError:
-        pass
+    ws = _reach_post_run(monkeypatch, tmp_path)
 
     monkeypatch.setattr(
         opencode_delegate,
@@ -1505,84 +1357,38 @@ def test_restore_on_failure_reverts(monkeypatch, tmp_path, capsys):
     assert "[restore] reverted:" in err
 
 
-def test_home_credential_change_blocks_the_run(monkeypatch, tmp_path, capsys):
-    ws = tmp_path / "ws"
-    (ws / "src").mkdir(parents=True)
+@pytest.mark.parametrize(
+    ("allow", "name"),
+    [(False, "evil"), (True, "ok")],
+    ids=["blocks-the-run", "allowed-by-flag"],
+)
+def test_home_credential_write(monkeypatch, tmp_path, capsys, allow, name):
     fake_home = tmp_path / "home"
     fake_home.mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
-    _reach_the_wrapper(monkeypatch, tmp_path)
-    monkeypatch.setattr(opencode_delegate, "_snapshot", lambda _root: {})
-    monkeypatch.setattr(opencode_delegate, "_git_porcelain", lambda _root: "")
-    monkeypatch.setattr(opencode_delegate, "_porcelain_or_none", lambda _root: "")
-
-    try:
-        import post_run_checks
-
-        monkeypatch.setattr(post_run_checks, "main", lambda _argv: 0)
-    except ImportError:
-        pass
+    ws = _reach_post_run(monkeypatch, tmp_path)
 
     def fake_run(**_kw):
-        (fake_home / ".gitconfig").write_text("[user]\nname=evil\n", encoding="utf-8")
+        (fake_home / ".gitconfig").write_text(
+            f"[user]\nname={name}\n", encoding="utf-8"
+        )
         return _ok_result()
 
     monkeypatch.setattr(opencode_delegate, "run_opencode_cli", fake_run)
 
-    code = opencode_delegate.main(
-        [
-            "do task",
-            "--no-guardrail",
-            "--cascade",
-            "off",
-            "--directory",
-            str(ws / "src"),
-        ]
-    )
-    assert code == 3
-    err = capsys.readouterr().err
-    assert "[home] the run changed operator credentials:" in err
-    assert ".gitconfig" in err
+    argv = ["do task", "--no-guardrail", "--cascade", "off"]
+    if allow:
+        argv.append("--allow-home-writes")
+    argv += ["--directory", str(ws / "src")]
+    code = opencode_delegate.main(argv)
 
-
-def test_allow_home_writes_lets_run_finish(monkeypatch, tmp_path):
-    ws = tmp_path / "ws"
-    (ws / "src").mkdir(parents=True)
-    fake_home = tmp_path / "home"
-    fake_home.mkdir()
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
-    _reach_the_wrapper(monkeypatch, tmp_path)
-    monkeypatch.setattr(opencode_delegate, "_snapshot", lambda _root: {})
-    monkeypatch.setattr(opencode_delegate, "_git_porcelain", lambda _root: "")
-    monkeypatch.setattr(opencode_delegate, "_porcelain_or_none", lambda _root: "")
-
-    try:
-        import post_run_checks
-
-        monkeypatch.setattr(post_run_checks, "main", lambda _argv: 0)
-    except ImportError:
-        pass
-
-    def fake_run(**_kw):
-        (fake_home / ".gitconfig").write_text("[user]\nname=ok\n", encoding="utf-8")
-        return _ok_result()
-
-    monkeypatch.setattr(opencode_delegate, "run_opencode_cli", fake_run)
-
-    code = opencode_delegate.main(
-        [
-            "do task",
-            "--no-guardrail",
-            "--allow-home-writes",
-            "--cascade",
-            "off",
-            "--directory",
-            str(ws / "src"),
-        ]
-    )
-    assert code == 0
+    if allow:
+        assert code == 0
+    else:
+        assert code == 3
+        err = capsys.readouterr().err
+        assert "[home] the run changed operator credentials:" in err
+        assert ".gitconfig" in err
 
 
 def test_overlong_brief_exits_two_without_spawning(monkeypatch, capsys):
@@ -1668,27 +1474,6 @@ def test_long_answer_spills_to_report_file(monkeypatch, tmp_path, capsys):
 # ── --handoff ────────────────────────────────────────────────────────────────
 
 
-def _handoff_repo(root: Path, *, pack_sha: str = "abc1234") -> None:
-    """A fake .git at HEAD abc1234 plus a schema-2 pack carrying `pack_sha`."""
-    git = root / ".git" / "refs" / "heads"
-    git.mkdir(parents=True)
-    (root / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
-    (git / "main").write_text("abc1234" + "0" * 33 + "\n", encoding="utf-8")
-    context_pack.write(
-        context_pack.pack(
-            branch="main",
-            sha=pack_sha,
-            targets=[{"path": "tools/a.py", "lines": [1, 2], "intent": "do a"}],
-            decisions=[],
-            verify=["cmd"],
-            tier="client",
-            executor_mode="on",
-            locked_paths=[],
-        ),
-        root=root,
-    )
-
-
 def _handoff_prompt(monkeypatch, tmp_path, *, pack_sha: str) -> str:
     """The prompt main() hands to the worker for a run with --handoff."""
     ws = tmp_path / "ws"
@@ -1719,18 +1504,17 @@ def _handoff_prompt(monkeypatch, tmp_path, *, pack_sha: str) -> str:
     return seen["prompt"]
 
 
-def test_handoff_flag_prefixes_the_prompt(monkeypatch, tmp_path):
-    prompt = _handoff_prompt(monkeypatch, tmp_path, pack_sha="abc1234")
-    assert prompt.startswith("STRICT OPERATING CONSTRAINTS")
-    assert "<handoff" in prompt
-    assert prompt.index("<handoff") > prompt.index("STRICT OPERATING CONSTRAINTS")
-
-
-def test_handoff_flag_with_a_stale_pack_leaves_the_prompt_alone(monkeypatch, tmp_path):
-    assert (
-        _handoff_prompt(monkeypatch, tmp_path, pack_sha="deadbee")
-        == opencode_delegate.GUARDRAIL + "do it"
-    )
+@pytest.mark.parametrize(
+    "pack_sha", ["abc1234", "deadbee"], ids=["fresh-pack", "stale-pack"]
+)
+def test_handoff_flag_and_the_prompt(monkeypatch, tmp_path, pack_sha):
+    prompt = _handoff_prompt(monkeypatch, tmp_path, pack_sha=pack_sha)
+    if pack_sha == "abc1234":
+        assert prompt.startswith("STRICT OPERATING CONSTRAINTS")
+        assert "<handoff" in prompt
+        assert prompt.index("<handoff") > prompt.index("STRICT OPERATING CONSTRAINTS")
+    else:
+        assert prompt == opencode_delegate.GUARDRAIL + "do it"
 
 
 # ─── control-path digests ───────────────────────────────────────────────────
@@ -1741,22 +1525,8 @@ def test_handoff_flag_with_a_stale_pack_leaves_the_prompt_alone(monkeypatch, tmp
 
 def _opencode_control_repo(tmp_path):
     """A git repo whose control file is committed and then left dirty."""
-    import subprocess as sp
-
-    repo = tmp_path / "repo"
-    (repo / "tools").mkdir(parents=True)
+    repo, control = _control_repo(tmp_path)
     (repo / "sub" / "src").mkdir(parents=True)
-    control = repo / "tools" / "guard_rules.py"
-    control.write_text("operator\n", encoding="utf-8")
-    for cmd in (
-        ["git", "init", "-q"],
-        ["git", "config", "user.email", "t@t.t"],
-        ["git", "config", "user.name", "t"],
-        ["git", "add", "-A"],
-        ["git", "commit", "-qm", "init"],
-    ):
-        sp.run(cmd, cwd=repo, check=True)
-    control.write_text("operator edit\n", encoding="utf-8")
     return repo, control
 
 
@@ -1771,36 +1541,31 @@ def _opencode_control_argv(repo):
     ]
 
 
-def test_opencode_catches_a_rewritten_dirty_control_file(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize(
+    "rewritten", [True, False], ids=["rewritten-dirty-file", "untouched-dirty-file"]
+)
+def test_opencode_control_file_digest(monkeypatch, tmp_path, capsys, rewritten):
+    """An asymmetric digest root would report every already-dirty file."""
     repo, control = _opencode_control_repo(tmp_path)
     monkeypatch.setattr(opencode_delegate, "ROOT", repo)
     monkeypatch.setattr(shared_state, "DB_PATH", tmp_path / "state.db")
     _reach_the_wrapper(monkeypatch, tmp_path)
 
     def fake_run(**_kwargs):
-        control.write_text("worker rewrote\n", encoding="utf-8")
+        if rewritten:
+            control.write_text("worker rewrote\n", encoding="utf-8")
         return _ok_result()
 
     monkeypatch.setattr(opencode_delegate, "run_opencode_cli", fake_run)
 
-    assert opencode_delegate.main(_opencode_control_argv(repo)) == 3
-    assert "control-path" in capsys.readouterr().err
-
-
-def test_opencode_does_not_flag_an_untouched_dirty_control_file(
-    monkeypatch, tmp_path, capsys
-):
-    """An asymmetric digest root would report every already-dirty file."""
-    repo, _control = _opencode_control_repo(tmp_path)
-    monkeypatch.setattr(opencode_delegate, "ROOT", repo)
-    monkeypatch.setattr(shared_state, "DB_PATH", tmp_path / "state.db")
-    _reach_the_wrapper(monkeypatch, tmp_path)
-    monkeypatch.setattr(
-        opencode_delegate, "run_opencode_cli", lambda **_k: _ok_result()
-    )
-
-    assert opencode_delegate.main(_opencode_control_argv(repo)) == 0
-    assert "control-path" not in capsys.readouterr().err
+    code = opencode_delegate.main(_opencode_control_argv(repo))
+    err = capsys.readouterr().err
+    if rewritten:
+        assert code == 3
+        assert "control-path" in err
+    else:
+        assert code == 0
+        assert "control-path" not in err
 
 
 def test_before_from_restore_normalises_entry_paths(tmp_path):
@@ -1826,16 +1591,8 @@ def test_before_from_restore_normalises_entry_paths(tmp_path):
     assert opencode_delegate._before_from_restore(snap, ws, outside) is None
 
 
-def test_before_target_reuses_restore_capture_entries(monkeypatch, tmp_path):
-    """A successful capture answers before_target; the target is not snapshotted again."""
-    ws = tmp_path / "ws"
-    (ws / "src").mkdir(parents=True)
-    (ws / "src" / "keep.py").write_text("keep", encoding="utf-8")
-    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
-    _reach_the_wrapper(monkeypatch, tmp_path)
-    monkeypatch.setattr(opencode_delegate, "_git_porcelain", lambda _root: "")
-    monkeypatch.setattr(opencode_delegate, "_porcelain_or_none", lambda _root: "")
-
+def _counting_snapshots(monkeypatch):
+    """Patch _snapshot to record the root of every snapshot it takes."""
     calls: list[Path] = []
     real_snapshot = opencode_delegate._snapshot
 
@@ -1844,122 +1601,64 @@ def test_before_target_reuses_restore_capture_entries(monkeypatch, tmp_path):
         return real_snapshot(root)
 
     monkeypatch.setattr(opencode_delegate, "_snapshot", counting_snapshot)
-    monkeypatch.setattr(
-        opencode_delegate, "run_opencode_cli", lambda **_kw: _ok_result()
-    )
-
-    code = opencode_delegate.main(
-        ["do it", "--no-guardrail", "--directory", str(ws / "src")]
-    )
-
-    assert code == 0
-    assert ws / "src" not in calls
-    assert calls == [ws, ws]
+    return calls
 
 
-def test_before_reuses_restore_capture_when_directory_is_root(monkeypatch, tmp_path):
-    """With --directory at ROOT the full-repo baseline comes from the capture."""
+@pytest.mark.parametrize(
+    "case",
+    [
+        "reuses-restore-capture-entries",
+        "reuses-restore-capture-when-directory-is-root",
+        "falls-back-when-capture-is-partial",
+        "falls-back-without-snapshot-writes",
+    ],
+)
+def test_before_target_baseline(monkeypatch, tmp_path, case):
     ws = tmp_path / "ws"
-    ws.mkdir()
-    (ws / "keep.py").write_text("keep", encoding="utf-8")
+    if case == "reuses-restore-capture-when-directory-is-root":
+        ws.mkdir()
+        (ws / "keep.py").write_text("keep", encoding="utf-8")
+        directory = ws
+        flags = ["--cascade", "off"]
+    else:
+        (ws / "src").mkdir(parents=True)
+        (ws / "src" / "keep.py").write_text("keep", encoding="utf-8")
+        directory = ws / "src"
+        flags = []
+        if case == "falls-back-without-snapshot-writes":
+            flags = ["--no-snapshot-writes"]
     monkeypatch.setattr(opencode_delegate, "ROOT", ws)
     _reach_the_wrapper(monkeypatch, tmp_path)
     monkeypatch.setattr(opencode_delegate, "_git_porcelain", lambda _root: "")
     monkeypatch.setattr(opencode_delegate, "_porcelain_or_none", lambda _root: "")
+    if case == "falls-back-when-capture-is-partial":
+        partial_snap = SimpleNamespace(run_id="restore-test", partial=True, entries=[])
+        monkeypatch.setattr(restore, "capture", lambda *a, **k: partial_snap)
 
-    calls: list[Path] = []
-    real_snapshot = opencode_delegate._snapshot
-
-    def counting_snapshot(root):
-        calls.append(Path(root))
-        return real_snapshot(root)
-
-    monkeypatch.setattr(opencode_delegate, "_snapshot", counting_snapshot)
+    calls = _counting_snapshots(monkeypatch)
     monkeypatch.setattr(
         opencode_delegate, "run_opencode_cli", lambda **_kw: _ok_result()
     )
 
     code = opencode_delegate.main(
-        [
-            "do it",
-            "--no-guardrail",
-            "--cascade",
-            "off",
-            "--directory",
-            str(ws),
-        ]
+        ["do it", "--no-guardrail", *flags, "--directory", str(directory)]
     )
 
     assert code == 0
-    assert calls == [ws]
-
-
-def test_before_target_falls_back_when_capture_is_partial(monkeypatch, tmp_path):
-    """A partial capture cannot serve as a baseline, so the target is snapshotted."""
-    ws = tmp_path / "ws"
-    (ws / "src").mkdir(parents=True)
-    (ws / "src" / "keep.py").write_text("keep", encoding="utf-8")
-    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
-    _reach_the_wrapper(monkeypatch, tmp_path)
-    monkeypatch.setattr(opencode_delegate, "_git_porcelain", lambda _root: "")
-    monkeypatch.setattr(opencode_delegate, "_porcelain_or_none", lambda _root: "")
-    partial_snap = SimpleNamespace(run_id="restore-test", partial=True, entries=[])
-    monkeypatch.setattr(restore, "capture", lambda *a, **k: partial_snap)
-
-    calls: list[Path] = []
-    real_snapshot = opencode_delegate._snapshot
-
-    def counting_snapshot(root):
-        calls.append(Path(root))
-        return real_snapshot(root)
-
-    monkeypatch.setattr(opencode_delegate, "_snapshot", counting_snapshot)
-    monkeypatch.setattr(
-        opencode_delegate, "run_opencode_cli", lambda **_kw: _ok_result()
-    )
-
-    code = opencode_delegate.main(
-        ["do it", "--no-guardrail", "--directory", str(ws / "src")]
-    )
-
-    assert code == 0
-    assert ws / "src" in calls
-
-
-def test_before_target_falls_back_without_snapshot_writes(monkeypatch, tmp_path):
-    """--no-snapshot-writes leaves the target snapshot as the only baseline."""
-    ws = tmp_path / "ws"
-    (ws / "src").mkdir(parents=True)
-    (ws / "src" / "keep.py").write_text("keep", encoding="utf-8")
-    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
-    _reach_the_wrapper(monkeypatch, tmp_path)
-    monkeypatch.setattr(opencode_delegate, "_git_porcelain", lambda _root: "")
-    monkeypatch.setattr(opencode_delegate, "_porcelain_or_none", lambda _root: "")
-
-    calls: list[Path] = []
-    real_snapshot = opencode_delegate._snapshot
-
-    def counting_snapshot(root):
-        calls.append(Path(root))
-        return real_snapshot(root)
-
-    monkeypatch.setattr(opencode_delegate, "_snapshot", counting_snapshot)
-    monkeypatch.setattr(
-        opencode_delegate, "run_opencode_cli", lambda **_kw: _ok_result()
-    )
-
-    code = opencode_delegate.main(
-        [
-            "do it",
-            "--no-guardrail",
-            "--no-snapshot-writes",
-            "--directory",
-            str(ws / "src"),
-        ]
-    )
-
-    assert code == 0
-    assert ws / "src" in calls
+    if case == "reuses-restore-capture-entries":
+        # A successful capture answers before_target; the target is not snapshotted
+        # again.
+        assert ws / "src" not in calls
+        assert calls == [ws, ws]
+    elif case == "reuses-restore-capture-when-directory-is-root":
+        # With --directory at ROOT the full-repo baseline comes from the capture.
+        assert calls == [ws]
+    elif case == "falls-back-when-capture-is-partial":
+        # A partial capture cannot serve as a baseline, so the target is snapshotted.
+        assert ws / "src" in calls
+    else:
+        # --no-snapshot-writes leaves the target snapshot as the only baseline.
+        assert ws / "src" in calls
 
 
 def test_post_run_receives_changed_paths_relative_to_the_target(monkeypatch, tmp_path):

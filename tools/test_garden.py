@@ -22,6 +22,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -40,24 +42,29 @@ def _write(path: Path, text: str) -> None:
 # ─── check_instruction_content ──────────────────────────────────────────────
 
 
-def test_check_instruction_content_detects_drift(tmp_path):
+@pytest.mark.parametrize(
+    ("src_text", "dst_text", "expected_drift"),
+    [
+        pytest.param(
+            "line one\nline two\n",
+            "line one\nline TWO (different)\n",
+            True,
+            id="detects-drift",
+        ),
+        pytest.param("same text\n", "same text\n", None, id="clean-when-identical"),
+        pytest.param(None, None, None, id="missing-dirs-silent"),
+    ],
+)
+def test_check_instruction_content(tmp_path, src_text, dst_text, expected_drift):
     src, dst = tmp_path / "src", tmp_path / "dst"
-    _write(src / "instruction" / "rules-git.md", "line one\nline two\n")
-    _write(dst / "instruction" / "rules-git.md", "line one\nline TWO (different)\n")
+    if src_text is not None:
+        _write(src / "instruction" / "rules-git.md", src_text)
+        _write(dst / "instruction" / "rules-git.md", dst_text)
     issues = garden.check_instruction_content(src, dst, ".example")
-    assert any("rules-git.md" in i and "Content drift" in i for i in issues)
-
-
-def test_check_instruction_content_clean_when_identical(tmp_path):
-    src, dst = tmp_path / "src", tmp_path / "dst"
-    _write(src / "instruction" / "rules-git.md", "same text\n")
-    _write(dst / "instruction" / "rules-git.md", "same text\n")
-    assert garden.check_instruction_content(src, dst, ".example") == []
-
-
-def test_check_instruction_content_missing_dirs_is_silent(tmp_path):
-    src, dst = tmp_path / "src", tmp_path / "dst"
-    assert garden.check_instruction_content(src, dst, ".example") == []
+    if expected_drift:
+        assert any("rules-git.md" in i and "Content drift" in i for i in issues)
+    else:
+        assert issues == []
 
 
 # ─── check_skill_content (frontmatter-agnostic) ─────────────────────────────
@@ -132,49 +139,56 @@ def test_check_skill_content_reports_the_real_destination_dirname(tmp_path):
     assert ".copilot/skill/wayfinder/SKILL.md" in issue
 
 
-def test_check_skill_content_detects_subdirectory_file_drift(tmp_path):
-    """A stale shared/*.md file (SKILL.md matches, subdirectory doesn't) must
-    be flagged -- this is the exact bug that let 70 lines of drift in
-    claude-api/shared/anthropic-cli.md go undetected."""
+@pytest.mark.parametrize(
+    ("src_extra", "dst_extra", "expected_parts"),
+    [
+        pytest.param(
+            {"shared/models.md": "current content\n"},
+            {"shared/models.md": "stale content\n"},
+            ("shared/models.md", "Content drift"),
+            id="detects-subdirectory-drift",
+        ),
+        pytest.param(
+            {"shared/new-file.md": "content\n"},
+            {"shared/new-file.md": None},
+            ("shared/new-file.md", "is missing"),
+            id="detects-missing-subdirectory-file",
+        ),
+        pytest.param(
+            {},
+            {"shared/leftover.md": "stale\n"},
+            ("shared/leftover.md", "no counterpart"),
+            id="detects-extra-stale-subdirectory-file",
+        ),
+        pytest.param(
+            {"shared/models.md": "same\n"},
+            {"shared/models.md": "same\n"},
+            None,
+            id="ignores-matching-subdirectory-files",
+        ),
+    ],
+)
+def test_check_skill_content_subdirectory_files(
+    tmp_path, src_extra, dst_extra, expected_parts
+):
+    """A stale shared/*.md file must be flagged; a matching one must not."""
     src, dst = tmp_path / "src", tmp_path / "dst_skill"
     _write(src / "skill" / "claude-api" / "SKILL.md", "---\n---\nbody\n")
-    _write(src / "skill" / "claude-api" / "shared" / "models.md", "current content\n")
     _write(dst / "claude-api" / "SKILL.md", "---\n---\nbody\n")
-    _write(dst / "claude-api" / "shared" / "models.md", "stale content\n")
+    for rel, text in src_extra.items():
+        _write(src / "skill" / "claude-api" / rel, text)
+    for rel, text in dst_extra.items():
+        path = dst / "claude-api" / rel
+        if text is None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            _write(path, text)
     issues = garden.check_skill_content(src, dst, ".copilot")
-    assert any("shared/models.md" in i and "Content drift" in i for i in issues)
-
-
-def test_check_skill_content_detects_missing_subdirectory_file(tmp_path):
-    """A file present in .kilo but absent from the mirror must be reported."""
-    src, dst = tmp_path / "src", tmp_path / "dst_skill"
-    _write(src / "skill" / "claude-api" / "SKILL.md", "---\n---\nbody\n")
-    _write(src / "skill" / "claude-api" / "shared" / "new-file.md", "content\n")
-    _write(dst / "claude-api" / "SKILL.md", "---\n---\nbody\n")
-    (dst / "claude-api" / "shared").mkdir(parents=True, exist_ok=True)
-    issues = garden.check_skill_content(src, dst, ".copilot")
-    assert any("shared/new-file.md" in i and "is missing" in i for i in issues)
-
-
-def test_check_skill_content_detects_extra_stale_subdirectory_file(tmp_path):
-    """A file present in a mirror but absent from .kilo (leftover after a
-    trim) must be reported."""
-    src, dst = tmp_path / "src", tmp_path / "dst_skill"
-    _write(src / "skill" / "claude-api" / "SKILL.md", "---\n---\nbody\n")
-    _write(dst / "claude-api" / "SKILL.md", "---\n---\nbody\n")
-    _write(dst / "claude-api" / "shared" / "leftover.md", "stale\n")
-    issues = garden.check_skill_content(src, dst, ".copilot")
-    assert any("shared/leftover.md" in i and "no counterpart" in i for i in issues)
-
-
-def test_check_skill_content_ignores_matching_subdirectory_files(tmp_path):
-    """Byte-identical subdirectory files must not be flagged."""
-    src, dst = tmp_path / "src", tmp_path / "dst_skill"
-    _write(src / "skill" / "claude-api" / "SKILL.md", "---\n---\nbody\n")
-    _write(src / "skill" / "claude-api" / "shared" / "models.md", "same\n")
-    _write(dst / "claude-api" / "SKILL.md", "---\n---\nbody\n")
-    _write(dst / "claude-api" / "shared" / "models.md", "same\n")
-    assert garden.check_skill_content(src, dst, ".copilot") == []
+    if expected_parts is None:
+        assert issues == []
+    else:
+        needle, phrase = expected_parts
+        assert any(needle in i and phrase in i for i in issues)
 
 
 # ─── _split_frontmatter ──────────────────────────────────────────────────────
@@ -379,59 +393,64 @@ def _doc_paths_fixture(tmp_path):
     return tmp_path
 
 
-def test_check_doc_paths_detects_missing_path(tmp_path):
+@pytest.mark.parametrize(
+    ("files", "dirs", "expected_parts"),
+    [
+        pytest.param(
+            {"AGENTS.md": "Run `tools/ghost.py` before shipping.\n"},
+            (),
+            ("tools/ghost.py", "AGENTS.md:1"),
+            id="detects-missing-path",
+        ),
+        pytest.param(
+            {"AGENTS.md": "Run `tools/real.py`.\n"},
+            (),
+            None,
+            id="clean-when-path-exists",
+        ),
+        pytest.param(
+            {
+                "AGENTS.md": "For example, edit `src/models/user.py` or `path/to/file.json`.\n"
+            },
+            (),
+            None,
+            id="ignores-generic-examples",
+        ),
+        pytest.param(
+            {"AGENTS.md": "The rulebook is at ROOT, not `tools/old_location.py`.\n"},
+            (),
+            None,
+            id="respects-negation-marker",
+        ),
+        pytest.param(
+            {"AGENTS.md": "Checkpoints land in `.solocode/context-checkpoint.json`.\n"},
+            (".solocode",),
+            None,
+            id="skips-runtime-generated",
+        ),
+        pytest.param(
+            {
+                "decisions-archive.md": "We removed `tools/gone.py`.\n",
+                "plans/old.md": "Touch `tools/gone.py`.\n",
+            },
+            ("plans",),
+            None,
+            id="skips-archives-and-plans",
+        ),
+    ],
+)
+def test_check_doc_paths(tmp_path, files, dirs, expected_parts):
     root = _doc_paths_fixture(tmp_path)
-    (root / "AGENTS.md").write_text(
-        "Run `tools/ghost.py` before shipping.", encoding="utf-8"
-    )
+    for rel in dirs:
+        (root / rel).mkdir(parents=True, exist_ok=True)
+    for rel, text in files.items():
+        _write(root / rel, text)
     issues = garden.check_doc_paths(root=root)
-    assert any("tools/ghost.py" in i for i in issues), issues
-    assert any("AGENTS.md:1" in i for i in issues), issues
-
-
-def test_check_doc_paths_clean_when_path_exists(tmp_path):
-    root = _doc_paths_fixture(tmp_path)
-    (root / "AGENTS.md").write_text("Run `tools/real.py`.", encoding="utf-8")
-    assert garden.check_doc_paths(root=root) == []
-
-
-def test_check_doc_paths_ignores_generic_examples(tmp_path):
-    """`src/models/user.py` is illustrative, not a claim about this repo."""
-    root = _doc_paths_fixture(tmp_path)
-    (root / "AGENTS.md").write_text(
-        "For example, edit `src/models/user.py` or `path/to/file.json`.",
-        encoding="utf-8",
-    )
-    assert garden.check_doc_paths(root=root) == []
-
-
-def test_check_doc_paths_respects_negation_marker(tmp_path):
-    """Docs may name a dead path precisely to warn about it."""
-    root = _doc_paths_fixture(tmp_path)
-    (root / "AGENTS.md").write_text(
-        "The rulebook is at ROOT, not `tools/old_location.py`.", encoding="utf-8"
-    )
-    assert garden.check_doc_paths(root=root) == []
-
-
-def test_check_doc_paths_skips_runtime_generated(tmp_path):
-    root = _doc_paths_fixture(tmp_path)
-    (root / ".solocode").mkdir()
-    (root / "AGENTS.md").write_text(
-        "Checkpoints land in `.solocode/context-checkpoint.json`.", encoding="utf-8"
-    )
-    assert garden.check_doc_paths(root=root) == []
-
-
-def test_check_doc_paths_skips_archives_and_plans(tmp_path):
-    """History files describe a past layout; their paths may be gone."""
-    root = _doc_paths_fixture(tmp_path)
-    (root / "decisions-archive.md").write_text(
-        "We removed `tools/gone.py`.", encoding="utf-8"
-    )
-    (root / "plans").mkdir()
-    (root / "plans" / "old.md").write_text("Touch `tools/gone.py`.", encoding="utf-8")
-    assert garden.check_doc_paths(root=root) == []
+    if expected_parts is None:
+        assert issues == []
+    else:
+        for needle in expected_parts:
+            assert any(needle in i for i in issues), issues
 
 
 # ── _TreeIndex (one pruned walk) ─────────────────────────────────────────
@@ -503,52 +522,50 @@ _ARGPARSE_CLI = (
 )
 
 
-def test_check_doc_flags_detects_unknown_flag(tmp_path):
-    root = _flag_fixture(tmp_path, _ARGPARSE_CLI)
-    (root / "AGENTS.md").write_text(
-        "Run `python tools/cli.py --bogus` nightly.", encoding="utf-8"
-    )
-    issues = garden.check_doc_flags(root=root)
-    assert any("--bogus" in i for i in issues), issues
-
-
-def test_check_doc_flags_accepts_real_flag(tmp_path):
-    root = _flag_fixture(tmp_path, _ARGPARSE_CLI)
-    (root / "AGENTS.md").write_text(
-        "Run `python tools/cli.py --real x`.", encoding="utf-8"
-    )
-    assert garden.check_doc_flags(root=root) == []
-
-
-def test_check_doc_flags_accepts_subcommand_flag(tmp_path):
-    """argparse hides subcommand flags from the top-level --help."""
-    root = _flag_fixture(
-        tmp_path,
-        (
-            "import argparse\n"
-            "p = argparse.ArgumentParser()\n"
-            "sub = p.add_subparsers(dest='cmd')\n"
-            "s = sub.add_parser('sessions')\n"
-            "s.add_argument('--limit', type=int)\n"
-            "p.parse_args()\n"
+@pytest.mark.parametrize(
+    ("script_body", "doc", "expected_part"),
+    [
+        pytest.param(
+            _ARGPARSE_CLI,
+            "Run `python tools/cli.py --bogus` nightly.",
+            "--bogus",
+            id="detects-unknown-flag",
         ),
-    )
-    (root / "AGENTS.md").write_text(
-        "Run `python tools/cli.py sessions --limit 10`.", encoding="utf-8"
-    )
-    assert garden.check_doc_flags(root=root) == []
-
-
-def test_check_doc_flags_accepts_hand_rolled_argv_flag(tmp_path):
-    """Scripts parsing sys.argv by hand expose no --help; source is checked."""
-    root = _flag_fixture(
-        tmp_path,
-        ("import sys\nstrict = '--strict' in sys.argv\nprint('strict:', strict)\n"),
-    )
-    (root / "AGENTS.md").write_text(
-        "Run `python tools/cli.py --strict`.", encoding="utf-8"
-    )
-    assert garden.check_doc_flags(root=root) == []
+        pytest.param(
+            _ARGPARSE_CLI,
+            "Run `python tools/cli.py --real x`.",
+            None,
+            id="accepts-real-flag",
+        ),
+        pytest.param(
+            (
+                "import argparse\n"
+                "p = argparse.ArgumentParser()\n"
+                "sub = p.add_subparsers(dest='cmd')\n"
+                "s = sub.add_parser('sessions')\n"
+                "s.add_argument('--limit', type=int)\n"
+                "p.parse_args()\n"
+            ),
+            "Run `python tools/cli.py sessions --limit 10`.",
+            None,
+            id="accepts-subcommand-flag",
+        ),
+        pytest.param(
+            "import sys\nstrict = '--strict' in sys.argv\nprint('strict:', strict)\n",
+            "Run `python tools/cli.py --strict`.",
+            None,
+            id="accepts-hand-rolled-argv-flag",
+        ),
+    ],
+)
+def test_check_doc_flags(tmp_path, script_body, doc, expected_part):
+    root = _flag_fixture(tmp_path, script_body)
+    _write(root / "AGENTS.md", doc)
+    issues = garden.check_doc_flags(root=root)
+    if expected_part is None:
+        assert issues == []
+    else:
+        assert any(expected_part in i for i in issues), issues
 
 
 def test_script_flag_surface_does_not_spawn(tmp_path, monkeypatch):
@@ -607,48 +624,48 @@ _ADVISORY_HOOK = "console.error('warn');\nprocess.exit(0);\n"
 _BLOCKING_HOOK = "console.error('nope');\nprocess.exit(2);\n"
 
 
-def test_check_enforcement_claims_detects_advisory_hook(tmp_path):
-    """The real bug: a doc promising a block from a hook that only exits 0."""
-    root = _enforce_fixture(
-        tmp_path, _ADVISORY_HOOK, "`gate.js` will block the commit."
-    )
+@pytest.mark.parametrize(
+    ("hook_src", "doc", "expected_part"),
+    [
+        pytest.param(
+            _ADVISORY_HOOK,
+            "`gate.js` will block the commit.",
+            "gate.js",
+            id="detects-advisory-hook",
+        ),
+        pytest.param(
+            _BLOCKING_HOOK,
+            "`gate.js` will block the commit.",
+            None,
+            id="accepts-real-blocker",
+        ),
+        pytest.param(
+            _ADVISORY_HOOK,
+            "Hook `gate.js` sẽ chặn commit của bạn.",
+            "gate.js",
+            id="detects-vietnamese-claim",
+        ),
+        pytest.param(
+            _ADVISORY_HOOK,
+            "The review process will block bad commits.",
+            None,
+            id="ignores-prose-without-script",
+        ),
+        pytest.param(
+            _ADVISORY_HOOK,
+            "`gate.js` no longer blocks the commit — it is advisory only.",
+            None,
+            id="respects-negation-marker",
+        ),
+    ],
+)
+def test_check_enforcement_claims(tmp_path, hook_src, doc, expected_part):
+    root = _enforce_fixture(tmp_path, hook_src, doc)
     issues = garden.check_enforcement_claims(root=root)
-    assert any("gate.js" in i for i in issues), issues
-
-
-def test_check_enforcement_claims_accepts_real_blocker(tmp_path):
-    """A hook that can exit non-zero backs its claim — must stay silent."""
-    root = _enforce_fixture(
-        tmp_path, _BLOCKING_HOOK, "`gate.js` will block the commit."
-    )
-    assert garden.check_enforcement_claims(root=root) == []
-
-
-def test_check_enforcement_claims_detects_vietnamese_claim(tmp_path):
-    """Skills in this harness are written in Vietnamese as often as English."""
-    root = _enforce_fixture(
-        tmp_path, _ADVISORY_HOOK, "Hook `gate.js` sẽ chặn commit của bạn."
-    )
-    issues = garden.check_enforcement_claims(root=root)
-    assert any("gate.js" in i for i in issues), issues
-
-
-def test_check_enforcement_claims_ignores_prose_without_script(tmp_path):
-    """No named script means no checkable claim; stay out of general prose."""
-    root = _enforce_fixture(
-        tmp_path, _ADVISORY_HOOK, "The review process will block bad commits."
-    )
-    assert garden.check_enforcement_claims(root=root) == []
-
-
-def test_check_enforcement_claims_respects_negation_marker(tmp_path):
-    """Docs correcting the record must not be punished for naming the script."""
-    root = _enforce_fixture(
-        tmp_path,
-        _ADVISORY_HOOK,
-        "`gate.js` no longer blocks the commit — it is advisory only.",
-    )
-    assert garden.check_enforcement_claims(root=root) == []
+    if expected_part is None:
+        assert issues == []
+    else:
+        assert any(expected_part in i for i in issues), issues
 
 
 def test_enforcement_claims_uses_the_index(tmp_path):
@@ -681,58 +698,53 @@ def _skillref_fixture(tmp_path, body: str):
     return root
 
 
-def test_check_skill_refs_detects_phantom_in_prose(tmp_path):
-    """The real bug: `x` skill where x never existed."""
-    root = _skillref_fixture(tmp_path, "See `test-driven-development` skill.\n")
+@pytest.mark.parametrize(
+    ("body", "expected_part"),
+    [
+        pytest.param(
+            "See `test-driven-development` skill.\n",
+            "test-driven-development",
+            id="detects-phantom-in-prose",
+        ),
+        pytest.param(
+            "    - Writing tests? ----> test-driven-development\n",
+            "test-driven-development",
+            id="detects-phantom-in-router-arrow",
+        ),
+        pytest.param(
+            "Follow `skills/test-driven-development/SKILL.md`.\n",
+            "test-driven-development",
+            id="detects-phantom-in-path-form",
+        ),
+        pytest.param(
+            "See `testing-patterns` skill.\n",
+            None,
+            id="accepts-real-skill",
+        ),
+        pytest.param(
+            "Delegate to `tdd-guide` skill.\n",
+            None,
+            id="accepts-agent-name",
+        ),
+        pytest.param(
+            "```\ndecompose  ----> research  ----> verdict\n```\n",
+            None,
+            id="ignores-pipeline-diagram",
+        ),
+        pytest.param(
+            "Install `express-rate-limit` and set disable-model-invocation.\n",
+            None,
+            id="ignores-npm-package",
+        ),
+    ],
+)
+def test_check_skill_refs(tmp_path, body, expected_part):
+    root = _skillref_fixture(tmp_path, body)
     issues = garden.check_skill_refs(root=root)
-    assert any("test-driven-development" in i for i in issues), issues
-
-
-def test_check_skill_refs_detects_phantom_in_router_arrow(tmp_path):
-    root = _skillref_fixture(
-        tmp_path, "    - Writing tests? ----> test-driven-development\n"
-    )
-    issues = garden.check_skill_refs(root=root)
-    assert any("test-driven-development" in i for i in issues), issues
-
-
-def test_check_skill_refs_detects_phantom_in_path_form(tmp_path):
-    root = _skillref_fixture(
-        tmp_path, "Follow `skills/test-driven-development/SKILL.md`.\n"
-    )
-    issues = garden.check_skill_refs(root=root)
-    assert any("test-driven-development" in i for i in issues), issues
-
-
-def test_check_skill_refs_accepts_real_skill(tmp_path):
-    root = _skillref_fixture(tmp_path, "See `testing-patterns` skill.\n")
-    assert garden.check_skill_refs(root=root) == []
-
-
-def test_check_skill_refs_accepts_agent_name(tmp_path):
-    """Skills legitimately reference agents, not just other skills."""
-    root = _skillref_fixture(tmp_path, "Delegate to `tdd-guide` skill.\n")
-    assert garden.check_skill_refs(root=root) == []
-
-
-def test_check_skill_refs_ignores_pipeline_diagram(tmp_path):
-    """`decompose -> research -> build -> verdict` are stages, not skills.
-
-    Requiring a `?` on the line is what separates a routing decision from a
-    flow diagram; without it this produced a false positive on spike/.
-    """
-    root = _skillref_fixture(
-        tmp_path, "```\ndecompose  ----> research  ----> verdict\n```\n"
-    )
-    assert garden.check_skill_refs(root=root) == []
-
-
-def test_check_skill_refs_ignores_npm_package(tmp_path):
-    """A first draft flagged 190 npm packages and YAML keys as skills."""
-    root = _skillref_fixture(
-        tmp_path, "Install `express-rate-limit` and set disable-model-invocation.\n"
-    )
-    assert garden.check_skill_refs(root=root) == []
+    if expected_part is None:
+        assert issues == []
+    else:
+        assert any(expected_part in i for i in issues), issues
 
 
 def test_check_doc_flags_detects_missing_script(tmp_path):
@@ -778,31 +790,46 @@ def _pattern_fixture(tmp_path, doc: str):
     return root
 
 
-def test_check_pattern_counts_detects_understated_claim(tmp_path):
-    """The real bug: commit 340ae20 added 6 secret patterns, README kept 15."""
-    root = _pattern_fixture(tmp_path, "3 destructive patterns + 1 secret patterns\n")
+@pytest.mark.parametrize(
+    ("doc", "with_guard_source", "expected_part"),
+    [
+        pytest.param(
+            "3 destructive patterns + 1 secret patterns\n",
+            True,
+            "SECRET_PATTERNS",
+            id="detects-understated-claim",
+        ),
+        pytest.param(
+            "99 destructive patterns\n",
+            True,
+            "BLOCK_PATTERNS",
+            id="detects-overstated-claim",
+        ),
+        pytest.param(
+            "3 destructive patterns + 2 secret patterns\n",
+            True,
+            None,
+            id="accepts-correct-claim",
+        ),
+        pytest.param(
+            "33 destructive patterns\n",
+            False,
+            None,
+            id="ignores-missing-source",
+        ),
+    ],
+)
+def test_check_pattern_counts(tmp_path, doc, with_guard_source, expected_part):
+    if with_guard_source:
+        root = _pattern_fixture(tmp_path, doc)
+    else:
+        root = tmp_path
+        _write(root / "README.md", doc)
     issues = garden.check_pattern_counts(root=root)
-    assert any("SECRET_PATTERNS" in i for i in issues), issues
-
-
-def test_check_pattern_counts_detects_overstated_claim(tmp_path):
-    """The dangerous direction: promising more coverage than exists."""
-    root = _pattern_fixture(tmp_path, "99 destructive patterns\n")
-    issues = garden.check_pattern_counts(root=root)
-    assert any("BLOCK_PATTERNS" in i for i in issues), issues
-
-
-def test_check_pattern_counts_accepts_correct_claim(tmp_path):
-    """Accurate prose must stay silent, or the check gets switched off."""
-    root = _pattern_fixture(tmp_path, "3 destructive patterns + 2 secret patterns\n")
-    assert garden.check_pattern_counts(root=root) == []
-
-
-def test_check_pattern_counts_ignores_missing_source(tmp_path):
-    """No guard.py (e.g. a deployed target) — must not invent drift."""
-    root = tmp_path
-    (root / "README.md").write_text("33 destructive patterns\n", encoding="utf-8")
-    assert garden.check_pattern_counts(root=root) == []
+    if expected_part is None:
+        assert issues == []
+    else:
+        assert any(expected_part in i for i in issues), issues
 
 
 def test_check_pattern_counts_matches_live_repo():
@@ -843,38 +870,48 @@ def _launcher_fixture(tmp_path, src: str, name: str = "claude-env.ps1"):
     return tmp_path
 
 
-def test_check_launcher_defaults_detects_unconditional_bare(tmp_path):
-    """The real bug: `& claude --bare` on the no-arg path, hooks off."""
-    root = _launcher_fixture(tmp_path, _LAUNCHER_UNCONDITIONAL)
+@pytest.mark.parametrize(
+    ("src", "name", "expected_part"),
+    [
+        pytest.param(
+            _LAUNCHER_UNCONDITIONAL,
+            "claude-env.ps1",
+            "--bare",
+            id="detects-unconditional-bare",
+        ),
+        pytest.param(
+            _LAUNCHER_OPTIN,
+            "claude-env.ps1",
+            None,
+            id="accepts-optin-bare",
+        ),
+        pytest.param(
+            "& claude --safe-mode\n",
+            "claude-env.ps1",
+            "--safe-mode",
+            id="detects-safe-mode",
+        ),
+        pytest.param(
+            "# Default to --bare unless overridden.\n& claude\n",
+            "claude-env.ps1",
+            None,
+            id="ignores-comments",
+        ),
+        pytest.param(
+            "Write-Host '--bare'\n",
+            "notes.ps1",
+            None,
+            id="ignores-unrelated-script",
+        ),
+    ],
+)
+def test_check_launcher_defaults(tmp_path, src, name, expected_part):
+    root = _launcher_fixture(tmp_path, src, name=name)
     issues = garden.check_launcher_defaults(root=root)
-    assert any("--bare" in i for i in issues), issues
-
-
-def test_check_launcher_defaults_accepts_optin_bare(tmp_path):
-    """Supporting --bare as an opt-in is legitimate — must stay silent."""
-    root = _launcher_fixture(tmp_path, _LAUNCHER_OPTIN)
-    assert garden.check_launcher_defaults(root=root) == []
-
-
-def test_check_launcher_defaults_detects_safe_mode(tmp_path):
-    """--safe-mode disables hooks, skills, agents, commands and MCP."""
-    root = _launcher_fixture(tmp_path, "& claude --safe-mode\n")
-    issues = garden.check_launcher_defaults(root=root)
-    assert any("--safe-mode" in i for i in issues), issues
-
-
-def test_check_launcher_defaults_ignores_comments(tmp_path):
-    """A comment explaining --bare is documentation, not an invocation."""
-    root = _launcher_fixture(
-        tmp_path, "# Default to --bare unless overridden.\n& claude\n"
-    )
-    assert garden.check_launcher_defaults(root=root) == []
-
-
-def test_check_launcher_defaults_ignores_unrelated_script(tmp_path):
-    """A script that never launches an engine is out of scope."""
-    root = _launcher_fixture(tmp_path, "Write-Host '--bare'\n", name="notes.ps1")
-    assert garden.check_launcher_defaults(root=root) == []
+    if expected_part is None:
+        assert issues == []
+    else:
+        assert any(expected_part in i for i in issues), issues
 
 
 def test_check_launcher_defaults_matches_live_repo():
@@ -1010,43 +1047,58 @@ def test_permission_block_stops_at_next_top_level_key(tmp_path):
     assert garden._permission_block(agent) == "permission:\n  edit: allow"
 
 
-def test_check_agent_permissions_detects_an_edit_that_reached_one_engine(tmp_path):
-    """The regression this check exists for: `edit: deny` -> `edit: allow` landed
-    in .kilo/ and .opencode/ while .copilot/ kept the old value, and the older
-    filename-only parity check reported the engine clean."""
+@pytest.mark.parametrize(
+    ("src_text", "dst_text", "make_dst_dir", "expect_drift"),
+    [
+        pytest.param(
+            _AGENT_ALLOW,
+            _AGENT_DENY,
+            False,
+            True,
+            id="detects-permission-drift",
+        ),
+        pytest.param(
+            _AGENT_ALLOW,
+            _AGENT_ALLOW,
+            False,
+            False,
+            id="clean-when-identical",
+        ),
+        pytest.param(
+            _AGENT_ALLOW,
+            None,
+            True,
+            False,
+            id="defers-missing-copy",
+        ),
+        pytest.param(
+            None,
+            None,
+            False,
+            False,
+            id="silent-when-dirs-absent",
+        ),
+    ],
+)
+def test_check_agent_permissions(
+    tmp_path, src_text, dst_text, make_dst_dir, expect_drift
+):
     src, dst = tmp_path / "src", tmp_path / "dst"
-    _write(src / "agents" / "reviewer.md", _AGENT_ALLOW)
-    _write(dst / "agents" / "reviewer.md", _AGENT_DENY)
+    if src_text is not None:
+        _write(src / "agents" / "reviewer.md", src_text)
+    if dst_text is not None:
+        _write(dst / "agents" / "reviewer.md", dst_text)
+    if make_dst_dir:
+        (dst / "agents").mkdir(parents=True)
 
     issues = garden.check_agent_permissions(src, dst, ".copilot")
 
-    assert len(issues) == 1
-    assert "Permission drift" in issues[0]
-    assert "reviewer.md" in issues[0]
-
-
-def test_check_agent_permissions_clean_when_identical(tmp_path):
-    src, dst = tmp_path / "src", tmp_path / "dst"
-    _write(src / "agents" / "reviewer.md", _AGENT_ALLOW)
-    _write(dst / "agents" / "reviewer.md", _AGENT_ALLOW)
-
-    assert garden.check_agent_permissions(src, dst, ".copilot") == []
-
-
-def test_check_agent_permissions_defers_missing_copy_to_check_agents(tmp_path):
-    """A missing mirror file is check_agents()' finding; this check must not
-    duplicate it, or every new agent would report twice."""
-    src, dst = tmp_path / "src", tmp_path / "dst"
-    _write(src / "agents" / "reviewer.md", _AGENT_ALLOW)
-    (dst / "agents").mkdir(parents=True)
-
-    assert garden.check_agent_permissions(src, dst, ".copilot") == []
-
-
-def test_check_agent_permissions_silent_when_dirs_absent(tmp_path):
-    assert (
-        garden.check_agent_permissions(tmp_path / "src", tmp_path / "dst", ".x") == []
-    )
+    if expect_drift:
+        assert len(issues) == 1
+        assert "Permission drift" in issues[0]
+        assert "reviewer.md" in issues[0]
+    else:
+        assert issues == []
 
 
 def test_live_repo_has_zero_agent_permission_drift():
@@ -1334,52 +1386,45 @@ def test_command_body_keeps_text_after_a_fence_lookalike_line(tmp_path):
 # --- Instruction size caps -------------------------------------------------
 
 
-def test_check_instruction_caps_fails_an_oversized_agents_md(tmp_path):
-    _write(tmp_path / "AGENTS.md", "x" * (32_768 + 1))
+@pytest.mark.parametrize(
+    ("setup", "expected_issue_parts"),
+    [
+        pytest.param("oversized", ("bytes", "Codex"), id="fails-oversized-agents-md"),
+        pytest.param("warn-above-90-percent", None, id="warns-above-90-percent"),
+        pytest.param("warn-at-cap", None, id="passes-with-warning-at-cap"),
+        pytest.param("half-limit", None, id="silent-at-half-limit"),
+        pytest.param("missing-root", None, id="missing-root-reports-nothing"),
+        pytest.param(
+            "dir-named-agents-md",
+            None,
+            id="directory-named-agents-md-reports-nothing",
+        ),
+    ],
+)
+def test_check_instruction_caps(tmp_path, capsys, setup, expected_issue_parts):
+    if setup == "oversized":
+        _write(tmp_path / "AGENTS.md", "x" * (32_768 + 1))
+    elif setup == "warn-above-90-percent":
+        _write(tmp_path / "AGENTS.md", "x" * int(32_768 * 0.95))
+    elif setup == "warn-at-cap":
+        _write(tmp_path / "AGENTS.md", "x" * 32_768)
+    elif setup == "half-limit":
+        _write(tmp_path / "AGENTS.md", "x" * (32_768 // 2))
+    elif setup == "dir-named-agents-md":
+        (tmp_path / "AGENTS.md").mkdir()
 
-    issues = garden.check_instruction_caps(tmp_path)
+    root = tmp_path / "absent" if setup == "missing-root" else tmp_path
+    issues = garden.check_instruction_caps(root)
+    out = capsys.readouterr().out
 
-    assert len(issues) == 1, issues
-    assert "bytes" in issues[0] and "Codex" in issues[0]
-    assert "[WARN]" not in issues[0]
-
-
-def test_check_instruction_caps_warns_above_90_percent_without_failing(
-    tmp_path, capsys
-):
-    _write(tmp_path / "AGENTS.md", "x" * int(32_768 * 0.95))
-
-    issues = garden.check_instruction_caps(tmp_path)
-
-    assert issues == []
-    assert "WARN" in capsys.readouterr().out
-
-
-def test_check_instruction_caps_passes_with_a_warning_at_exactly_the_cap(
-    tmp_path, capsys
-):
-    _write(tmp_path / "AGENTS.md", "x" * 32_768)
-
-    issues = garden.check_instruction_caps(tmp_path)
-
-    assert issues == []
-    assert "WARN" in capsys.readouterr().out
-
-
-def test_check_instruction_caps_is_silent_at_half_the_limit(tmp_path):
-    _write(tmp_path / "AGENTS.md", "x" * (32_768 // 2))
-
-    assert garden.check_instruction_caps(tmp_path) == []
-
-
-def test_check_instruction_caps_missing_root_reports_nothing(tmp_path):
-    assert garden.check_instruction_caps(tmp_path / "absent") == []
-
-
-def test_check_instruction_caps_directory_named_agents_md_reports_nothing(tmp_path):
-    (tmp_path / "AGENTS.md").mkdir()
-
-    assert garden.check_instruction_caps(tmp_path) == []
+    if expected_issue_parts is not None:
+        assert len(issues) == 1, issues
+        assert all(part in issues[0] for part in expected_issue_parts)
+        assert "[WARN]" not in issues[0]
+    else:
+        assert issues == []
+    if setup in ("warn-above-90-percent", "warn-at-cap"):
+        assert "WARN" in out
 
 
 def test_check_instruction_caps_unreadable_agents_md_is_one_issue(
@@ -1431,29 +1476,38 @@ def test_check_instruction_caps_counts_memory_characters(tmp_path):
 # ─── check_script_syntax ────────────────────────────────────────────────────
 
 
-def test_check_script_syntax_detects_a_broken_script(tmp_path):
-    """A file the parser rejects is one issue naming that file."""
-    _write(tmp_path / "tools" / "broken.py", "def (:\n")
+@pytest.mark.parametrize(
+    ("files", "expected_part"),
+    [
+        pytest.param(
+            {"tools/broken.py": "def (:\n"},
+            "tools/broken.py",
+            id="detects-broken-script",
+        ),
+        pytest.param(
+            {
+                "tools/fine.py": "x = 1\n",
+                ".github/scripts/fine.py": "y = 2\n",
+                ".claude/hooks/fine.py": "z = 3\n",
+                ".kilo/hooks/fine.py": "w = 4\n",
+            },
+            None,
+            id="clean-tree-is-silent",
+        ),
+        pytest.param({}, None, id="tolerates-absent-directories"),
+    ],
+)
+def test_check_script_syntax(tmp_path, files, expected_part):
+    for rel, text in files.items():
+        _write(tmp_path / rel, text)
 
     issues = garden.check_script_syntax(tmp_path)
 
-    assert len(issues) == 1, issues
-    assert "tools/broken.py" in issues[0]
-
-
-def test_check_script_syntax_clean_tree_is_silent(tmp_path):
-    """Every scanned directory is covered; valid scripts produce no issue."""
-    _write(tmp_path / "tools" / "fine.py", "x = 1\n")
-    _write(tmp_path / ".github" / "scripts" / "fine.py", "y = 2\n")
-    _write(tmp_path / ".claude" / "hooks" / "fine.py", "z = 3\n")
-    _write(tmp_path / ".kilo" / "hooks" / "fine.py", "w = 4\n")
-
-    assert garden.check_script_syntax(tmp_path) == []
-
-
-def test_check_script_syntax_tolerates_absent_directories(tmp_path):
-    """A deployed target without every engine carries no script to parse."""
-    assert garden.check_script_syntax(tmp_path) == []
+    if expected_part is None:
+        assert issues == []
+    else:
+        assert len(issues) == 1, issues
+        assert expected_part in issues[0]
 
 
 def test_check_script_syntax_reports_an_unreadable_script(tmp_path, monkeypatch):
@@ -1493,109 +1547,115 @@ def _hooks_fixture(tmp_path, payload, scripts=()):
     return tmp_path
 
 
-def test_check_hook_references_detects_a_missing_script(tmp_path):
-    root = _hooks_fixture(
-        tmp_path,
-        {
-            "hooks": {
-                "PreToolUse": [
-                    {"id": "pre:gate", "hook": "node .kilo/hooks/pre-tool-use/gate.js"}
-                ]
-            }
-        },
-    )
+@pytest.mark.parametrize(
+    ("payload", "raw_json", "scripts", "expected_part"),
+    [
+        pytest.param(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "id": "pre:gate",
+                            "hook": "node .kilo/hooks/pre-tool-use/gate.js",
+                        }
+                    ]
+                }
+            },
+            None,
+            (),
+            ".kilo/hooks/pre-tool-use/gate.js",
+            id="detects-missing-script",
+        ),
+        pytest.param(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "id": "pre:gate",
+                            "hook": "node .kilo/hooks/pre-tool-use/gate.js",
+                        }
+                    ]
+                }
+            },
+            None,
+            (".kilo/hooks/pre-tool-use/gate.js",),
+            None,
+            id="clean-when-scripts-exist",
+        ),
+        pytest.param(
+            {
+                "hooks": {
+                    "PreToolUse": [{"id": "pre:gate", "hook": "node .kilo/hooks/a.js"}],
+                    "PostToolUse": [
+                        {"id": "pre:gate", "hook": "node .kilo/hooks/a.js"}
+                    ],
+                }
+            },
+            None,
+            (".kilo/hooks/a.js",),
+            "Duplicate hook id",
+            id="detects-duplicate-id",
+        ),
+        pytest.param(
+            None,
+            "{not json",
+            (),
+            "hooks.json",
+            id="malformed-json-is-one-issue",
+        ),
+        pytest.param(
+            None,
+            None,
+            (),
+            None,
+            id="absent-file-is-not-an-issue",
+        ),
+        pytest.param(
+            {"profiles": {}},
+            None,
+            (),
+            "no `hooks` object",
+            id="rejects-payload-without-hooks-object",
+        ),
+        pytest.param(
+            {"hooks": {"PreToolUse": "not a list"}},
+            None,
+            (),
+            "hooks.PreToolUse is not a list",
+            id="rejects-non-list-event",
+        ),
+        pytest.param(
+            {"hooks": {"PreToolUse": ["not an object"]}},
+            None,
+            (),
+            "has a non-object entry",
+            id="rejects-non-object-entry",
+        ),
+        pytest.param(
+            {"hooks": {"PreToolUse": [{"id": "pre:gate"}]}},
+            None,
+            (),
+            "entry pre:gate has no `hook` command string",
+            id="rejects-entry-without-command",
+        ),
+    ],
+)
+def test_check_hook_references(tmp_path, payload, raw_json, scripts, expected_part):
+    if raw_json is not None:
+        _write(tmp_path / ".kilo" / "hooks" / "hooks.json", raw_json)
+        root = tmp_path
+    elif payload is not None:
+        root = _hooks_fixture(tmp_path, payload, scripts=scripts)
+    else:
+        root = tmp_path
 
     issues = garden.check_hook_references(root)
 
-    assert len(issues) == 1, issues
-    assert ".kilo/hooks/pre-tool-use/gate.js" in issues[0]
-
-
-def test_check_hook_references_clean_when_scripts_exist(tmp_path):
-    root = _hooks_fixture(
-        tmp_path,
-        {
-            "hooks": {
-                "PreToolUse": [
-                    {"id": "pre:gate", "hook": "node .kilo/hooks/pre-tool-use/gate.js"}
-                ]
-            }
-        },
-        scripts=(".kilo/hooks/pre-tool-use/gate.js",),
-    )
-
-    assert garden.check_hook_references(root) == []
-
-
-def test_check_hook_references_detects_a_duplicate_id(tmp_path):
-    root = _hooks_fixture(
-        tmp_path,
-        {
-            "hooks": {
-                "PreToolUse": [{"id": "pre:gate", "hook": "node .kilo/hooks/a.js"}],
-                "PostToolUse": [{"id": "pre:gate", "hook": "node .kilo/hooks/a.js"}],
-            }
-        },
-        scripts=(".kilo/hooks/a.js",),
-    )
-
-    issues = garden.check_hook_references(root)
-
-    assert len(issues) == 1, issues
-    assert "Duplicate hook id" in issues[0]
-
-
-def test_check_hook_references_malformed_json_is_one_issue(tmp_path):
-    """A malformed file is one reported issue, never an exception."""
-    _write(tmp_path / ".kilo" / "hooks" / "hooks.json", "{not json")
-
-    issues = garden.check_hook_references(tmp_path)
-
-    assert len(issues) == 1, issues
-    assert "hooks.json" in issues[0]
-
-
-def test_check_hook_references_absent_file_is_not_an_issue(tmp_path):
-    """An absent hooks.json is optional, not drift: removing the Kilo hook
-    layer must not fail the gate."""
-    assert garden.check_hook_references(tmp_path) == []
-
-
-def test_check_hook_references_rejects_a_payload_without_a_hooks_object(tmp_path):
-    """A present but wrongly shaped file is one issue, never a traceback."""
-    root = _hooks_fixture(tmp_path, {"profiles": {}})
-
-    issues = garden.check_hook_references(root)
-
-    assert len(issues) == 1, issues
-    assert "no `hooks` object" in issues[0]
-
-
-def test_check_hook_references_rejects_a_non_list_event(tmp_path):
-    root = _hooks_fixture(tmp_path, {"hooks": {"PreToolUse": "not a list"}})
-
-    issues = garden.check_hook_references(root)
-
-    assert len(issues) == 1, issues
-    assert "hooks.PreToolUse is not a list" in issues[0]
-
-
-def test_check_hook_references_rejects_a_non_object_entry(tmp_path):
-    root = _hooks_fixture(tmp_path, {"hooks": {"PreToolUse": ["not an object"]}})
-
-    issues = garden.check_hook_references(root)
-
-    assert len(issues) == 1, issues
-    assert "has a non-object entry" in issues[0]
-
-
-def test_check_hook_references_rejects_an_entry_without_a_command(tmp_path):
-    root = _hooks_fixture(tmp_path, {"hooks": {"PreToolUse": [{"id": "pre:gate"}]}})
-
-    issues = garden.check_hook_references(root)
-
-    assert len(issues) == 1, issues
-    assert "entry pre:gate has no `hook` command string" in issues[0]
+    if expected_part is None:
+        assert issues == []
+    else:
+        assert len(issues) == 1, issues
+        assert expected_part in issues[0]
 
 
 def test_live_repo_hook_references_resolve():
@@ -1650,87 +1710,104 @@ def _write_skill_index(
     )
 
 
-def test_check_skill_index_reports_a_missing_index(tmp_path):
-    _skill_index_fixture(tmp_path, ("alpha",))
+@pytest.mark.parametrize(
+    ("skill_ids", "setup", "expected_exact", "expected_contains"),
+    [
+        pytest.param(
+            ("alpha",),
+            "missing-index",
+            None,
+            (".kilo/skill-index.json", "run python tools/skill_index.py"),
+            id="reports-missing-index",
+        ),
+        pytest.param(
+            ("alpha",),
+            "unparseable",
+            None,
+            ("does not parse",),
+            id="reports-unparseable-json",
+        ),
+        pytest.param(
+            ("alpha",),
+            "wrong-schema",
+            None,
+            ("records schema 99", f"expected {skill_index.SCHEMA}"),
+            id="reports-wrong-schema",
+        ),
+        pytest.param(
+            ("alpha", "beta"),
+            "missing-skill",
+            ["missing skill: beta"],
+            None,
+            id="reports-missing-skill",
+        ),
+        pytest.param(
+            ("alpha",),
+            "stale-skill",
+            ["stale skill: ghost"],
+            None,
+            id="reports-stale-skill",
+        ),
+        pytest.param(
+            ("alpha",),
+            "changed-description",
+            ["changed skill: alpha"],
+            None,
+            id="reports-changed-description",
+        ),
+        pytest.param(
+            ("alpha",),
+            "changed-keywords",
+            ["changed skill: alpha"],
+            None,
+            id="reports-changed-keywords",
+        ),
+        pytest.param(
+            ("alpha", "beta"),
+            "clean",
+            [],
+            None,
+            id="clean-when-matches",
+        ),
+    ],
+)
+def test_check_skill_index(
+    tmp_path, skill_ids, setup, expected_exact, expected_contains
+):
+    _skill_index_fixture(tmp_path, skill_ids)
+
+    if setup == "unparseable":
+        _write(tmp_path / ".kilo" / "skill-index.json", "{not json")
+    elif setup == "wrong-schema":
+        _write_skill_index(tmp_path, skill_index.build(tmp_path)["skills"], schema=99)
+    elif setup == "missing-skill":
+        entries = [
+            e for e in skill_index.build(tmp_path)["skills"] if e["id"] != "beta"
+        ]
+        _write_skill_index(tmp_path, entries)
+    elif setup == "stale-skill":
+        entries = skill_index.build(tmp_path)["skills"]
+        entries.append({"id": "ghost", "description": "gone.", "keywords": ["ghost"]})
+        _write_skill_index(tmp_path, entries)
+    elif setup == "changed-description":
+        entries = skill_index.build(tmp_path)["skills"]
+        entries[0]["description"] = "a different claim"
+        _write_skill_index(tmp_path, entries)
+    elif setup == "changed-keywords":
+        entries = skill_index.build(tmp_path)["skills"]
+        entries[0]["keywords"] = ["unrelated"]
+        _write_skill_index(tmp_path, entries)
+    elif setup == "clean":
+        _write_skill_index(tmp_path, skill_index.build(tmp_path)["skills"])
 
     issues = garden.check_skill_index(tmp_path)
 
-    assert len(issues) == 1, issues
-    assert ".kilo/skill-index.json" in issues[0]
-    assert "run python tools/skill_index.py" in issues[0]
-
-
-def test_check_skill_index_reports_unparseable_json(tmp_path):
-    _skill_index_fixture(tmp_path, ("alpha",))
-    _write(tmp_path / ".kilo" / "skill-index.json", "{not json")
-
-    issues = garden.check_skill_index(tmp_path)
-
-    assert len(issues) == 1, issues
-    assert "does not parse" in issues[0]
-
-
-def test_check_skill_index_reports_a_wrong_schema(tmp_path):
-    _skill_index_fixture(tmp_path, ("alpha",))
-    _write_skill_index(tmp_path, skill_index.build(tmp_path)["skills"], schema=99)
-
-    issues = garden.check_skill_index(tmp_path)
-
-    assert len(issues) == 1, issues
-    assert "records schema 99" in issues[0]
-    assert f"expected {skill_index.SCHEMA}" in issues[0]
-
-
-def test_check_skill_index_reports_a_missing_skill(tmp_path):
-    """A skill directory with no index entry is named by its id."""
-    _skill_index_fixture(tmp_path, ("alpha", "beta"))
-    entries = [e for e in skill_index.build(tmp_path)["skills"] if e["id"] != "beta"]
-    _write_skill_index(tmp_path, entries)
-
-    issues = garden.check_skill_index(tmp_path)
-
-    assert issues == ["missing skill: beta"], issues
-
-
-def test_check_skill_index_reports_a_stale_skill(tmp_path):
-    """An index entry with no skill directory on disk is named by its id."""
-    _skill_index_fixture(tmp_path, ("alpha",))
-    entries = skill_index.build(tmp_path)["skills"]
-    entries.append({"id": "ghost", "description": "gone.", "keywords": ["ghost"]})
-    _write_skill_index(tmp_path, entries)
-
-    issues = garden.check_skill_index(tmp_path)
-
-    assert issues == ["stale skill: ghost"], issues
-
-
-def test_check_skill_index_reports_a_changed_description(tmp_path):
-    _skill_index_fixture(tmp_path, ("alpha",))
-    entries = skill_index.build(tmp_path)["skills"]
-    entries[0]["description"] = "a different claim"
-    _write_skill_index(tmp_path, entries)
-
-    issues = garden.check_skill_index(tmp_path)
-
-    assert issues == ["changed skill: alpha"], issues
-
-
-def test_check_skill_index_reports_changed_keywords(tmp_path):
-    _skill_index_fixture(tmp_path, ("alpha",))
-    entries = skill_index.build(tmp_path)["skills"]
-    entries[0]["keywords"] = ["unrelated"]
-    _write_skill_index(tmp_path, entries)
-
-    issues = garden.check_skill_index(tmp_path)
-
-    assert issues == ["changed skill: alpha"], issues
-
-
-def test_check_skill_index_is_clean_when_it_matches(tmp_path):
-    _skill_index_fixture(tmp_path, ("alpha", "beta"))
-    _write_skill_index(tmp_path, skill_index.build(tmp_path)["skills"])
-
-    assert garden.check_skill_index(tmp_path) == []
+    if expected_exact is not None:
+        assert issues == expected_exact, issues
+    else:
+        assert len(issues) == 1, issues
+        for part in expected_contains:
+            assert part in issues[0]
 
 
 def test_main_counts_a_drifted_skill_index(tmp_path, monkeypatch, capsys):
@@ -1783,54 +1860,50 @@ def test_an_unrelated_issue_does_not_match():
     )
 
 
-def test_invariant_anchors_unowned_project_is_clean(tmp_path: Path) -> None:
-    assert garden.check_invariant_anchors(tmp_path) == []
-
-
-def test_invariant_anchors_clean_registry(tmp_path: Path) -> None:
-    _write(
-        tmp_path / "contracts" / "invariants.json",
-        json.dumps({"schema": 1, "invariants": [{"id": "a"}, {"id": "b"}]}),
-    )
-    _write(tmp_path / "README.md", "<!-- invariant:a -->\n<!-- invariant:b -->\n")
-    assert garden.check_invariant_anchors(tmp_path) == []
-
-
-def test_invariant_anchor_names_unknown_id(tmp_path: Path) -> None:
-    _write(
-        tmp_path / "contracts" / "invariants.json",
-        json.dumps({"schema": 1, "invariants": [{"id": "a"}]}),
-    )
-    _write(tmp_path / "README.md", "<!-- invariant:a -->\n<!-- invariant:ghost -->\n")
+@pytest.mark.parametrize(
+    ("registry", "docs", "expected_part"),
+    [
+        pytest.param(None, {}, None, id="unowned-project-is-clean"),
+        pytest.param(
+            json.dumps({"schema": 1, "invariants": [{"id": "a"}, {"id": "b"}]}),
+            {"README.md": "<!-- invariant:a -->\n<!-- invariant:b -->\n"},
+            None,
+            id="clean-registry",
+        ),
+        pytest.param(
+            json.dumps({"schema": 1, "invariants": [{"id": "a"}]}),
+            {"README.md": "<!-- invariant:a -->\n<!-- invariant:ghost -->\n"},
+            "unknown id: ghost",
+            id="names-unknown-id",
+        ),
+        pytest.param(
+            json.dumps({"schema": 1, "invariants": [{"id": "a"}, {"id": "b"}]}),
+            {"README.md": "<!-- invariant:a -->\n"},
+            "without an anchor: b",
+            id="reports-invariant-without-anchor",
+        ),
+        pytest.param(
+            json.dumps({"schema": 1, "invariants": [{"id": "a"}]}),
+            {
+                "README.md": "<!-- invariant:a -->\n",
+                "SPEC.md": "<!-- invariant:a -->\n",
+            },
+            "repeated: a",
+            id="reports-repeated-anchor",
+        ),
+        pytest.param("{not json", {}, "unreadable", id="reports-unreadable-registry"),
+    ],
+)
+def test_invariant_anchors(tmp_path: Path, registry, docs, expected_part) -> None:
+    if registry is not None:
+        _write(tmp_path / "contracts" / "invariants.json", registry)
+    for rel, text in docs.items():
+        _write(tmp_path / rel, text)
     issues = garden.check_invariant_anchors(tmp_path)
-    assert any("unknown id: ghost" in issue for issue in issues)
-
-
-def test_invariant_without_anchor_is_reported(tmp_path: Path) -> None:
-    _write(
-        tmp_path / "contracts" / "invariants.json",
-        json.dumps({"schema": 1, "invariants": [{"id": "a"}, {"id": "b"}]}),
-    )
-    _write(tmp_path / "README.md", "<!-- invariant:a -->\n")
-    issues = garden.check_invariant_anchors(tmp_path)
-    assert any("without an anchor: b" in issue for issue in issues)
-
-
-def test_invariant_anchor_repeated_is_reported(tmp_path: Path) -> None:
-    _write(
-        tmp_path / "contracts" / "invariants.json",
-        json.dumps({"schema": 1, "invariants": [{"id": "a"}]}),
-    )
-    _write(tmp_path / "README.md", "<!-- invariant:a -->\n")
-    _write(tmp_path / "SPEC.md", "<!-- invariant:a -->\n")
-    issues = garden.check_invariant_anchors(tmp_path)
-    assert any("repeated: a" in issue for issue in issues)
-
-
-def test_invariant_registry_unreadable_is_reported(tmp_path: Path) -> None:
-    _write(tmp_path / "contracts" / "invariants.json", "{not json")
-    issues = garden.check_invariant_anchors(tmp_path)
-    assert any("unreadable" in issue for issue in issues)
+    if expected_part is None:
+        assert issues == []
+    else:
+        assert any(expected_part in issue for issue in issues)
 
 
 def test_invariant_enforcement_must_be_blocking_or_advisory(tmp_path: Path) -> None:

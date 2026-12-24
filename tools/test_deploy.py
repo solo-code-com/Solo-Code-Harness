@@ -358,26 +358,19 @@ def _parse_template_list(template: str, key: str) -> list[str]:
     return re.findall(r'"([^"]+)"', m.group(1))
 
 
-def test_lock_template_owned_dirs_match_exclusive_dirs():
-    declared = set(_parse_template_list(deploy.HARNESS_LOCK_TEMPLATE, "dirs"))
-    assert declared == deploy.EXCLUSIVE_HARNESS_DIRS, (
-        f"lock template dirs drifted: "
-        f"missing={deploy.EXCLUSIVE_HARNESS_DIRS - declared}, "
-        f"phantom={declared - deploy.EXCLUSIVE_HARNESS_DIRS}"
-    )
-
-
-def test_lock_template_shared_dirs_match_shared_dirs():
-    declared = set(_parse_template_list(deploy.HARNESS_LOCK_TEMPLATE, "shared_dirs"))
-    assert declared == deploy.SHARED_DIRS
-
-
-def test_lock_template_root_files_match_root_files():
-    declared = set(_parse_template_list(deploy.HARNESS_LOCK_TEMPLATE, "files"))
-    assert declared == set(deploy.ROOT_FILES), (
-        f"lock template files drifted from ROOT_FILES: "
-        f"missing={set(deploy.ROOT_FILES) - declared}, "
-        f"phantom={declared - set(deploy.ROOT_FILES)}"
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        pytest.param("dirs", deploy.EXCLUSIVE_HARNESS_DIRS, id="owned-dirs"),
+        pytest.param("shared_dirs", deploy.SHARED_DIRS, id="shared-dirs"),
+        pytest.param("files", set(deploy.ROOT_FILES), id="root-files"),
+    ],
+)
+def test_lock_template_matches_deploy_sets(key, expected):
+    declared = set(_parse_template_list(deploy.HARNESS_LOCK_TEMPLATE, key))
+    assert declared == expected, (
+        f"lock template {key} drifted: "
+        f"missing={expected - declared}, phantom={declared - expected}"
     )
 
 
@@ -584,30 +577,45 @@ def _git_repo(tmp_path: Path, *, dirty: bool) -> Path:
     return repo
 
 
-def test_clean_repo_needs_no_confirmation(tmp_path):
-    repo = _git_repo(tmp_path, dirty=False)
-    assert deploy._uncommitted_changes(repo) == []
-    assert deploy._confirm_unsafe_deploy(repo, assume_yes=False) is True
-
-
-def test_dirty_repo_is_blocked_without_yes(tmp_path):
-    repo = _git_repo(tmp_path, dirty=True)
-    assert deploy._uncommitted_changes(repo), "expected a dirty tree"
-    # Non-interactive (pytest has no TTY) must refuse rather than hang.
-    assert deploy._confirm_unsafe_deploy(repo, assume_yes=False) is False
-
-
-def test_dirty_repo_proceeds_with_yes(tmp_path):
-    repo = _git_repo(tmp_path, dirty=True)
-    assert deploy._confirm_unsafe_deploy(repo, assume_yes=True) is True
-
-
-def test_non_git_target_is_blocked_without_yes(tmp_path):
-    plain = tmp_path / "plain"
-    plain.mkdir()
-    assert deploy._uncommitted_changes(plain) is None
-    assert deploy._confirm_unsafe_deploy(plain, assume_yes=False) is False
-    assert deploy._confirm_unsafe_deploy(plain, assume_yes=True) is True
+@pytest.mark.parametrize(
+    ("dirty", "confirmations"),
+    [
+        pytest.param(
+            False,
+            [(False, True)],
+            id="clean-repo-needs-no-confirmation",
+        ),
+        pytest.param(
+            True,
+            [(False, False)],
+            id="dirty-repo-is-blocked-without-yes",
+        ),
+        pytest.param(
+            True,
+            [(True, True)],
+            id="dirty-repo-proceeds-with-yes",
+        ),
+        pytest.param(
+            None,
+            [(False, False), (True, True)],
+            id="non-git-target-is-blocked-without-yes",
+        ),
+    ],
+)
+def test_confirm_unsafe_deploy(tmp_path, dirty, confirmations):
+    if dirty is None:
+        repo = tmp_path / "plain"
+        repo.mkdir()
+        assert deploy._uncommitted_changes(repo) is None
+    else:
+        repo = _git_repo(tmp_path, dirty=dirty)
+        if dirty:
+            assert deploy._uncommitted_changes(repo), "expected a dirty tree"
+        else:
+            assert deploy._uncommitted_changes(repo) == []
+    for assume_yes, expected in confirmations:
+        # Non-interactive (pytest has no TTY) must refuse rather than hang.
+        assert deploy._confirm_unsafe_deploy(repo, assume_yes=assume_yes) is expected
 
 
 def test_blocked_deploy_writes_nothing(tmp_path):
@@ -633,48 +641,45 @@ def test_dry_run_is_never_blocked(tmp_path):
 # ??? upgrade note for a target that carries an earlier harness ???????????????
 
 
-def test_upgrade_note_names_legacy_docs_and_deletes_nothing(tmp_path: Path) -> None:
-    """Upgrading an old harness warns about its stale root docs and removes none of them.
-
-    A target's SPEC.md and docs/ are classified as project-owned - a project may keep its own spec
-    there - so cleanup may never delete them. An earlier harness that shipped them therefore leaves
-    them behind, and the deploy owes the operator a sentence about it.
-    """
-    proj = tmp_path / "old-harness"
-    (proj / "docs").mkdir(parents=True)
-    _write(proj / "SPEC.md", "# Solo-Code-Harness - Specification (SPEC) v4.1.0\n")
-    _write(proj / "docs" / "deepseek-harness-upgrade-review-plan.md", "old doc\n")
-
-    result = subprocess.run(
-        [sys.executable, str(deploy.__file__), "deploy", str(proj), "--yes"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    assert "from an earlier harness" in result.stdout, result.stdout[-800:]
-    tail = result.stdout.split("from an earlier harness", 1)[1]
-    assert "SPEC.md" in tail, "the note must name the file the operator has to look at"
-    assert "docs/deepseek-harness-upgrade-review-plan.md" in tail
-    assert (proj / "SPEC.md").is_file(), (
-        "a project-owned root doc must survive an upgrade"
-    )
-    assert (proj / "docs" / "deepseek-harness-upgrade-review-plan.md").is_file()
-
-
-def test_upgrade_note_ignores_a_projects_own_spec_md(tmp_path: Path) -> None:
-    """A SPEC.md the project wrote is not evidence of an earlier harness.
-
-    This is the line the first version got wrong: it triggered on the file's existence, so any
-    target that happened to keep its own SPEC.md was told it carried harness debris.
-    """
-    proj = tmp_path / "own-spec"
-    (proj / "docs").mkdir(parents=True)
-    _write(
-        proj / "SPEC.md",
-        "# Acme Platform - Specification v1\n\nOwned by the project.\n",
-    )
-    _write(proj / "docs" / "architecture.md", "# Architecture\n")
+@pytest.mark.parametrize(
+    ("files", "expect_note", "named", "survivors"),
+    [
+        pytest.param(
+            {
+                "SPEC.md": "# Solo-Code-Harness - Specification (SPEC) v4.1.0\n",
+                "docs/deepseek-harness-upgrade-review-plan.md": "old doc\n",
+            },
+            True,
+            ("SPEC.md", "docs/deepseek-harness-upgrade-review-plan.md"),
+            ("SPEC.md", "docs/deepseek-harness-upgrade-review-plan.md"),
+            id="legacy-docs-named-and-kept",
+        ),
+        pytest.param(
+            {
+                "SPEC.md": (
+                    "# Acme Platform - Specification v1\n\nOwned by the project.\n"
+                ),
+                "docs/architecture.md": "# Architecture\n",
+            },
+            False,
+            (),
+            ("SPEC.md",),
+            id="ignores-projects-own-spec-md",
+        ),
+        pytest.param(
+            {"package.json": "{}\n"},
+            False,
+            (),
+            (),
+            id="silent-for-fresh-target",
+        ),
+    ],
+)
+def test_upgrade_note(tmp_path: Path, files, expect_note, named, survivors) -> None:
+    """Upgrading warns about legacy root docs and never removes them."""
+    proj = tmp_path / "target"
+    for name, text in files.items():
+        _write(proj / name, text)
 
     result = subprocess.run(
         [sys.executable, str(deploy.__file__), "deploy", str(proj), "--yes"],
@@ -683,23 +688,23 @@ def test_upgrade_note_ignores_a_projects_own_spec_md(tmp_path: Path) -> None:
         check=False,
     )
 
-    assert "from an earlier harness" not in result.stdout, result.stdout[-800:]
-    assert (proj / "SPEC.md").is_file(), "the project's own spec must survive untouched"
-
-
-def test_upgrade_note_is_silent_for_a_fresh_target(tmp_path: Path) -> None:
-    proj = tmp_path / "fresh"
-    proj.mkdir()
-    _write(proj / "package.json", "{}\n")
-
-    result = subprocess.run(
-        [sys.executable, str(deploy.__file__), "deploy", str(proj), "--yes"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    assert "from an earlier harness" not in result.stdout
+    if expect_note:
+        assert "from an earlier harness" in result.stdout, result.stdout[-800:]
+        tail = result.stdout.split("from an earlier harness", 1)[1]
+        for name in named:
+            assert name in tail, (
+                "the note must name the file the operator has to look at"
+            )
+        for name in survivors:
+            assert (proj / name).is_file(), (
+                "a project-owned root doc must survive an upgrade"
+            )
+    else:
+        assert "from an earlier harness" not in result.stdout, result.stdout[-800:]
+        for name in survivors:
+            assert (proj / name).is_file(), (
+                "the project's own spec must survive untouched"
+            )
 
 
 # --- the deploy must not replace a project's .gitignore (measured on a real upgrade) ------------
@@ -1373,68 +1378,53 @@ def _write_lock(target: Path, declared: list[str], mode: str = "target") -> None
     )
 
 
-def test_audit_passes_a_matching_target(tmp_path, monkeypatch, capsys):
-    _root, target = _audit_fixture(tmp_path, monkeypatch)
-    _write_lock(target, [".kilo/agents/a.md"])
-
-    assert deploy.audit_target(target, deploy.DIRS_ALL) == 0
-    assert "[OK]" in capsys.readouterr().out
-
-
-def test_audit_reports_a_diverged_file(tmp_path, monkeypatch, capsys):
-    _root, target = _audit_fixture(tmp_path, monkeypatch)
-    _write_lock(target, [".kilo/agents/a.md"])
-    _write(target / ".kilo" / "agents" / "a.md", "edited\n")
-
-    assert deploy.audit_target(target, deploy.DIRS_ALL) == 1
-    assert "DIVERGED" in capsys.readouterr().out
-
-
-def test_audit_reports_a_missing_file(tmp_path, monkeypatch, capsys):
-    _root, target = _audit_fixture(tmp_path, monkeypatch)
-    _write_lock(target, [".kilo/agents/a.md"])
-    (target / ".kilo" / "agents" / "a.md").unlink()
-
-    assert deploy.audit_target(target, deploy.DIRS_ALL) == 1
-    assert "MISSING" in capsys.readouterr().out
-
-
-def test_audit_reports_a_retired_file_without_deleting_it(
-    tmp_path, monkeypatch, capsys
-):
-    _root, target = _audit_fixture(tmp_path, monkeypatch)
+@pytest.mark.parametrize(
+    ("case", "expected_rc", "expected_out"),
+    [
+        pytest.param("matching", 0, "[OK]", id="passes-a-matching-target"),
+        pytest.param("diverged", 1, "DIVERGED", id="reports-a-diverged-file"),
+        pytest.param("missing", 1, "MISSING", id="reports-a-missing-file"),
+        pytest.param("retired", 1, "RETIRED", id="reports-a-retired-file"),
+        pytest.param(
+            "missing-gitignore-rule",
+            1,
+            "MISSING_RULES",
+            id="reports-a-missing-gitignore-rule",
+        ),
+        pytest.param(
+            "stale-lock-fingerprint",
+            1,
+            "LOCK_DRIFT",
+            id="reports-a-stale-lock-fingerprint",
+        ),
+    ],
+)
+def test_audit_target(tmp_path, monkeypatch, capsys, case, expected_rc, expected_out):
+    root, target = _audit_fixture(tmp_path, monkeypatch)
     _write_lock(target, [".kilo/agents/a.md"])
     stale = target / ".kilo" / "agents" / "removed.md"
-    _write(stale, "old\n")
+    if case == "diverged":
+        _write(target / ".kilo" / "agents" / "a.md", "edited\n")
+    elif case == "missing":
+        (target / ".kilo" / "agents" / "a.md").unlink()
+    elif case == "retired":
+        _write(stale, "old\n")
+    elif case == "missing-gitignore-rule":
+        _write(root / ".gitignore", ".env\n")
+    elif case == "stale-lock-fingerprint":
+        lock = target / ".harness.lock"
+        recorded = deploy.harness_content_fingerprint([".kilo/agents/a.md"], target)
+        _write(
+            lock,
+            lock.read_text(encoding="utf-8").replace(recorded, "sha256:" + "0" * 64),
+        )
 
-    assert deploy.audit_target(target, deploy.DIRS_ALL) == 1
+    assert deploy.audit_target(target, deploy.DIRS_ALL) == expected_rc
     out = capsys.readouterr().out
-    assert "RETIRED" in out
-    assert "removed.md" in out
-    assert stale.exists(), "audit must not delete"
-
-
-def test_audit_reports_a_missing_gitignore_rule(tmp_path, monkeypatch, capsys):
-    root, target = _audit_fixture(tmp_path, monkeypatch)
-    _write(root / ".gitignore", ".env\n")
-    _write_lock(target, [".kilo/agents/a.md"])
-
-    assert deploy.audit_target(target, deploy.DIRS_ALL) == 1
-    assert "MISSING_RULES" in capsys.readouterr().out
-
-
-def test_audit_reports_a_stale_lock_fingerprint(tmp_path, monkeypatch, capsys):
-    _root, target = _audit_fixture(tmp_path, monkeypatch)
-    _write_lock(target, [".kilo/agents/a.md"])
-    lock = target / ".harness.lock"
-    recorded = deploy.harness_content_fingerprint([".kilo/agents/a.md"], target)
-    _write(
-        lock,
-        lock.read_text(encoding="utf-8").replace(recorded, "sha256:" + "0" * 64),
-    )
-
-    assert deploy.audit_target(target, deploy.DIRS_ALL) == 1
-    assert "LOCK_DRIFT" in capsys.readouterr().out
+    assert expected_out in out
+    if case == "retired":
+        assert "removed.md" in out
+        assert stale.exists(), "audit must not delete"
 
 
 def test_audit_reports_a_missing_lock(tmp_path):

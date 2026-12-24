@@ -289,48 +289,120 @@ def test_over_threshold_without_receipt_exits_1(tmp_path: Path, capsys) -> None:
     assert "no receipt" in capsys.readouterr().out
 
 
-def test_file_threshold_alone_does_not_require_receipt(tmp_path: Path, capsys) -> None:
-    """AND semantics, file side: 40 changed lines in one file stays exempt."""
+@pytest.mark.parametrize(
+    (
+        "policy",
+        "writes",
+        "expected_files",
+        "expected_lines",
+        "required",
+        "expected_rc",
+        "expected_out",
+    ),
+    [
+        pytest.param(
+            AND_POLICY,
+            (("tools/base.py", "one\n" + "added line\n" * 40),),
+            1,
+            40,
+            False,
+            0,
+            "review not required",
+            id="file-threshold-alone-does-not-require-receipt",
+        ),
+        pytest.param(
+            AND_POLICY,
+            (
+                ("tools/base.py", "one\ntwo\nthree\n"),
+                ("tools/extra.py", "alpha\nbeta\ngamma\n"),
+            ),
+            2,
+            4,
+            False,
+            0,
+            "review not required",
+            id="line-threshold-alone-does-not-require-receipt",
+        ),
+        pytest.param(
+            AND_POLICY,
+            (
+                ("tools/base.py", "one\n" + "added line\n" * 20),
+                ("tools/extra.py", "alpha\n" + "added line\n" * 20),
+            ),
+            2,
+            40,
+            True,
+            1,
+            "no receipt",
+            id="both-thresholds-met-without-receipt-exits-1",
+        ),
+        pytest.param(
+            SHIPPED_POLICY,
+            tuple((f"tools/f{i}.py", "line 1\nline 2\n") for i in range(1, 6)),
+            5,
+            10,
+            False,
+            0,
+            "review not required",
+            id="five-files-ten-lines-not-required",
+        ),
+        pytest.param(
+            SHIPPED_POLICY,
+            tuple(
+                (
+                    f"tools/{name}.py",
+                    "".join(f"line {i}\n" for i in range(1, count + 1)),
+                )
+                for name, count in (("a", 100), ("b", 60), ("c", 40))
+            ),
+            3,
+            200,
+            False,
+            0,
+            "review not required",
+            id="three-files-two-hundred-lines-not-required",
+        ),
+        pytest.param(
+            SHIPPED_POLICY,
+            tuple(
+                (
+                    f"tools/f{i}.py",
+                    "".join(f"line {j}\n" for j in range(1, 25)),
+                )
+                for i in range(1, 6)
+            ),
+            5,
+            120,
+            True,
+            1,
+            "no receipt",
+            id="five-files-one-hundred-twenty-lines-required",
+        ),
+    ],
+)
+def test_threshold_and_semantics(
+    tmp_path: Path,
+    capsys,
+    policy,
+    writes,
+    expected_files,
+    expected_lines,
+    required,
+    expected_rc,
+    expected_out,
+) -> None:
+    """Both thresholds must be met before the gate requires a receipt."""
     tool = _load_tool()
-    root = _repo(tmp_path, AND_POLICY)
-    _write(root, "tools/base.py", "one\n" + "added line\n" * 40)
+    root = _repo(tmp_path, policy)
+    for name, text in writes:
+        _write(root, name, text)
 
     change = tool.verify(root)
-    assert change["changed_files"] == 1
-    assert change["changed_lines"] == 40
-    assert not change["required"]
-    assert tool.main(["verify"], root=root) == 0
-    assert "review not required" in capsys.readouterr().out
-
-
-def test_line_threshold_alone_does_not_require_receipt(tmp_path: Path, capsys) -> None:
-    """AND semantics, line side: two files with 4 changed lines stays exempt."""
-    tool = _load_tool()
-    root = _repo(tmp_path, AND_POLICY)
-    _write(root, "tools/base.py", "one\ntwo\nthree\n")
-    _write(root, "tools/extra.py", "alpha\nbeta\ngamma\n")
-
-    change = tool.verify(root)
-    assert change["changed_files"] == 2
-    assert change["changed_lines"] == 4
-    assert not change["required"]
-    assert tool.main(["verify"], root=root) == 0
-    assert "review not required" in capsys.readouterr().out
-
-
-def test_both_thresholds_met_without_receipt_exits_1(tmp_path: Path, capsys) -> None:
-    """AND semantics, both sides: 2 files and 40 changed lines refuses."""
-    tool = _load_tool()
-    root = _repo(tmp_path, AND_POLICY)
-    _write(root, "tools/base.py", "one\n" + "added line\n" * 20)
-    _write(root, "tools/extra.py", "alpha\n" + "added line\n" * 20)
-
-    change = tool.verify(root)
-    assert change["changed_files"] == 2
-    assert change["changed_lines"] == 40
-    assert change["required"]
-    assert tool.main(["verify"], root=root) == 1
-    assert "no receipt" in capsys.readouterr().out
+    assert change["changed_files"] == expected_files
+    assert change["changed_lines"] == expected_lines
+    assert change["required"] is required
+    assert tool.main(["verify"], root=root) == expected_rc
+    assert expected_out in capsys.readouterr().out
 
 
 def test_record_then_verify_exits_0(tmp_path: Path) -> None:
@@ -709,52 +781,6 @@ def test_stage_after_receipt_moves_hash_and_verify_exits_1(
     assert "no receipt" in capsys.readouterr().out
 
 
-def test_five_files_ten_lines_not_required(tmp_path: Path, capsys) -> None:
-    """AND at the shipped numbers, line side: 5 files but 10 lines stays exempt."""
-    tool = _load_tool()
-    root = _repo(tmp_path, SHIPPED_POLICY)
-    for i in range(1, 6):
-        _write(root, f"tools/f{i}.py", "line 1\nline 2\n")
-
-    change = tool.verify(root)
-    assert change["changed_files"] == 5
-    assert change["changed_lines"] == 10
-    assert not change["required"]
-    assert tool.main(["verify"], root=root) == 0
-    assert "review not required" in capsys.readouterr().out
-
-
-def test_three_files_two_hundred_lines_not_required(tmp_path: Path, capsys) -> None:
-    """AND at the shipped numbers, file side: 3 files with 200 lines stays exempt."""
-    tool = _load_tool()
-    root = _repo(tmp_path, SHIPPED_POLICY)
-    _write(root, "tools/a.py", "".join(f"line {i}\n" for i in range(1, 101)))
-    _write(root, "tools/b.py", "".join(f"line {i}\n" for i in range(1, 61)))
-    _write(root, "tools/c.py", "".join(f"line {i}\n" for i in range(1, 41)))
-
-    change = tool.verify(root)
-    assert change["changed_files"] == 3
-    assert change["changed_lines"] == 200
-    assert not change["required"]
-    assert tool.main(["verify"], root=root) == 0
-    assert "review not required" in capsys.readouterr().out
-
-
-def test_five_files_one_hundred_twenty_lines_required(tmp_path: Path, capsys) -> None:
-    """AND at the shipped numbers, both sides: 5 files and 120 lines refuses."""
-    tool = _load_tool()
-    root = _repo(tmp_path, SHIPPED_POLICY)
-    for i in range(1, 6):
-        _write(root, f"tools/f{i}.py", "".join(f"line {j}\n" for j in range(1, 25)))
-
-    change = tool.verify(root)
-    assert change["changed_files"] == 5
-    assert change["changed_lines"] == 120
-    assert change["required"]
-    assert tool.main(["verify"], root=root) == 1
-    assert "no receipt" in capsys.readouterr().out
-
-
 def test_record_then_add_file_past_threshold_exits_1(tmp_path: Path, capsys) -> None:
     """A receipt for a staged tree survives until one more staged file lands."""
     tool = _load_tool()
@@ -1089,35 +1115,55 @@ def test_small_change_with_findings_writes_counts(tmp_path: Path) -> None:
     assert tool.main(["verify"], root=root) == 0
 
 
-def test_verify_large_change_receipt_without_findings_not_ok(
-    tmp_path: Path, capsys
-) -> None:
-    """A receipt for a large change without a findings block is not valid."""
-    tool = _load_tool()
-    root = _repo(tmp_path)
-    _over_threshold(root)
-    path, _ = tool.record_receipt(
-        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
-    )
-
-    stored = json.loads(path.read_text(encoding="utf-8"))
-    stored.pop("findings")
-    path.write_text(json.dumps(stored, indent=2) + "\n", encoding="utf-8")
-
-    decision = tool.verify(root)
-    assert decision["exit_code"] == 1
-    assert decision["receipt"] is None
-    assert "predates the findings requirement" in decision["reason"]
-    assert "--findings" in decision["reason"]
-
-    assert tool.main(["verify"], root=root) == 1
-    assert "predates the findings requirement" in capsys.readouterr().out
-
-
-def test_verify_large_change_receipt_with_non_integer_findings_not_ok(
+@pytest.mark.parametrize(
+    (
+        "mutation",
+        "decision_exit",
+        "receipt_present",
+        "reason_contains",
+        "main_rc",
+        "out_contains",
+    ),
+    [
+        pytest.param(
+            "drop-findings",
+            1,
+            False,
+            ("predates the findings requirement", "--findings"),
+            1,
+            "predates the findings requirement",
+            id="without-findings-not-ok",
+        ),
+        pytest.param(
+            "bool-verified",
+            1,
+            False,
+            ("predates the findings requirement",),
+            None,
+            None,
+            id="non-integer-findings-not-ok",
+        ),
+        pytest.param(
+            None,
+            0,
+            True,
+            (),
+            0,
+            None,
+            id="with-findings-ok",
+        ),
+    ],
+)
+def test_verify_large_change_findings(
     tmp_path: Path,
+    capsys,
+    mutation,
+    decision_exit,
+    receipt_present,
+    reason_contains,
+    main_rc,
+    out_contains,
 ) -> None:
-    """A findings block with non-integer counts (e.g. bool) is not accepted."""
     tool = _load_tool()
     root = _repo(tmp_path)
     _over_threshold(root)
@@ -1125,29 +1171,27 @@ def test_verify_large_change_receipt_with_non_integer_findings_not_ok(
         "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
     )
 
-    stored = json.loads(path.read_text(encoding="utf-8"))
-    stored["findings"]["verified"] = True
-    path.write_text(json.dumps(stored, indent=2) + "\n", encoding="utf-8")
+    if mutation is not None:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        if mutation == "drop-findings":
+            stored.pop("findings")
+        else:
+            stored["findings"]["verified"] = True
+        path.write_text(json.dumps(stored, indent=2) + "\n", encoding="utf-8")
 
     decision = tool.verify(root)
-    assert decision["exit_code"] == 1
-    assert decision["receipt"] is None
-    assert "predates the findings requirement" in decision["reason"]
+    assert decision["exit_code"] == decision_exit
+    if receipt_present:
+        assert decision["receipt"] is not None
+    else:
+        assert decision["receipt"] is None
+    for part in reason_contains:
+        assert part in decision["reason"]
 
-
-def test_verify_large_change_receipt_with_findings_ok(tmp_path: Path) -> None:
-    """A receipt for a large change carrying integer findings counts passes verify."""
-    tool = _load_tool()
-    root = _repo(tmp_path)
-    _over_threshold(root)
-    tool.record_receipt(
-        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
-    )
-
-    decision = tool.verify(root)
-    assert decision["exit_code"] == 0
-    assert decision["receipt"] is not None
-    assert tool.main(["verify"], root=root) == 0
+    if main_rc is not None:
+        assert tool.main(["verify"], root=root) == main_rc
+        if out_contains is not None:
+            assert out_contains in capsys.readouterr().out
 
 
 # --- runtime evidence --------------------------------------------------------
@@ -1180,60 +1224,99 @@ def test_verify_rejects_schema_three_without_index_tree(tmp_path: Path) -> None:
     assert tool.main(["verify"], root=root) == 2
 
 
-def test_verify_runtime_absent_without_feature_map(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    (
+        "feature_map",
+        "runtime_mode",
+        "with_report",
+        "runtime_status",
+        "decision_exit",
+        "reason_has",
+        "reason_lacks",
+        "main_rc",
+    ),
+    [
+        pytest.param(
+            False,
+            None,
+            False,
+            "absent",
+            None,
+            None,
+            "runtime",
+            0,
+            id="absent-without-feature-map",
+        ),
+        pytest.param(
+            True,
+            None,
+            False,
+            "fail",
+            None,
+            "runtime advisory",
+            None,
+            0,
+            id="advisory-fails-open",
+        ),
+        pytest.param(
+            True,
+            "enforce",
+            False,
+            None,
+            1,
+            "runtime evidence not satisfied",
+            None,
+            1,
+            id="enforce-blocks-without-report",
+        ),
+        pytest.param(
+            True,
+            "enforce",
+            True,
+            None,
+            None,
+            None,
+            None,
+            0,
+            id="enforce-passes-with-report",
+        ),
+    ],
+)
+def test_verify_runtime_evidence(
+    tmp_path: Path,
+    feature_map,
+    runtime_mode,
+    with_report,
+    runtime_status,
+    decision_exit,
+    reason_has,
+    reason_lacks,
+    main_rc,
+) -> None:
     tool = _load_tool()
     root = _repo(tmp_path)
     _over_threshold(root)
     tool.record_receipt(
         "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
     )
+    if feature_map:
+        _feature_map(root)
+    if runtime_mode is not None:
+        _runtime_config(root, runtime_mode)
+    if with_report:
+        index_tree = tool.runtime_probe.current_index_tree(root)
+        _runtime_report(root, index_tree)
+
     result = tool.verify(root)
-    assert result["runtime"]["status"] == "absent"
-    assert "runtime" not in result["reason"]
-    assert tool.main(["verify"], root=root) == 0
-
-
-def test_verify_runtime_advisory_fails_open(tmp_path: Path) -> None:
-    tool = _load_tool()
-    root = _repo(tmp_path)
-    _over_threshold(root)
-    tool.record_receipt(
-        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
-    )
-    _feature_map(root)
-    result = tool.verify(root)
-    assert result["runtime"]["status"] == "fail"
-    assert "runtime advisory" in result["reason"]
-    assert tool.main(["verify"], root=root) == 0
-
-
-def test_verify_runtime_enforce_blocks_without_report(tmp_path: Path) -> None:
-    tool = _load_tool()
-    root = _repo(tmp_path)
-    _over_threshold(root)
-    tool.record_receipt(
-        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
-    )
-    _feature_map(root)
-    _runtime_config(root, "enforce")
-    result = tool.verify(root)
-    assert result["exit_code"] == 1
-    assert "runtime evidence not satisfied" in result["reason"]
-    assert tool.main(["verify"], root=root) == 1
-
-
-def test_verify_runtime_enforce_passes_with_report(tmp_path: Path) -> None:
-    tool = _load_tool()
-    root = _repo(tmp_path)
-    _over_threshold(root)
-    tool.record_receipt(
-        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
-    )
-    _feature_map(root)
-    _runtime_config(root, "enforce")
-    index_tree = tool.runtime_probe.current_index_tree(root)
-    _runtime_report(root, index_tree)
-    assert tool.main(["verify"], root=root) == 0
+    if runtime_status is not None:
+        assert result["runtime"]["status"] == runtime_status
+    if decision_exit is not None:
+        assert result["exit_code"] == decision_exit
+    if reason_has is not None:
+        assert reason_has in result["reason"]
+    if reason_lacks is not None:
+        assert reason_lacks not in result["reason"]
+    assert tool.main(["verify"], root=root) == main_rc
 
 
 def test_runtime_evidence_reports_index_tree_mismatch(
@@ -1314,102 +1397,121 @@ def test_classify_defaults_to_code_outside_the_harness() -> None:
     assert tool.classify(".harness.lock") == "other"
 
 
-def test_target_repo_code_change_invalidates_receipt(tmp_path: Path, capsys) -> None:
-    """The gate must fire on application code, not only on harness paths.
-
-    While classify() defaults to `other`, every path here is ignored: the change
-    measures 0 files, no receipt is required, and verify() exits 0 whatever
-    changed. This is the regression a target project would have hit.
-    """
+@pytest.mark.parametrize(
+    (
+        "repo_kind",
+        "seed_test",
+        "after_write",
+        "verify_changed_files",
+        "verify_required",
+        "classify_path",
+        "expected_rc",
+        "expected_out",
+    ),
+    [
+        pytest.param(
+            "target",
+            False,
+            ("src/app.py", "one\ntwo\nedited after review\n"),
+            1,
+            None,
+            None,
+            1,
+            "no receipt",
+            id="target-repo-code-change-invalidates-receipt",
+        ),
+        pytest.param(
+            "target",
+            False,
+            (
+                "tests/test_app.py",
+                "def test_one():\n    assert True\n    assert 1 + 1 == 2\n",
+            ),
+            None,
+            None,
+            None,
+            0,
+            None,
+            id="target-repo-test-only-change-keeps-receipt",
+        ),
+        pytest.param(
+            "target",
+            False,
+            (".kilo/memory/MEMORY.md", "a note taken after the review\n"),
+            None,
+            None,
+            ".kilo/memory/MEMORY.md",
+            0,
+            None,
+            id="target-repo-memory-only-change-keeps-receipt",
+        ),
+        pytest.param(
+            "harness",
+            True,
+            (
+                "tools/test_sample.py",
+                "def test_one():\n    assert True\n    assert 1 + 1 == 2\n",
+            ),
+            None,
+            True,
+            None,
+            0,
+            None,
+            id="test-only-staged-change-keeps-receipt",
+        ),
+        pytest.param(
+            "harness",
+            False,
+            (".harness.lock", "regenerated\n"),
+            None,
+            None,
+            None,
+            0,
+            None,
+            id="harness-lock-only-staged-change-keeps-receipt",
+        ),
+    ],
+)
+def test_receipt_coverage_by_path_kind(
+    tmp_path: Path,
+    capsys,
+    repo_kind,
+    seed_test,
+    after_write,
+    verify_changed_files,
+    verify_required,
+    classify_path,
+    expected_rc,
+    expected_out,
+) -> None:
     tool = _load_tool()
-    # The policy sits at the repo root so the fixture keeps its "no tools/" shape.
-    tool.POLICY_PATH = Path("review-policy.json")
-    root = _target_repo(tmp_path)
+    if repo_kind == "target":
+        # The policy sits at the repo root so the fixture keeps its "no tools/" shape.
+        tool.POLICY_PATH = Path("review-policy.json")
+        root = _target_repo(tmp_path)
+        _write(root, "src/app.py", "one\ntwo\nthree\n")
+    else:
+        root = _repo(tmp_path)
+        if seed_test:
+            _commit(root, "tools/test_sample.py", "def test_one():\n    assert True\n")
+        _over_threshold(root)
 
-    _write(root, "src/app.py", "one\ntwo\nthree\n")
-    assert tool.verify(root)["changed_files"] == 1
+    if verify_changed_files is not None:
+        assert tool.verify(root)["changed_files"] == verify_changed_files
     tool.record_receipt(
         "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
     )
     assert tool.main(["verify"], root=root) == 0
 
-    # A second staged edit to the same application file moves the code hash.
-    _write(root, "src/app.py", "one\ntwo\nedited after review\n")
-    assert tool.main(["verify"], root=root) == 1
-    assert "no receipt" in capsys.readouterr().out
+    _write(root, *after_write)
 
-
-def test_target_repo_test_only_change_keeps_receipt(tmp_path: Path) -> None:
-    """In a target project, a `test_*.py` edit is `test`: it cannot move the hash."""
-    tool = _load_tool()
-    tool.POLICY_PATH = Path("review-policy.json")
-    root = _target_repo(tmp_path)
-
-    _write(root, "src/app.py", "one\ntwo\nthree\n")
-    tool.record_receipt(
-        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
-    )
-    assert tool.main(["verify"], root=root) == 0
-
-    _write(
-        root,
-        "tests/test_app.py",
-        "def test_one():\n    assert True\n    assert 1 + 1 == 2\n",
-    )
-
-    assert tool.main(["verify"], root=root) == 0
-
-
-def test_target_repo_memory_only_change_keeps_receipt(tmp_path: Path) -> None:
-    """`.kilo/memory/` is an explicit exception: local notes cannot weaken code."""
-    tool = _load_tool()
-    tool.POLICY_PATH = Path("review-policy.json")
-    root = _target_repo(tmp_path)
-
-    _write(root, "src/app.py", "one\ntwo\nthree\n")
-    tool.record_receipt(
-        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
-    )
-    assert tool.main(["verify"], root=root) == 0
-
-    _write(root, ".kilo/memory/MEMORY.md", "a note taken after the review\n")
-
-    assert tool.classify(".kilo/memory/MEMORY.md") == "other"
-    assert tool.main(["verify"], root=root) == 0
-
-
-def test_test_only_staged_change_keeps_receipt(tmp_path: Path) -> None:
-    """A test edit cannot move the code hash, so the receipt still fits."""
-    tool = _load_tool()
-    root = _repo(tmp_path)
-    _commit(root, "tools/test_sample.py", "def test_one():\n    assert True\n")
-    _over_threshold(root)
-    tool.record_receipt(
-        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
-    )
-
-    _write(
-        root,
-        "tools/test_sample.py",
-        "def test_one():\n    assert True\n    assert 1 + 1 == 2\n",
-    )
-
-    assert tool.verify(root)["required"] is True
-    assert tool.main(["verify"], root=root) == 0
-
-
-def test_harness_lock_only_staged_change_keeps_receipt(tmp_path: Path) -> None:
-    """A lockfile edit is `other`: it cannot move the code hash."""
-    tool = _load_tool()
-    root = _repo(tmp_path)
-    _over_threshold(root)
-    tool.record_receipt(
-        "codex", "gpt-6.1-sol", root, findings_path=_accepted_report(tmp_path)
-    )
-
-    _write(root, ".harness.lock", "regenerated\n")
-
-    assert tool.main(["verify"], root=root) == 0
+    if verify_required is not None:
+        assert tool.verify(root)["required"] is verify_required
+    if classify_path is not None:
+        assert tool.classify(classify_path) == "other"
+    assert tool.main(["verify"], root=root) == expected_rc
+    if expected_out is not None:
+        assert expected_out in capsys.readouterr().out
 
 
 def test_guard_edit_invalidates_and_names_the_file(tmp_path: Path, capsys) -> None:

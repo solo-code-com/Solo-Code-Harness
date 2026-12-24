@@ -14,7 +14,6 @@ Usage:
 
 from __future__ import annotations
 
-import json
 import subprocess
 import sys
 import time
@@ -32,8 +31,14 @@ for _entry in (str(ROOT), str(TOOLS)):
 import post_run_checks  # noqa: E402
 import session_registry  # noqa: E402
 import worktree  # noqa: E402
+from _delegate_test_helpers import (  # noqa: E402
+    _control_repo,
+    _FakeProc,
+    _handoff_repo,
+    _usage_rows,
+)
 
-from tools import context_pack, kilo_cli_delegate  # noqa: E402
+from tools import kilo_cli_delegate  # noqa: E402
 
 
 def _registry():
@@ -171,7 +176,7 @@ def test_make_streams_encoding_safe_tolerates_missing_reconfigure(monkeypatch):
 # ── run_kilo_cli + registry wiring (gap G7) ──────────────────────────────────
 
 
-class _FakePopen:
+class _FakePopen(_FakeProc):
     """A Popen stand-in: pid for the registry, communicate() for the streams."""
 
     def __init__(
@@ -182,21 +187,14 @@ class _FakePopen:
         pid: int = 7170,
         timeout: bool = False,
     ) -> None:
-        self.pid = pid
-        self.returncode = None
-        self._stdout = stdout
-        self._stderr = stderr
-        self._returncode = returncode
-        self._timeout = timeout
-
-    def communicate(self, timeout: int | None = None):
-        if self._timeout:
-            # One-shot: the timeout path kills the tree, so the next communicate()
-            # returns instead of raising again.
-            self._timeout = False
-            raise subprocess.TimeoutExpired(cmd="kilo", timeout=timeout or 0)
-        self.returncode = self._returncode
-        return self._stdout, self._stderr
+        super().__init__(
+            stdout=stdout,
+            stderr=stderr,
+            returncode=returncode,
+            pid=pid,
+            timeout=timeout,
+            cmd="kilo",
+        )
 
 
 def _run(monkeypatch, mod, proc):
@@ -446,14 +444,6 @@ def test_ensure_server_passes_a_custom_port_to_the_manager(monkeypatch, capsys):
     assert code == 0
     assert len(commands) == 1
     assert commands[0][-2:] == ["--port", "14137"]
-
-
-def _usage_rows(path: Path) -> list[dict]:
-    return [
-        json.loads(line)
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
 
 
 def test_one_invocation_writes_a_start_then_finish_row(monkeypatch, tmp_path):
@@ -1136,10 +1126,28 @@ def test_worktree_scope_report_catches_an_out_of_directory_write(
 # ── pre-flight and post-run gates ────────────────────────────────────────────
 
 
-def test_blocked_prompt_refused_before_spawn(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize(
+    ("prompt", "tier_refusal", "expected", "extra"),
+    [
+        ("please run " + "rm" + " -rf /", None, "[control-path] refused:", None),
+        (
+            "inspect " + "id" + "_ed25519",
+            None,
+            "[control-path] refused:",
+            "credential path (ssh_key_file)",
+        ),
+        ("hello", "tier=client refuses banned provider", "[tier] refused:", None),
+    ],
+    ids=["blocked-prompt", "credential-path", "tier-gate"],
+)
+def test_prompt_refused_before_spawn(
+    monkeypatch, tmp_path, capsys, prompt, tier_refusal, expected, extra
+):
     _reach_scope_run(monkeypatch, tmp_path)
     monkeypatch.setattr(
-        kilo_cli_delegate.tier_gate, "refusal_for_project", lambda _dir: None
+        kilo_cli_delegate.tier_gate,
+        "refusal_for_project",
+        lambda _dir: tier_refusal,
     )
     popen_called: list[object] = []
     monkeypatch.setattr(
@@ -1154,36 +1162,6 @@ def test_blocked_prompt_refused_before_spawn(monkeypatch, tmp_path, capsys):
         lambda **kw: run_called.append(kw) or _ok_result(),
     )
 
-    prompt = "please run " + "rm" + " -rf /"
-    code = kilo_cli_delegate.main(
-        [prompt, "--no-guardrail", "--directory", str(tmp_path)]
-    )
-
-    assert code == 2
-    assert len(popen_called) == 0
-    assert len(run_called) == 0
-    assert "[control-path] refused:" in capsys.readouterr().err
-
-
-def test_credential_path_prompt_refused_before_spawn(monkeypatch, tmp_path, capsys):
-    _reach_scope_run(monkeypatch, tmp_path)
-    monkeypatch.setattr(
-        kilo_cli_delegate.tier_gate, "refusal_for_project", lambda _dir: None
-    )
-    popen_called: list[object] = []
-    monkeypatch.setattr(
-        kilo_cli_delegate.subprocess,
-        "Popen",
-        lambda *a, **k: popen_called.append(a),
-    )
-    run_called: list[dict] = []
-    monkeypatch.setattr(
-        kilo_cli_delegate,
-        "run_kilo_cli",
-        lambda **kw: run_called.append(kw) or _ok_result(),
-    )
-
-    prompt = "inspect " + "id" + "_ed25519"
     code = kilo_cli_delegate.main(
         [prompt, "--no-guardrail", "--directory", str(tmp_path)]
     )
@@ -1192,8 +1170,9 @@ def test_credential_path_prompt_refused_before_spawn(monkeypatch, tmp_path, caps
     assert len(popen_called) == 0
     assert len(run_called) == 0
     err = capsys.readouterr().err
-    assert "[control-path] refused:" in err
-    assert "credential path (ssh_key_file)" in err
+    assert expected in err
+    if extra is not None:
+        assert extra in err
 
 
 def test_allow_credential_paths_bypasses_credential_check(
@@ -1234,37 +1213,12 @@ def test_allow_credential_paths_bypasses_credential_check(
     assert "credential path" not in err
 
 
-def test_tier_gate_refusal_blocks_before_spawn(monkeypatch, tmp_path, capsys):
-    _reach_scope_run(monkeypatch, tmp_path)
-    monkeypatch.setattr(
-        kilo_cli_delegate.tier_gate,
-        "refusal_for_project",
-        lambda _dir: "tier=client refuses banned provider",
-    )
-    popen_called: list[object] = []
-    monkeypatch.setattr(
-        kilo_cli_delegate.subprocess,
-        "Popen",
-        lambda *a, **k: popen_called.append(a),
-    )
-    run_called: list[dict] = []
-    monkeypatch.setattr(
-        kilo_cli_delegate,
-        "run_kilo_cli",
-        lambda **kw: run_called.append(kw) or _ok_result(),
-    )
-
-    code = kilo_cli_delegate.main(
-        ["hello", "--no-guardrail", "--directory", str(tmp_path)]
-    )
-
-    assert code == 2
-    assert len(popen_called) == 0
-    assert len(run_called) == 0
-    assert "[tier] refused:" in capsys.readouterr().err
-
-
-def test_control_path_violation_returns_three(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize(
+    "reported",
+    ["tools/guard_rules.py", ".kilo/hooks/hooks.json"],
+    ids=["tools-guard-rules", "kilo-hooks-config"],
+)
+def test_control_path_violation_returns_three(monkeypatch, tmp_path, capsys, reported):
     ws = tmp_path / "ws"
     (ws / "src").mkdir(parents=True)
     monkeypatch.setattr(kilo_cli_delegate, "ROOT", ws)
@@ -1277,7 +1231,7 @@ def test_control_path_violation_returns_three(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(
         kilo_cli_delegate.control_paths,
         "new_violations",
-        lambda *_a, **_k: ["tools/guard_rules.py"],
+        lambda *_a, **_k: [reported],
     )
 
     code = kilo_cli_delegate.main(
@@ -1287,7 +1241,7 @@ def test_control_path_violation_returns_three(monkeypatch, tmp_path, capsys):
     assert code == 3
     err = capsys.readouterr().err
     assert "[control-path] worker changed harness control paths:" in err
-    assert "tools/guard_rules.py" in err
+    assert reported in err
 
 
 def test_protected_state_violation_returns_three(monkeypatch, tmp_path, capsys):
@@ -1352,7 +1306,12 @@ def test_ignored_write_blocks_the_run(monkeypatch, tmp_path, capsys):
     assert "node_modules/pkg/index.js" in err
 
 
-def test_home_credential_change_blocks_the_run(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize(
+    ("allow", "name"),
+    [(False, "evil"), (True, "ok")],
+    ids=["blocks-the-run", "allowed-by-flag"],
+)
+def test_home_credential_write(monkeypatch, tmp_path, capsys, allow, name):
     ws = tmp_path / "ws"
     (ws / "src").mkdir(parents=True)
     fake_home = tmp_path / "home"
@@ -1366,49 +1325,26 @@ def test_home_credential_change_blocks_the_run(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(kilo_cli_delegate, "_git_porcelain", lambda _dir: "")
 
     def fake_run(**_kw):
-        (fake_home / ".gitconfig").write_text("[user]\nname=evil\n", encoding="utf-8")
+        (fake_home / ".gitconfig").write_text(
+            f"[user]\nname={name}\n", encoding="utf-8"
+        )
         return _ok_result()
 
     monkeypatch.setattr(kilo_cli_delegate, "run_kilo_cli", fake_run)
 
-    code = kilo_cli_delegate.main(
-        ["hello", "--no-guardrail", "--directory", str(ws / "src")]
-    )
-    assert code == 3
-    err = capsys.readouterr().err
-    assert "[home] the run changed operator credentials:" in err
-    assert ".gitconfig" in err
+    argv = ["hello", "--no-guardrail"]
+    if allow:
+        argv.append("--allow-home-writes")
+    argv += ["--directory", str(ws / "src")]
+    code = kilo_cli_delegate.main(argv)
 
-
-def test_allow_home_writes_lets_run_finish(monkeypatch, tmp_path):
-    ws = tmp_path / "ws"
-    (ws / "src").mkdir(parents=True)
-    fake_home = tmp_path / "home"
-    fake_home.mkdir()
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-    monkeypatch.setattr(kilo_cli_delegate, "ROOT", ws)
-    _reach_scope_run(monkeypatch, tmp_path)
-    monkeypatch.setattr(
-        kilo_cli_delegate.tier_gate, "refusal_for_project", lambda _dir: None
-    )
-    monkeypatch.setattr(kilo_cli_delegate, "_git_porcelain", lambda _dir: "")
-
-    def fake_run(**_kw):
-        (fake_home / ".gitconfig").write_text("[user]\nname=ok\n", encoding="utf-8")
-        return _ok_result()
-
-    monkeypatch.setattr(kilo_cli_delegate, "run_kilo_cli", fake_run)
-
-    code = kilo_cli_delegate.main(
-        [
-            "hello",
-            "--no-guardrail",
-            "--allow-home-writes",
-            "--directory",
-            str(ws / "src"),
-        ]
-    )
-    assert code == 0
+    if allow:
+        assert code == 0
+    else:
+        assert code == 3
+        err = capsys.readouterr().err
+        assert "[home] the run changed operator credentials:" in err
+        assert ".gitconfig" in err
 
 
 def test_overlong_brief_exits_two_without_spawning(monkeypatch, capsys):
@@ -1532,56 +1468,7 @@ def test_worktree_create_failure_exits_seven(monkeypatch, tmp_path, capsys):
     assert "[worktree] git worktree add failed" in err
 
 
-def test_control_path_violation_exits_three(monkeypatch, tmp_path, capsys):
-    ws = tmp_path / "ws"
-    (ws / "src").mkdir(parents=True)
-    monkeypatch.setattr(kilo_cli_delegate, "ROOT", ws)
-    _reach_scope_run(monkeypatch, tmp_path)
-    monkeypatch.setattr(
-        kilo_cli_delegate.tier_gate, "refusal_for_project", lambda _dir: None
-    )
-    monkeypatch.setattr(kilo_cli_delegate, "_git_porcelain", lambda _dir: "")
-    monkeypatch.setattr(kilo_cli_delegate, "run_kilo_cli", lambda **_kw: _ok_result())
-    monkeypatch.setattr(
-        kilo_cli_delegate.control_paths,
-        "new_violations",
-        lambda *_a, **_k: ["tools/guard_rules.py"],
-    )
-
-    code = kilo_cli_delegate.main(
-        ["hello", "--no-guardrail", "--directory", str(ws / "src")]
-    )
-
-    assert code == 3
-    err = capsys.readouterr().err
-    assert "[control-path] worker changed harness control paths:" in err
-    assert "tools/guard_rules.py" in err
-
-
 # ── context handoff prefix ───────────────────────────────────────────────────
-
-
-def _handoff_repo(root: Path, *, pack_sha: str = "abc1234") -> None:
-    """A fake `.git` at HEAD abc1234 plus a schema-2 pack naming `pack_sha`."""
-    git = root / ".git"
-    (git / "refs" / "heads").mkdir(parents=True)
-    (git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
-    (git / "refs" / "heads" / "main").write_text(
-        "abc1234" + "0" * 33 + "\n", encoding="utf-8"
-    )
-    context_pack.write(
-        context_pack.pack(
-            branch="main",
-            sha=pack_sha,
-            targets=[{"path": "tools/a.py", "lines": [1, 2], "intent": "do a"}],
-            decisions=[],
-            verify=["cmd"],
-            tier="client",
-            executor_mode="on",
-            locked_paths=[],
-        ),
-        root=root,
-    )
 
 
 def _handoff_prompt(monkeypatch, tmp_path, *, pack_sha: str) -> str:
@@ -1603,19 +1490,19 @@ def _handoff_prompt(monkeypatch, tmp_path, *, pack_sha: str) -> str:
     return str(seen["prompt"])
 
 
-def test_handoff_prefixes_between_guardrail_and_task(monkeypatch, tmp_path):
-    p = _handoff_prompt(monkeypatch, tmp_path, pack_sha="abc1234")
+@pytest.mark.parametrize(
+    "pack_sha", ["abc1234", "deadbee"], ids=["fresh-pack", "stale-pack"]
+)
+def test_handoff_prefix(monkeypatch, tmp_path, pack_sha):
+    p = _handoff_prompt(monkeypatch, tmp_path, pack_sha=pack_sha)
 
-    assert p.startswith("STRICT OPERATING CONSTRAINTS")
-    assert "<handoff" in p
-    assert p.index("<handoff") > p.index("STRICT OPERATING CONSTRAINTS")
-    assert p.index("<handoff") < p.index("do it")
-
-
-def test_handoff_with_a_stale_pack_leaves_a_bare_guardrail(monkeypatch, tmp_path):
-    p = _handoff_prompt(monkeypatch, tmp_path, pack_sha="deadbee")
-
-    assert p == kilo_cli_delegate.GUARDRAIL + "do it"
+    if pack_sha == "abc1234":
+        assert p.startswith("STRICT OPERATING CONSTRAINTS")
+        assert "<handoff" in p
+        assert p.index("<handoff") > p.index("STRICT OPERATING CONSTRAINTS")
+        assert p.index("<handoff") < p.index("do it")
+    else:
+        assert p == kilo_cli_delegate.GUARDRAIL + "do it"
 
 
 # ─── control-path digests ───────────────────────────────────────────────────
@@ -1625,61 +1512,30 @@ def test_handoff_with_a_stale_pack_leaves_a_bare_guardrail(monkeypatch, tmp_path
 # fixture would prove nothing about the digest path.
 
 
-def _kilo_control_repo(tmp_path):
-    """A git repo whose control file is committed and then left dirty."""
-    import subprocess as sp
-
-    repo = tmp_path / "repo"
-    (repo / "tools").mkdir(parents=True)
-    (repo / "sub").mkdir()
-    control = repo / "tools" / "guard_rules.py"
-    control.write_text("operator\n", encoding="utf-8")
-    for cmd in (
-        ["git", "init", "-q"],
-        ["git", "config", "user.email", "t@t.t"],
-        ["git", "config", "user.name", "t"],
-        ["git", "add", "-A"],
-        ["git", "commit", "-qm", "init"],
-    ):
-        sp.run(cmd, cwd=repo, check=True)
-    control.write_text("operator edit\n", encoding="utf-8")
-    return repo, control
-
-
-def test_kilo_catches_a_rewritten_dirty_control_file(monkeypatch, tmp_path, capsys):
-    repo, control = _kilo_control_repo(tmp_path)
+@pytest.mark.parametrize(
+    "rewritten", [True, False], ids=["rewritten-dirty-file", "untouched-dirty-file"]
+)
+def test_kilo_control_file_digest(monkeypatch, tmp_path, capsys, rewritten):
+    repo, control = _control_repo(tmp_path)
     ws = repo / "sub"
     (ws / "src").mkdir()
 
     def fake_run(**_kwargs):
-        control.write_text("worker rewrote\n", encoding="utf-8")
+        if rewritten:
+            control.write_text("worker rewrote\n", encoding="utf-8")
         return {"text": "done", "error": None}
 
     code = _reach_scope_run(
         monkeypatch, tmp_path, directory=str(ws / "src"), run=fake_run
     )
 
-    assert code == 3
-    assert "control-path" in capsys.readouterr().err
-
-
-def test_kilo_does_not_flag_an_untouched_dirty_control_file(
-    monkeypatch, tmp_path, capsys
-):
-    """An asymmetric digest root would report every already-dirty file."""
-    repo, _control = _kilo_control_repo(tmp_path)
-    ws = repo / "sub"
-    (ws / "src").mkdir()
-
-    code = _reach_scope_run(
-        monkeypatch,
-        tmp_path,
-        directory=str(ws / "src"),
-        run=lambda **_kwargs: {"text": "done", "error": None},
-    )
-
-    assert code == 0
-    assert "control-path" not in capsys.readouterr().err
+    err = capsys.readouterr().err
+    if rewritten:
+        assert code == 3
+        assert "control-path" in err
+    else:
+        assert code == 0
+        assert "control-path" not in err
 
 
 def test_post_run_gets_changed_paths_relative_to_the_target(monkeypatch, tmp_path):
