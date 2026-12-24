@@ -44,6 +44,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = Path(__file__).resolve().parent
+for _entry in (str(ROOT), str(TOOLS_DIR)):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
+
+try:
+    from tools import _common
+except ImportError:
+    import _common  # noqa: F401
 
 #: Serialised size cap for `write`, in characters of the compact JSON encoding.
 DEFAULT_MAX_CHARS = 1200
@@ -110,21 +118,15 @@ def _read_text(path: Path, default: str) -> str:
 def _load_guard_modules():
     """Import control_paths and protected_state, or return (None, None).
 
-    The two module paths are set up the way the rest of the repo does it, and any
-    import failure is swallowed: guards are an asset, never a reason for a pack
-    to raise.
+    The two siblings are loaded through the shared loader, and any import
+    failure is swallowed: guards are an asset, never a reason for a pack to
+    raise.
     """
-    for entry in (str(ROOT), str(TOOLS_DIR)):
-        if entry not in sys.path:
-            sys.path.insert(0, entry)
     try:
-        from tools import control_paths, protected_state
+        control_paths = _common.load_sibling("control_paths", TOOLS_DIR)
+        protected_state = _common.load_sibling("protected_state", TOOLS_DIR)
     except ImportError:
-        try:
-            import control_paths  # type: ignore[no-redef]
-            import protected_state  # type: ignore[no-redef]
-        except ImportError:
-            return None, None
+        return None, None
     return control_paths, protected_state
 
 
@@ -260,12 +262,9 @@ def _affected_tests(targets: list[dict]) -> list[str]:
     if not paths:
         return ["python .github/scripts/checklist.py . --affected"]
     try:
-        from tools import affected_tests
+        affected_tests = _common.load_sibling("affected_tests", TOOLS_DIR)
     except ImportError:
-        try:
-            import affected_tests  # type: ignore[no-redef]
-        except ImportError:
-            return ["python .github/scripts/checklist.py . --affected"]
+        return ["python .github/scripts/checklist.py . --affected"]
     selected = affected_tests.select(paths)
     if isinstance(selected, tuple):
         selected = selected[0]
@@ -395,8 +394,7 @@ def _write_file(pack: dict, path: Path, max_chars: int = DEFAULT_MAX_CHARS) -> i
     trimmed = trim(pack, max_chars=max_chars)
     text = json.dumps(trimmed, separators=(",", ":")) + "\n"
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8", newline="\n")
+    _common.write_text_atomically(path, text)
     return len(text.encode("utf-8"))
 
 
@@ -635,20 +633,13 @@ def _changed_paths(root: Path) -> list[str]:
     caller reports "nothing changed".
     """
     commands = (
-        ["git", "diff", "--name-only", "HEAD"],
-        ["git", "ls-files", "--others", "--exclude-standard"],
+        ("diff", "--name-only", "HEAD"),
+        ("ls-files", "--others", "--exclude-standard"),
     )
     paths: set[str] = set()
-    for command in commands:
+    for args in commands:
         try:
-            result = subprocess.run(  # noqa: S603 - fixed argv, no shell
-                command,
-                cwd=root,
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
+            result = _common.git_run(root, *args, timeout=5)
         except (OSError, subprocess.SubprocessError):
             continue
         if result.returncode != 0:

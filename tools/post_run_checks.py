@@ -25,6 +25,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+try:
+    from tools import _common
+except ImportError:
+    import _common  # noqa: F401
+
 MEMORY_CAP_WARN = 4000
 MEMORY_CAP_BLOCK = 8000
 #: Named, not spelled inline, so a partial-executable-path lint cannot fire on
@@ -202,21 +207,8 @@ def existing_test_issues(root: Path, base_ref: str = "HEAD") -> list[dict[str, o
     unrelated run.
     """
     try:
-        proc = subprocess.run(  # noqa: S603 -- fixed argv, no shell
-            [  # noqa: S607
-                GIT,
-                "-C",
-                str(root),
-                "diff",
-                "--name-status",
-                "--diff-filter=MDTR",
-                base_ref,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-            creationflags=_CREATE_NO_WINDOW,
+        proc = _common.git_run(
+            root, "diff", "--name-status", "--diff-filter=MDTR", base_ref
         )
     except (OSError, subprocess.SubprocessError):
         return []

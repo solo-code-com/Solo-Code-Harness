@@ -291,14 +291,14 @@ def test_snapshot_skips_a_file_that_cannot_be_read(tmp_path, monkeypatch):
     (ws / "sub" / "a.txt").write_text("a", encoding="utf-8")
     (ws / "sub" / "b.txt").write_text("b", encoding="utf-8")
 
-    real_read_bytes = Path.read_bytes
+    real_open = Path.open
 
-    def _read_bytes(self):
+    def _open(self, *args, **kwargs):
         if self.name == "a.txt":
             raise OSError("unreadable")
-        return real_read_bytes(self)
+        return real_open(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", _read_bytes)
+    monkeypatch.setattr(Path, "open", _open)
 
     snap = workspace_snapshot.snapshot_workspace(ws)
 
@@ -412,14 +412,14 @@ def test_snapshot_uses_cached_hash_without_reading_the_file(tmp_path, monkeypatc
     cache = workspace_snapshot.load_stat_cache(ws)
     assert cache["a.txt"] == (st.st_mtime_ns, st.st_size, first["a.txt"])
 
-    real_read_bytes = Path.read_bytes
+    real_open = Path.open
 
-    def _forbidden_read(self):
+    def _forbidden_open(self, *args, **kwargs):
         if self == target:
             raise AssertionError("cache hit must not read the file")
-        return real_read_bytes(self)
+        return real_open(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", _forbidden_read)
+    monkeypatch.setattr(Path, "open", _forbidden_open)
     assert workspace_snapshot.snapshot_workspace(ws) == first
 
 

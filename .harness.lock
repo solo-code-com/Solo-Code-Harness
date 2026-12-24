@@ -11,9 +11,9 @@
 [harness]
 version = "4.4.0"
 source = "solo-code-io/solo-code-cli"
-generated_at = "2026-12-23T11:01:59Z"
+generated_at = "2026-12-24T04:11:49Z"
 mode = "root"
-content_fingerprint = "sha256:ae9596b597e7e7dc970b93c8c58deeda82d4d0ed9c999ae88b0fd75e72c7d68f"
+content_fingerprint = "sha256:ef713b3429fd990abdadbe0ea02b75b1e5798ec3f473e13b63f23f7f4427583c"
 # sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
 
 # --- ENGINE STATUS (v4.4.0) ---
@@ -77,6 +77,8 @@ paths = [
     ".github/workflows/release.yml",
     ".vscode/mcp.json",
     "tools/__init__.py",
+    "tools/_common.py",
+    "tools/_delegate_core.py",
     "tools/affected_tests.py",
     "tools/agent_scope.py",
     "tools/antigravity_delegate.py",
@@ -178,10 +180,12 @@ paths = [
     "tools/test_checklist_gate.py",
     "tools/test_circuit_breaker.py",
     "tools/test_claude_guard.py",
+    "tools/test_common.py",
     "tools/test_compaction.py",
     "tools/test_context_pack.py",
     "tools/test_control_paths.py",
     "tools/test_coverage_gate.py",
+    "tools/test_delegate_core.py",
     "tools/test_deploy.py",
     "tools/test_deploy_governance_profile.py",
     "tools/test_dispatch_commands.py",

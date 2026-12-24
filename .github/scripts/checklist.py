@@ -48,21 +48,10 @@ LINT_SCOPE_PROGRAM = (
 
 
 def ensure_mirrors(project_path: Path) -> None:
-    """Materialise the generated mirrors before any gate reads them.
+    """Best-effort materialise generated mirrors before a gate reads them.
 
-    The mirror trees are build output and .gitignore keeps them out of the index, so a
-    fresh clone or `git worktree add` has none. Every test builds its own fixtures and
-    passes without them, but a gate that reads a mirror does not - and the checklist is
-    the first thing a contributor runs.
-
-    This runs as a subprocess for the same reason the fingerprint check does: the
-    checklist lives in `.github/scripts/`, where neither the repository root nor `tools`
-    is on `sys.path`. It is best-effort by design - a repair that fails must not fail
-    the checklist, because the gate that needed the mirror will report the drift with
-    its own message and its own evidence.
-
-    Skipped when the project carries no `.kilo/`: that is a deployed target, where the
-    mirrors are tracked and there is no generator to run.
+    Skipped when the project has no `.kilo/` (a deployed target), and run in a
+    subprocess because neither repo root nor `tools` is on this script's path.
     """
     if not (project_path / ".kilo").is_dir():
         return
@@ -80,15 +69,10 @@ def ensure_mirrors(project_path: Path) -> None:
 
 
 def lint_scope(project_path: Path) -> list[str] | None:
-    """The files the Ruff gate should check.
+    """Return files the Ruff gate should check, or None for the whole project.
 
-    ``None`` means the whole project: the harness repo, where every file is the
-    harness's own. A list means a deployed target, where only the Python files the lock
-    declares harness-owned are the harness's business; the project lints its own code
-    with its own rules. A governance-only target ships this checklist without
-    `tools/check_lint_budget.py`, so its probe fails and the scope widens to the whole
-    project - correct, but not narrowed. Any other probe failure also returns ``None``,
-    so the gate falls back to the wider scope rather than silently linting nothing.
+    A deployed target narrows to the harness-owned Python files; any probe
+    failure returns None so the gate falls back to the wider scope.
     """
     # Resolve first: the probe embeds this path AND runs with cwd=project_path, so a
     # relative argument would be resolved twice and land on a directory that does not
@@ -118,11 +102,7 @@ def lint_scope(project_path: Path) -> list[str] | None:
 
 
 def ruff_step(project_path: Path, no_cache: bool = False) -> dict:
-    """Run the Ruff gate over the harness-owned files, or the whole project.
-
-    `--no-cache` is only passed when the caller asks for it: a local loop gets
-    ruff's cache, while CI and `--full` runs always lint cold.
-    """
+    """Run the Ruff gate over the harness-owned files, or the whole project."""
     targets = lint_scope(project_path)
     if targets == []:
         print_warning("No harness Python files in this target, skipping Ruff")
@@ -203,25 +183,37 @@ def print_error(text: str):
 COVERAGE_GATE_TIMEOUT = 2100
 
 
-def coverage_ratchet_check(project_path: Path, affected: bool = False) -> dict | None:
-    """Run the coverage ratchet when the project has opted into one.
+def _script_gate(
+    name: str,
+    rel_path: Path,
+    args: list[str],
+    *,
+    optional: bool = True,
+    timeout: int = 120,
+) -> dict | None:
+    """Run a script gate, skipping optional missing scripts with a warning."""
+    if optional and not rel_path.exists():
+        print_warning(f"{rel_path.name} not found, skipping {name}")
+        return None
+    return run_check(
+        name,
+        [sys.executable, str(rel_path), *args],
+        timeout=timeout,
+    )
 
-    Returns the run_check result, or None when the project carries no budget
-    file -- a project that never opted in is not failed by this gate. Extracted
-    from the P2 block so both branches are unit-testable without executing the
-    real ratchet (which runs the whole suite under coverage).
-    """
+
+def coverage_ratchet_check(project_path: Path, affected: bool = False) -> dict | None:
+    """Run the coverage ratchet when the project has opted into one."""
     gate = project_path / "tools" / "coverage_gate.py"
     budget = project_path / "tools" / "config" / "coverage-budget.json"
     if not (gate.exists() and budget.exists()):
         print_warning("No coverage budget found, skipping coverage ratchet")
         return None
-    command = [sys.executable, str(gate)]
-    if affected:
-        command.append("--affected")
-    return run_check(
+    return _script_gate(
         "Coverage Ratchet",
-        command,
+        gate,
+        ["--affected"] if affected else [],
+        optional=False,
         # The gate allows its inner coverage run 1800s; the outer wait has to sit
         # above that, or the inner limit can never be reached on a slow machine.
         timeout=COVERAGE_GATE_TIMEOUT,
@@ -237,25 +229,20 @@ RUNTIME_ADVISORY_MARKER = "[runtime_probe] advisory"
 
 
 def runtime_contract_check(project_path: Path) -> dict | None:
-    """Run the declared runtime probes when the project has a feature map.
-
-    The probe decides per invariant: it resolves the mode from
-    tools/config/runtime-gate.json and exits nonzero only when a failure blocks.
-    A nonzero exit here is therefore a blocking failure. A zero exit that still
-    printed the advisory marker is downgraded to a warning, so an advisory
-    invariant's failure cannot turn a build red. Returns None when there is no
-    contracts/feature-map.json, so a project without contracts is never governed.
-    """
+    """Run declared runtime probes; advisory failures become warnings, not blocks."""
     gate = project_path / "tools" / "runtime_probe.py"
     feature_map = project_path / "contracts" / "feature-map.json"
     if not (gate.exists() and feature_map.exists()):
         print_warning("No runtime contracts, skipping Runtime Contract")
         return None
-    result = run_check(
+    result = _script_gate(
         "Runtime Contract",
-        [sys.executable, str(gate), "--root", str(project_path), "--gate"],
+        gate,
+        ["--root", str(project_path), "--gate"],
+        optional=False,
         timeout=300,
     )
+    assert result is not None
     if not result["passed"]:
         return result
     if RUNTIME_ADVISORY_MARKER in result.get("stderr", ""):
@@ -277,55 +264,30 @@ def _pytest_parallel_args() -> list[str]:
 
 
 def pytest_covered_by_ratchet(project_path: Path, fast: bool) -> bool:
-    """True when coverage_gate.py runs the suite, so a second run is wasted.
-
-    The ratchet invokes `pytest tools/` itself (tools/coverage_gate.py). Running
-    it again here doubled every checklist from ~150 s to ~300 s, and the second run
-    added no signal: on a red suite the ratchet now fails with TestRunFailed instead.
-    A project with no budget file, or a --fast run, keeps its own Pytest check.
-    """
+    """True when the coverage ratchet already runs the suite, so skip Pytest."""
     gate = project_path / "tools" / "coverage_gate.py"
     budget = project_path / "tools" / "config" / "coverage-budget.json"
     return not fast and gate.exists() and budget.exists()
 
 
 def boundary_audit_check(project_path: Path) -> dict | None:
-    """Run the boundary audit in strict mode.
-
-    Strict is mandatory: without it every harness-dir finding is downgraded to a
-    warning and the script returns 0, so the "Boundary Audit" gate could never
-    fail. Its limit, stated rather than implied: findings are extension-shaped --
-    a file whose extension is on the harness allowlist passes, and root-level
-    files stay warnings in either mode. A project source file copied into a
-    harness dir can therefore still slip through; this gate catches assets, not
-    content.
-    """
-    auditor = project_path / ".github" / "scripts" / "boundary_audit.py"
-    if not auditor.exists():
-        print_warning("boundary_audit.py not found, skipping Boundary Audit")
-        return None
-    return run_check(
+    """Run the boundary audit in strict mode; missing script skips."""
+    return _script_gate(
         "Boundary Audit",
-        [sys.executable, str(auditor), str(project_path), "--strict"],
+        project_path / ".github" / "scripts" / "boundary_audit.py",
+        [str(project_path), "--strict"],
+        optional=True,
         timeout=60,
     )
 
 
 def no_skips_check(project_path: Path) -> dict | None:
-    """Run the no-skips policy when the project opted into one.
-
-    `check_skips.py` is documented as a mandatory gate, but no runner invoked
-    it, so an unjustified `@pytest.mark.skip` passed every automated gate.
-    Returns None when the script is absent: a project without it never opted
-    in, and this gate must not fail it.
-    """
-    script = project_path / ".github" / "scripts" / "check_skips.py"
-    if not script.exists():
-        print_warning("check_skips.py not found, skipping No-Skips Policy")
-        return None
-    return run_check(
+    """Run the no-skips policy when the project ships check_skips.py."""
+    return _script_gate(
         "No-Skips Policy",
-        [sys.executable, str(script), str(project_path / "tools")],
+        project_path / ".github" / "scripts" / "check_skips.py",
+        [str(project_path / "tools")],
+        optional=True,
         timeout=120,
     )
 
@@ -344,13 +306,7 @@ FINGERPRINT_PROGRAM = (
 
 
 def harness_fingerprint_check(project_path: Path) -> dict | None:
-    """Compare .harness.lock's fingerprint through garden's single check.
-
-    Delegates to `tools.garden.check_harness_fingerprint` in a subprocess, so
-    the checklist stays green only when the lock matches the shipped files. A
-    non-root checkout has no lock to compare, so it warns and returns None
-    rather than failing on an absent file.
-    """
+    """Compare .harness.lock's fingerprint through garden's single check."""
     garden = project_path / "tools" / "garden.py"
     lock = project_path / ".harness.lock"
     if not (garden.exists() and lock.exists()):
@@ -373,15 +329,7 @@ EVIDENCE_PREFIX = "  | "
 
 
 def _bounded_evidence(text: str) -> str:
-    """Return a prefixed tail of one captured stream, or "" when it is empty.
-
-    Exists because `run_check` discarded stdout on failure, and pytest reports
-    there: a red Pytest gate printed `FAILED` with zero evidence. The tail is
-    kept, not the head, because a failing tool states its verdict last. Both the
-    line budget and the character budget are counted with EVIDENCE_PREFIX
-    included, and an over-long line keeps its end rather than its head, so the
-    final line of the block is never clipped afterwards.
-    """
+    """Return a prefixed tail of one captured stream, or "" when it is empty."""
     lines = [line for line in text.splitlines() if line.strip()]
     if not lines:
         return ""
@@ -402,13 +350,7 @@ def _bounded_evidence(text: str) -> str:
 
 
 def _print_failure_evidence(stdout: str, stderr: str) -> None:
-    """Print a bounded, labelled tail of both streams after a failed check.
-
-    Evidence carries check marks and Vietnamese text, so a console that cannot
-    encode a character must not crash the gate mid-run: main() switches both
-    streams to errors="replace", and this write path repeats the replacement for
-    a stream that could not be reconfigured at all.
-    """
+    """Print a bounded, labelled tail of both streams after a failed check."""
     for label, text in (("stdout", stdout), ("stderr", stderr)):
         block = _bounded_evidence(text)
         if block:
@@ -424,12 +366,10 @@ def _print_failure_evidence(stdout: str, stderr: str) -> None:
 def run_check(
     name: str, command: list[str], timeout: int = 120, required: bool = True
 ) -> dict:
-    """Run a validation check and capture results.
+    """Run a validation check, returning a result dict with both streams.
 
-    ``required`` separates a mandatory tool from an optional one. A missing
-    required tool is a FAILURE — the gate cannot verify what it claims to
-    verify — while a missing optional tool is a clean SKIP. Both streams are
-    returned: a gate that reports on stderr is still evidence its caller needs.
+    A missing required tool is a failure; a missing optional tool is a clean
+    skip.
     """
     print_step(f"Running: {name}")
     try:
@@ -496,19 +436,8 @@ def run_check_batch(
 ) -> list[dict]:
     """Run independent gates concurrently and print them in task order.
 
-    Each task is `(name, callable)`; the callable prints through the print_*
-    helpers and returns a `run_check` dict, or None for a skipped gate.
-
-    Output is captured on the worker thread and replayed on the main thread in
-    TASK order, never completion order, so a parallel console run is
-    byte-identical to `sequential=True`. `sequential=True` (or a single task) is
-    the fallback: same order and no threads, for the case a gate misbehaves only
-    under concurrency.
-
-    Join is ALL. A raising task must not cancel the rest, because a gate that
-    never ran reports nothing and the summary would silently lose it. The first
-    exception is re-raised after every future has been collected; run
-    `--sequential` to get the traceback at the point of failure instead.
+    Output is replayed in task order; a raising task does not cancel the rest,
+    and its first exception is re-raised after every future is collected.
     """
     if sequential or len(tasks) <= 1:
         results: list[dict] = []
@@ -616,66 +545,40 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def schema_validation_check(project_path: Path) -> dict | None:
-    """Run the Agent Skills frontmatter validator as a required check.
-
-    `make validate` ran it, but the checklist is what CI calls, so an agent without a
-    description or a skill whose description exceeds the cap shipped green. No exists()
-    guard: `run_check` treats a missing required tool as a failure, and a validator that
-    quietly disappeared must not leave the gate green.
-    """
-    return run_check(
+    """Run the Agent Skills frontmatter validator as a required check."""
+    return _script_gate(
         "Validate Schemas",
-        [sys.executable, str(project_path / "tools" / "validate_schemas.py")],
+        project_path / "tools" / "validate_schemas.py",
+        [],
+        optional=False,
         timeout=120,
     )
 
 
 def model_catalog_check(project_path: Path) -> dict | None:
-    """Check that every declared model role resolves to a declared catalog id.
-
-    Offline on purpose: the provider-listing half of `check_model_catalog.py` needs a key
-    and a live endpoint, and CI has neither, but the roles block is static config - a role
-    pointing at an id no catalog declares is drift whether or not the network is up. So
-    this runs `--offline` and stays fast and key-free.
-    """
-    gate = project_path / "tools" / "check_model_catalog.py"
-    if not gate.exists():
-        print_warning("check_model_catalog.py not found, skipping Model Catalog")
-        return None
-    return run_check(
+    """Check every declared model role offline against the catalog."""
+    return _script_gate(
         "Model Catalog",
-        [sys.executable, str(gate), "--offline"],
+        project_path / "tools" / "check_model_catalog.py",
+        ["--offline"],
+        optional=True,
         timeout=60,
     )
 
 
 def stdlib_only_check(project_path: Path) -> dict | None:
-    """Run the SPEC section 4 gate: every harness script must be stdlib-only.
-
-    Guarded like `boundary_audit_check`: the governance-only profile does not ship
-    `check_stdlib_only.py` (measured: it is absent from `GOVERNANCE_PROFILE_FILES`), so a
-    missing script is a legitimate SKIP there. Every other profile ships it, which is why
-    this gate existing at all matters - it was red for weeks because nothing ran it.
-    """
-    gate = project_path / "tools" / "check_stdlib_only.py"
-    if not gate.exists():
-        print_warning("check_stdlib_only.py not found, skipping Stdlib Only")
-        return None
-    return run_check(
+    """Run the SPEC section 4 stdlib-only gate when the script is shipped."""
+    return _script_gate(
         "Stdlib Only",
-        [sys.executable, str(gate), str(project_path)],
+        project_path / "tools" / "check_stdlib_only.py",
+        [str(project_path)],
+        optional=True,
         timeout=120,
     )
 
 
 def guard_hook_syntax_check(project_path: Path) -> dict | None:
-    """Parse tools/guard_hook.py so a syntax error fails the gate.
-
-    A deployed target on the governance profile ships no tools/guard_hook.py,
-    so a missing file is a legitimate skip, not a failure. Parsing happens in
-    process: a syntax error is one ast.parse call away and a subprocess only
-    added start-up cost.
-    """
+    """Parse tools/guard_hook.py in-process; missing hook is a skip."""
     guard_hook = project_path / "tools" / "guard_hook.py"
     if not guard_hook.exists():
         print_warning("tools/guard_hook.py not found, skipping Guard Hook check")
@@ -715,13 +618,7 @@ CI_ENV_VARS = (
 
 
 def ci_reason(environ: dict[str, str] | None = None) -> str | None:
-    """Name the variable that marks this run as CI, or None for a local run.
-
-    Refusing --affected is better than silently upgrading it: an agent that asked
-    for the cheap path must be told it got the full gate, not left believing it ran
-    a subset. The list covers the runners this harness is used from, plus the plain
-    `CI` that most services set.
-    """
+    """Name the variable that marks this run as CI, or None for a local run."""
     values = os.environ if environ is None else environ
     for name in CI_ENV_VARS:
         value = values.get(name)
@@ -931,35 +828,31 @@ def main():
 
 
 def text_hygiene_check(project_path: Path) -> dict:
-    """Run the text-hygiene gate: LF endings, no trailing space, final newline.
-
-    Missing script is a legitimate SKIP (a deployed target may not carry it).
-    """
-    gate = project_path / "tools" / "check_text_hygiene.py"
-    if not gate.exists():
-        print_warning("check_text_hygiene.py not found, skipping Text Hygiene")
-        return {"name": "Text Hygiene", "passed": True, "output": "", "skipped": True}
-    return run_check(
+    """Run the text-hygiene gate, or return a skipped dict when absent."""
+    result = _script_gate(
         "Text Hygiene",
-        [sys.executable, str(gate), str(project_path)],
+        project_path / "tools" / "check_text_hygiene.py",
+        [str(project_path)],
+        optional=True,
         timeout=120,
     )
+    if result is None:
+        return {"name": "Text Hygiene", "passed": True, "output": "", "skipped": True}
+    return result
 
 
 def bypass_claims_check(project_path: Path) -> dict:
-    """Run the bypass-claims gate: documented escape hatches must be read by code.
-
-    Missing script is a legitimate SKIP (a deployed target may not carry it).
-    """
-    gate = project_path / "tools" / "check_bypass_claims.py"
-    if not gate.exists():
-        print_warning("check_bypass_claims.py not found, skipping Bypass Claims")
-        return {"name": "Bypass Claims", "passed": True, "output": "", "skipped": True}
-    return run_check(
+    """Run the bypass-claims gate, or return a skipped dict when absent."""
+    result = _script_gate(
         "Bypass Claims",
-        [sys.executable, str(gate), str(project_path)],
+        project_path / "tools" / "check_bypass_claims.py",
+        [str(project_path)],
+        optional=True,
         timeout=120,
     )
+    if result is None:
+        return {"name": "Bypass Claims", "passed": True, "output": "", "skipped": True}
+    return result
 
 
 if __name__ == "__main__":

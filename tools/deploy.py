@@ -2,26 +2,12 @@
 """
 deploy.py — Deploy or scaffold Solo-Code Harness for new/existing projects.
 
-Two modes:
-  scaffold   Create a NEW project with full harness (git init, copy files, validate)
-  deploy     Copy harness into an EXISTING project directory
-
-Usage:
-    # Scaffold a new project (auto mode — target does not exist)
-    python tools/deploy.py scaffold /path/to/new-project
-    python tools/deploy.py scaffold /path/to/new-project --engine all
-    python tools/deploy.py scaffold /path/to/new-project --name my-project
-
-    # Deploy to an existing project
-    python tools/deploy.py deploy /path/to/existing-project
-    python tools/deploy.py deploy /path/to/existing-project --engine kilo
-    python tools/deploy.py deploy /path/to/existing-project --dry-run
-
-    # Auto-detect: scaffold if target missing, deploy if exists
-    python tools/deploy.py /path/to/target
-
-    # Interactive mode (no args)
-    python tools/deploy.py
+scaffold creates a new project (git init, copy harness, verify);
+deploy copies the harness into an existing directory. Usage:
+    python tools/deploy.py scaffold /path/to/new-project [--engine all]
+    python tools/deploy.py deploy /path/to/existing-project [--dry-run]
+    python tools/deploy.py /path/to/target        # scaffold if absent, deploy if exists
+    python tools/deploy.py                       # interactive
 """
 
 from __future__ import annotations
@@ -31,6 +17,7 @@ import io
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
@@ -59,14 +46,8 @@ from tools.mirror_manifest import GENERATED_MIRROR_IGNORES  # noqa: E402
 # Public name kept: callers and tests already use this one.
 harness_content_fingerprint = content_fingerprint
 
-# Files to copy (relative to ROOT)
-# NOTE (v3.7.0 deploy-optimization): a *deployed target project* only needs
-# enough to RUN the AI-CLI harness (agent/skill/command/hook definitions +
-# config). It does NOT need Solo-Code-CLI's own dev docs (CONTRIBUTING,
-# CODE_OF_CONDUCT, SECURITY, SPEC — these describe how to contribute to /
-# rebuild THIS repo, not how to use the harness in a target project).
-# OpenCode is a first-class engine (reintroduced v4.2.0): opencode.json is in
-# ROOT_FILES and .opencode/ is in DIRS_ALL / DIRS_OPENCODE.
+# Files to copy (relative to ROOT). A deployed target only needs what it takes
+# to RUN the harness, not Solo-Code-CLI's own dev docs; OpenCode ships `.opencode/`.
 ROOT_FILES = [
     "AGENTS.md",
     "kilo.jsonc",
@@ -92,9 +73,7 @@ ROOT_FILES = [
 # `.harness.lock` is NOT in ROOT_FILES — it is generated fresh
 # for each scaffold/deploy with its own timestamp.
 
-# Dev-only, Solo-Code-CLI-repo-specific meta files — NEVER deployed to a
-# target project (they document/govern THIS repo's own contribution process
-# and internal spec, not the target project).
+# Dev-only Solo-Code-CLI meta files, never deployed to a target project.
 DEV_ONLY_ROOT_FILES = {
     "SPEC.md",
     "CONTRIBUTING.md",
@@ -104,51 +83,87 @@ DEV_ONLY_ROOT_FILES = {
     "opencode.ps1",  # deprecated launcher, see .harness.lock
 }
 
-# Root files the harness deployed in EARLIER versions and no longer ships.
-# These are the only names eligible for stale-cleanup at the target root
-# beyond the current ROOT_FILES, because a previous deploy is what put them
-# there. Append here whenever a file is dropped from ROOT_FILES.
-#: `.gitignore` rules the harness once added and no longer wants. They live in a
-#: merged, project-owned file, so nothing else would ever remove them; leaving
-#: them keeps a deployed project ignoring the skill library it just received.
-RETIRED_GITIGNORE_LINES = frozenset({"/.agents/skills/", "/.agents/skills"})
-
-
-RETIRED_ROOT_FILES = {
-    "opencode.ps1",  # removed v4.0.0 (launcher superseded by opencode.json)
-    "jcode.ps1",  # removed v4.1.0 (jcode engine retired)
-    "CLAUDE.md",  # removed 2026-11-24 with the Claude Code engine
-    "claude-env.ps1",  # ditto
-    "codex-env.ps1",  # removed 2026-11-24 with the Codex CLI
-    "codex-env.sh",  # ditto
+#: Every artifact an earlier harness shipped and this one no longer does, by
+#: cleanup category. Cleanup, merge, audit and the upgrade note read the aliases
+#: below; append here whenever a shipped artifact is dropped.
+RETIRED_ARTIFACTS: dict[str, frozenset[str]] = {
+    "root_files": frozenset(
+        {
+            "opencode.ps1",  # removed v4.0.0 (superseded by opencode.json)
+            "jcode.ps1",  # removed v4.1.0 (jcode engine retired)
+            "CLAUDE.md",  # removed 2026-11-24 with the Claude Code engine
+            "claude-env.ps1",
+            "codex-env.ps1",  # removed 2026-11-24 with the Codex CLI
+            "codex-env.sh",
+        }
+    ),
+    # Directories the harness used to own outright; cleanup must visit them even
+    # though they are outside the current dirs list.
+    "exclusive_dirs": frozenset(
+        {
+            ".claude",
+            ".claude-plugin",
+        }
+    ),
+    # Files in a still-shipped exclusive dir whose parent no longer ships anything.
+    "exclusive_files": frozenset(),
+    # Files the harness shipped into shared dirs in earlier versions.
+    "shared_files": frozenset(
+        {
+            "tools/migrate_to_shared_state.py",  # removed with shared-state migration
+            "tools/test_harness.py",  # split into tools/test_*.py
+        }
+    ),
+    # Rules the harness once added to a merged, project-owned .gitignore.
+    "gitignore_lines": frozenset({"/.agents/skills/", "/.agents/skills"}),
+    # Root docs shipped by v4.1.0 and no longer shipped; upgrade note only.
+    "legacy_docs": frozenset(
+        {
+            "antigravity-telemetry-hook.md",
+            "audit-2026-08-15.md",
+            "audit-2026-09-04.md",
+            "audit-2026-09-11.md",
+            "deepseek-cross-review-antigravity-round2.md",
+            "deepseek-cross-review-antigravity.md",
+            "deepseek-harness-upgrade-acceptance.md",
+            "deepseek-harness-upgrade-final-review.md",
+            "deepseek-harness-upgrade-review-followup.md",
+            "deepseek-harness-upgrade-review-plan.md",
+            "deepseek-harness-upgrade-review-response-round2.md",
+            "deepseek-harness-upgrade-review-response.md",
+            "dsh-port-map.md",
+            "dsh-port-plan.md",
+            "executor-benchmark-2026-09-04.md",
+            "handoff-2026-09-11.md",
+            "lifecycle-matrix-verification.md",
+            "review-open-code-review-2026-09-16.md",
+            "upgrade-summary.md",
+            "work-report-2026-09-16.md",
+            "work-report-2026-09-27.md",
+        }
+    ),
 }
 
-#: Directories the harness used to own outright and no longer ships. A target
-#: deployed before the removal keeps a dead engine there otherwise: cleanup walks
-#: only the dirs the current engine list names, so an unknown directory is never
-#: visited at all.
-RETIRED_EXCLUSIVE_DIRS = {
-    ".claude",  # Claude Code engine, removed 2026-11-24
-    ".claude-plugin",  # its plugin manifest
-}
+# Legacy constant names are aliases so callers and monkeypatch seams keep working.
+RETIRED_GITIGNORE_LINES = RETIRED_ARTIFACTS["gitignore_lines"]
+RETIRED_ROOT_FILES = set(RETIRED_ARTIFACTS["root_files"])
+RETIRED_EXCLUSIVE_DIRS = set(RETIRED_ARTIFACTS["exclusive_dirs"])
+RETIRED_EXCLUSIVE_FILES: frozenset[str] = RETIRED_ARTIFACTS["exclusive_files"]
+RETIRED_SHARED_FILES = set(RETIRED_ARTIFACTS["shared_files"])
+LEGACY_HARNESS_DOCS = set(RETIRED_ARTIFACTS["legacy_docs"])
 
 # The complete set of root-level filenames the harness is permitted to
 # delete from a target project. Anything outside this set belongs to the
 # project and must never be touched by cleanup.
 HARNESS_OWNED_ROOT_FILES = set(ROOT_FILES) | RETIRED_ROOT_FILES | {".harness.lock"}
 
-# Root files a project also legitimately owns. These are never replaced wholesale - only topped up
-# with the lines the harness needs (see _merge_list_file). `.gitignore` is the well-defined case
-# because it is a line set; pyproject.toml, .ruff.toml, eslint.config.mjs, .pre-commit-config.yaml
-# and Makefile are also project-plausible but merging structured config is not, so they stay
-# replaced for now and are listed in the archive as the remaining gap.
+# Root files a project also owns: never replaced wholesale, only topped up with
+# missing lines by `_merge_list_file`. Structured configs cannot be merged line-wise,
+# so they stay in PROJECT_OWNED_ROOT_FILES.
 MERGE_ROOT_FILES = {".gitignore"}
 
-# Root files a project very likely owns and customises, and which are structured formats - TOML,
-# YAML, JS, Make - so the line-set merge used for .gitignore is not available. They are written only
-# when the target has none; an existing file is kept and reported. A measured upgrade replaced them
-# and silently removed a project's pytest testpaths, one of its ruff exclusions and a pre-commit
-# exclude, which is why this set exists.
+# Structured root files a project customises: written only when absent, never
+# overwritten (a replaced pyproject lost pytest testpaths on a real upgrade).
 PROJECT_OWNED_ROOT_FILES = {
     "pyproject.toml",
     ".ruff.toml",
@@ -174,12 +189,10 @@ EXCLUSIVE_HARNESS_DIRS = {
 # "everything not in the current manifest".
 SHARED_DIRS = {".github", ".vscode", "tools"}
 
-# Subtrees under the exclusive harness dirs that belong to the PROJECT once they exist.
-# The harness seeds a template when the file is absent and never touches an existing one
-# again: a target's memory, plans, runtime state and handoff history are its own.
-# `.kilo/skill/` is deliberately absent - the harness must keep updating its own skills,
-# and a project-added `.kilo/skill/custom/` is already protected by the parent-directory
-# rule in `_cleanup_stale_files`.
+# Subtrees under exclusive dirs that belong to the PROJECT once they exist; the
+# harness seeds a template when absent and never touches an existing one again.
+# `.kilo/skill/` stays harness-owned (project-added skills are protected by
+# the parent-directory rule in `_cleanup_stale_files`).
 PROJECT_OWNED_SUBTREES: tuple[str, ...] = (
     ".kilo/memory/",
     ".kilo/plans/",
@@ -189,75 +202,29 @@ PROJECT_OWNED_SUBTREES: tuple[str, ...] = (
     ".gemini/antigravity/knowledge/",
 )
 
-# Exclusive-dir files the harness shipped once and no longer ships, whose directory no
-# longer holds any shipped file - so the parent-directory rule below would preserve them
-# forever. A whole retired engine directory is RETIRED_EXCLUSIVE_DIRS instead.
-RETIRED_EXCLUSIVE_FILES: frozenset[str] = frozenset()
+# `.agents/skills` is an Antigravity-created junction: keep it out of
+# EXCLUSIVE_HARNESS_DIRS so full stale-cleanup never wipes it at a target.
 
 
 def _is_project_owned(path: Path) -> bool:
     """True when `path` sits inside a subtree the project owns once it exists.
 
-    Matched on the path's own segments, not on a root-relative string: `copy_tree`
-    hands in paths relative to the directory being copied, and `_cleanup_stale_files`
-    hands in target-absolute ones, and both must answer the same way.
+    Matched on path segments, not a root-relative string: `copy_tree` and
+    `_cleanup_stale_files` pass different forms and both must answer the same.
     """
     probe = f"/{path.as_posix().strip('/')}/"
     return any(f"/{prefix}" in probe for prefix in PROJECT_OWNED_SUBTREES)
 
 
-# `.agents/skills` is a junction the Antigravity IDE creates on the developer's
-# machine (see garden.py's check for it). It is harness-controlled, so the root
-# .harness.lock must keep declaring it — but deploy never writes it, so it must
-# stay out of EXCLUSIVE_HARNESS_DIRS. That set means "safe to wipe anything not
-# in the current manifest", and handing a locally-created junction to full
-# stale-cleanup would delete it at a target.
-
-# Files the harness shipped into SHARED_DIRS in earlier versions and no
-# longer ships. These are the only shared-dir paths cleanup may delete
-# beyond the current manifest. Append here whenever such a file is dropped.
-RETIRED_SHARED_FILES = {
-    "tools/migrate_to_shared_state.py",  # removed with shared-state migration
-    "tools/test_harness.py",  # split into tools/test_*.py
-}
-
-# Documents the v4.1.0 deploy shipped into `docs/` and the current one no longer ships. Cleanup must
-# never delete from `docs/` (a target's docs are project-owned), so these names only feed the
-# upgrade note. Matched by exact name, not by content: only 13 of the 27 carry a Solo-Code marker.
-# Five of the originals are absent on purpose - README.md, evaluation-report.md, capability-seams.md,
-# code-review-checklist.md and defensive-patterns.md are names a project plausibly owns, and a note
-# that calls a project's own file harness debris is the exact false claim this list must avoid.
-LEGACY_HARNESS_DOCS = {
-    "antigravity-telemetry-hook.md",
-    "audit-2026-08-15.md",
-    "audit-2026-09-04.md",
-    "audit-2026-09-11.md",
-    "deepseek-cross-review-antigravity-round2.md",
-    "deepseek-cross-review-antigravity.md",
-    "deepseek-harness-upgrade-acceptance.md",
-    "deepseek-harness-upgrade-final-review.md",
-    "deepseek-harness-upgrade-review-followup.md",
-    "deepseek-harness-upgrade-review-plan.md",
-    "deepseek-harness-upgrade-review-response-round2.md",
-    "deepseek-harness-upgrade-review-response.md",
-    "dsh-port-map.md",
-    "dsh-port-plan.md",
-    "executor-benchmark-2026-09-04.md",
-    "handoff-2026-09-11.md",
-    "lifecycle-matrix-verification.md",
-    "review-open-code-review-2026-09-16.md",
-    "upgrade-summary.md",
-    "work-report-2026-09-16.md",
-    "work-report-2026-09-27.md",
-}
+# Documents a v4.1.0 deploy shipped into `docs/`; they only feed the upgrade note
+# (cleanup must never delete from docs/). Exact names, not content: project-plausible
+# names are absent on purpose so the note never calls a project's own file debris.
 
 
 def _legacy_harness_leftovers(target: Path) -> list[str]:
-    """Root documents an earlier harness deployed that this one no longer owns.
+    """Root docs from an earlier harness, matched by SPEC.md marker or exact doc name.
 
-    Detection is by content for SPEC.md (the marker the harness writes on its first line) and by
-    exact name for docs/. Never by bare existence: a target's own SPEC.md is a project file, and
-    sharing the name must not turn it into an upgrade claim.
+    Never by bare existence: a target's own SPEC.md/docs are project files.
     """
     leftovers: list[str] = []
     spec = target / "SPEC.md"
@@ -325,6 +292,7 @@ DIRS_OPENCODE = [
 # resolve to nothing. Order is irrelevant; the deploy reports in this order.
 GOVERNANCE_PROFILE_FILES: tuple[str, ...] = (
     "tools/__init__.py",
+    "tools/_common.py",
     "tools/gov_gate.py",
     "tools/control_paths.py",
     "tools/protected_state.py",
@@ -345,6 +313,13 @@ GOVERNANCE_PROFILE_FILES: tuple[str, ...] = (
     ".github/scripts/check_skips.py",
     ".pre-commit-config.yaml",
 )
+
+# Engine name -> dirs to copy. Unknown names fall back to DIRS_ALL (historic else).
+ENGINE_DIRS = {
+    "kilo": DIRS_KILO,
+    "opencode": DIRS_OPENCODE,
+    "all": DIRS_ALL,
+}
 
 # Patterns to exclude from copy
 EXCLUDE_DIRS = {
@@ -635,11 +610,7 @@ markers = [
 
 
 def _transform_agent_frontmatter(source_text: str, filename: str) -> str:
-    """Transform OpenCode/Kilo agent YAML frontmatter to Copilot .agent.md format.
-
-    OpenCode format uses: mode, color, permission (allow/deny per tool)
-    Copilot format uses: description, user-invocable, tools (list of allowed tools)
-    """
+    """Transform OpenCode/Kilo agent YAML frontmatter to Copilot .agent.md format."""
     body_parts = source_text.split("---", 2)
     if len(body_parts) < 3:
         # No valid YAML frontmatter — return as-is with minimal header
@@ -852,17 +823,12 @@ created: {timestamp}
 - (moved-out entries land here as this project's memory grows)
 """
 
-# memory/ dirs that get a fresh blank template on scaffold/deploy instead of
-# Solo-Code-CLI's own accumulated memory content (MEMORY.md, project-
-# conventions.md, decisions-archive.md excluded from copy via EXCLUDE_FILES;
-# written fresh here).
+# memory/ dirs seeded with fresh blank templates, not Solo-Code-CLI's own memory.
 MEMORY_DIRS = [".kilo/memory"]
 
 
 def _write_blank_memory_templates(target: Path, dirs: list[str], dry_run: bool) -> int:
-    """Write fresh blank MEMORY.md/project-conventions.md/decisions-archive.md
-    into each deployed engine's memory/ dir, instead of letting Solo-Code-
-    CLI's own accumulated project memory leak into the target project."""
+    """Seed blank memory templates in each deployed engine memory/ dir, never overwriting."""
     written = 0
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     # Only write memory for engines whose full root is deployed — a partial
@@ -909,11 +875,7 @@ def _ensure_kilo_state(target_path: Path, dirs: list[str], dry_run: bool) -> Non
 
 
 def _shared_harness_paths(dirs: list[str]) -> list[str]:
-    """Exact paths of harness files that land inside SHARED_DIRS.
-
-    Derived from what the deploy actually ships, so the boundary a model
-    reads in .harness.lock cannot drift from the files on disk.
-    """
+    """Exact paths of harness files that land inside SHARED_DIRS, derived from what ships."""
     paths: set[str] = set()
     for d in dirs:
         if d not in SHARED_DIRS:
@@ -928,13 +890,10 @@ def _shared_harness_paths(dirs: list[str]) -> list[str]:
 
 
 def _root_shared_paths(root: Path | None = None) -> list[str]:
-    """Every tracked file under SHARED_DIRS — the ROOT lock's ``[shared_files]``.
+    """Every tracked file under SHARED_DIRS, the ROOT lock's `[shared_files]`.
 
-    ``_shared_harness_paths`` answers "what does a target project receive", which
-    excludes the test suites and the harness's own dev tooling. This repo IS the
-    harness, so its root lock declares everything git tracks in those directories.
-    Regenerating the root lock through the deploy path therefore dropped 39
-    boundaries (measured); this is the function that keeps them.
+    The root lock is hand-maintained through this git-tracked view, not the target
+    subset path, so its boundaries do not shrink on regeneration.
     """
     base = root or ROOT
     proc = subprocess.run(  # noqa: S603 — fixed argv
@@ -957,26 +916,15 @@ def _generate_harness_lock(
 ) -> None:
     """Generate .harness.lock with current timestamp and version.
 
-    ``root_mode`` writes THIS repo's lock: every tracked file under the shared
-    dirs, plus the note explaining why it is maintained by hand. Without it the
-    lock describes a deployed target, whose shared list is a subset.
+    `root_mode` declares every tracked shared file; target mode declares only what
+    this deploy actually shipped and warns about absent declared paths.
     """
     if dry_run:
         print("  [DRY] Would generate: .harness.lock")
         return
 
     # Read version from source pyproject.toml
-    version = "3.6.0"
-    src_pyproject = ROOT / "pyproject.toml"
-    if src_pyproject.is_file():
-        for line in src_pyproject.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if stripped == 'dynamic = ["version"]':
-                # hatch-vcs — use fallback
-                continue
-            if stripped.startswith("fallback-version"):
-                version = stripped.split("=", 1)[1].strip().strip('"')
-                break
+    version = _harness_version()
 
     shared = (
         _root_shared_paths()
@@ -985,11 +933,9 @@ def _generate_harness_lock(
     )
     fingerprint_root = ROOT if root_mode else target
     if not root_mode:
-        # A target is not the harness: it receives only what this deploy
-        # actually shipped. Declaring a path the engine did not produce (e.g.
-        # .github/agents/*.agent.md for a non-copilot engine) would make the
-        # fingerprint demand a file that was never copied and abort the deploy
-        # after the copy had already happened.
+        # Target mode only declares what this deploy actually shipped. A declared
+        # path the engine did not produce (e.g. .github/agents/*.agent.md) would
+        # make the fingerprint demand a never-copied file and abort the deploy.
         shipped = [p for p in shared if (target / p).is_file()]
         absent = len(shared) - len(shipped)
         if absent:
@@ -1063,24 +1009,16 @@ def should_copy(path: Path) -> bool:
         and path.parent.name in ("inbox", "outbox")
         and (name.endswith("-plan.md") or name.endswith("-report.md"))
     ):
-        # Solo-Code-CLI's own accumulated Claude<->Gemini task handoffs
-        # (.gemini/antigravity/handoff/{inbox,outbox}/) -- per-task history
-        # specific to THIS repo's own development, not the target project's.
-        # The protocol itself (README.md, .gitkeep) still deploys; only
-        # accumulated *-plan.md/*-report.md instances are excluded.
+        # Per-task handoff history specific to this repo's development; the
+        # protocol files (README.md, .gitkeep) still deploy.
         return False
     return not (path.is_file() and name.endswith(".pyc"))
 
 
 def _strip_generated_mirror_block(text: str) -> str:
-    """Remove the rules that ignore this repo's generated mirrors.
+    """Remove generated-mirror ignore rules and their marker comment.
 
-    A target has no generator: it receives the mirrors as files and has to
-    track them. Inheriting these rules would leave a project whose every skill,
-    agent and command is on disk but never committed, so a fresh clone of that
-    project would have an engine that loads nothing. The marker block goes with
-    them, because a comment block explaining rules that are no longer there is
-    worse than no block at all.
+    A target has no generator: it receives mirrors as files and must track them.
     """
     kept: list[str] = []
     inside = False
@@ -1099,13 +1037,10 @@ def _strip_generated_mirror_block(text: str) -> str:
 
 
 def _merge_list_file(src: Path, dst: Path, dry_run: bool, base: Path) -> str:
-    """Write `src` only when `dst` is absent; otherwise append just the missing lines.
+    """Write `src` when `dst` is absent; else append only missing rules (idempotent).
 
-    For line-oriented root files a project also legitimately owns - `.gitignore` today. A deploy
-    cannot know which of a project's rules matter, and replacing the file silently dropped five of
-    them once (measured: *.log, logs/, a project path, *.exe, .kilo/worktrees/). So the project's
-    file is kept and the rules the harness depends on (`.env`, `.solocode/`, caches) are guaranteed
-    present. Idempotent: a second deploy finds nothing missing and writes nothing.
+    The project's copy is kept; line endings are preserved, comments ignored, and
+    retired .gitignore rules dropped. Appends a marker only when rules are missing.
     """
     rel = dst.relative_to(base)
     if not dst.is_file():
@@ -1174,11 +1109,7 @@ def _merge_list_file(src: Path, dst: Path, dry_run: bool, base: Path) -> str:
 
 
 def _write_if_absent(src: Path, dst: Path, dry_run: bool, base: Path) -> str:
-    """Copy `src` only when `dst` does not exist; never replace a file the project owns.
-
-    For structured root files (see PROJECT_OWNED_ROOT_FILES) there is no line-set merge to apply,
-    so the honest move is to leave the project's copy alone and tell the operator it was kept.
-    """
+    """Copy `src` only when `dst` is absent; never replace a project-owned file."""
     rel = dst.relative_to(base)
     if not dst.is_file():
         if dry_run:
@@ -1255,6 +1186,76 @@ def copy_tree(src: Path, dst: Path, dry_run: bool) -> tuple[int, int, list[str]]
     return new, updated, skipped
 
 
+#: Root file name -> write strategy, checked in order; unmatched names copy.
+ROOT_FILE_WRITERS = (
+    (MERGE_ROOT_FILES, _merge_list_file),
+    (PROJECT_OWNED_ROOT_FILES, _write_if_absent),
+)
+
+
+def _root_file_writer(name: str) -> Callable[..., str]:
+    """Writer for a ROOT_FILES entry: merge, write-if-absent, or plain copy."""
+    for names, writer in ROOT_FILE_WRITERS:
+        if name in names:
+            return writer
+    return copy_file
+
+
+def _dirs_for_engine(engine: str) -> list[str]:
+    """Dirs to copy for `engine`; unknown engine names fall back to DIRS_ALL."""
+    return ENGINE_DIRS.get(engine, DIRS_ALL)
+
+
+def _copy_root_files(
+    target_path: Path, dry_run: bool, *, missing_note: str = ""
+) -> tuple[int, int, int]:
+    """Copy ROOT_FILES through ROOT_FILE_WRITERS; return (new, updated, skipped)."""
+    new, updated, skipped = 0, 0, 0
+    for f in ROOT_FILES:
+        src = ROOT / f
+        if not src.exists():
+            print(f"  [SKIP] {f} — not found{missing_note}")
+            skipped += 1
+            continue
+        writer = _root_file_writer(f)
+        status = writer(src, target_path / f, dry_run, target_path)
+        print(status)
+        if "[NEW]" in status or "[DRY]" in status:
+            new += 1
+        elif "[UPD]" in status or "[MRG]" in status:
+            updated += 1
+        elif "[KEEP]" in status:
+            skipped += 1
+    return new, updated, skipped
+
+
+def _copy_engine_dirs(
+    target_path: Path, dirs: list[str], dry_run: bool, *, dry_run_hint: bool = False
+) -> tuple[int, int, int]:
+    """Copy engine dirs and return (new, updated, skipped); hint only differs in deploy."""
+    new, updated, skipped = 0, 0, 0
+    for d in dirs:
+        src = ROOT / d
+        name = d.rstrip("/").replace("\\", "/")
+        print(f"\n--- {name}/ ---")
+        dst = target_path / d
+        n, u, files_skipped = copy_tree(src, dst, dry_run)
+
+        for s in files_skipped[:5]:
+            print(s)
+        if len(files_skipped) > 5:
+            hint = " (use --dry-run for full list)" if dry_run_hint else ""
+            print(f"  ... and {len(files_skipped) - 5} more files{hint}")
+
+        new += n
+        updated += u
+        skipped += len(files_skipped)
+
+        if not dry_run:
+            print(f"  Copied: {n} new, {u} updated")
+    return new, updated, skipped
+
+
 def _run_command(cmd: list[str], cwd: Path, label: str, dry_run: bool) -> bool:
     """Run a shell command, return True on success."""
     if dry_run:
@@ -1288,13 +1289,7 @@ def _run_command(cmd: list[str], cwd: Path, label: str, dry_run: bool) -> bool:
 
 
 def _print_opencode_skills_note(dirs: list[str]) -> None:
-    """Explain the shared `.agents/skills/` copy that the OpenCode engine ships.
-
-    OpenCode loads the vendor-neutral `.agents/skills/` location,
-    so `--engine opencode` ships it. That directory is the vendor-neutral skills
-    skills directory only (no agents/hooks) — say so, so it is not mistaken
-    library, not an engine-specific one.
-    """
+    """Explain why the OpenCode engine also ships the shared `.agents/skills/` copy."""
     if ".agents/skills" not in dirs:
         return
     print("\n  NOTE: .agents/skills/ ships with the OpenCode engine because OpenCode")
@@ -1312,16 +1307,7 @@ def scaffold(
     project_name: str | None = None,
     description: str = "A Solo-Code harness project with AI agent discipline.",
 ) -> int:
-    """Create a brand-new project with full harness scaffolding.
-
-    Steps:
-      1. Create target directory (if missing)
-      2. Initialize git repository
-      3. Copy all harness files (root + engine dirs)
-      4. Generate README.md
-      5. Run post-scaffold validation
-      6. Show next steps
-    """
+    """Create a brand-new project with full harness scaffolding."""
     target_path = Path(target).resolve()
     project_name = project_name or target_path.name
 
@@ -1352,63 +1338,20 @@ def scaffold(
         print(f"  [DRY] Would create: {target_path}")
 
     # ── Step 2: Copy harness files ───────────────────────────────
-    if engine == "kilo":
-        dirs = DIRS_KILO
-
-    elif engine == "opencode":
-        dirs = DIRS_OPENCODE
-
-    else:
-        dirs = DIRS_ALL
-
-    total_new, total_upd, total_skip = 0, 0, 0
+    dirs = _dirs_for_engine(engine)
 
     print("--- Root Files ---")
-    for f in ROOT_FILES:
-        src = ROOT / f
-        if not src.exists():
-            print(f"  [SKIP] {f} — not found (source)")
-            total_skip += 1
-            continue
-        if f in MERGE_ROOT_FILES:
-            status = _merge_list_file(src, target_path / f, dry_run, base=target_path)
-        elif f in PROJECT_OWNED_ROOT_FILES:
-            status = _write_if_absent(src, target_path / f, dry_run, base=target_path)
-        else:
-            status = copy_file(src, target_path / f, dry_run, base=target_path)
-        print(status)
-        if "[NEW]" in status or "[DRY]" in status:
-            total_new += 1
-        elif "[UPD]" in status or "[MRG]" in status:
-            total_upd += 1
-        elif "[KEEP]" in status:
-            total_skip += 1
+    total_new, total_upd, total_skip = _copy_root_files(
+        target_path, dry_run, missing_note=" (source)"
+    )
 
-    # Copy .gitignore last so it can't be overwritten by dir copies
-    # Already handled in ROOT_FILES
-
-    for d in dirs:
-        src = ROOT / d
-        name = d.rstrip("/").replace("\\", "/")
-        print(f"\n--- {name}/ ---")
-        dst = target_path / d
-        n, u, skipped = copy_tree(src, dst, dry_run)
-
-        for s in skipped[:5]:
-            print(s)
-        if len(skipped) > 5:
-            print(f"  ... and {len(skipped) - 5} more files")
-
-        total_new += n
-        total_upd += u
-        total_skip += len(skipped)
-
-        if not dry_run:
-            print(f"  Copied: {n} new, {u} updated")
+    n, u, s = _copy_engine_dirs(target_path, dirs, dry_run)
+    total_new += n
+    total_upd += u
+    total_skip += s
 
     _print_opencode_skills_note(dirs)
 
-    # ── Step 2.4: Generate .github/agents/ for Copilot ───────────
     # ── Step 2.45: Blank memory templates (never leak our own memory) ──
     print("\n--- Project Memory (blank templates) ---")
     total_new += _write_blank_memory_templates(target_path, dirs, dry_run)
@@ -1595,17 +1538,10 @@ def _cleanup_stale_files(
     dirs: list[str],
     dry_run: bool,
 ) -> int:
-    """Remove files the harness previously deployed but no longer ships.
+    """Remove files a previous deploy shipped but this harness no longer ships.
 
-    Two different rules apply, because target directories are not equal:
-
-    * EXCLUSIVE_HARNESS_DIRS (.kilo, .claude, ...) are wholly owned by the
-      harness — anything not in the current manifest is a stale leftover.
-    * SHARED_DIRS (.github, .vscode, tools) are shared with the project. It
-      keeps its own workflows, CODEOWNERS, dependabot config, editor settings
-      and dev scripts there, so only explicitly RETIRED_SHARED_FILES may go.
-
-    Returns number of stale files removed (or would-be-removed in dry_run).
+    Exclusive harness dirs may drop anything outside the current manifest; shared
+    dirs may drop only explicitly RETIRED_SHARED_FILES. Returns the removed count.
     """
     source_manifest = _build_source_manifest(dirs)
     # Directories the harness still ships a file in. A leftover there is stale; a file
@@ -1720,8 +1656,7 @@ def _cleanup_stale_files(
 def _uncommitted_changes(target: Path) -> list[str] | None:
     """Return uncommitted paths in target's git repo, or None if not a repo.
 
-    Empty list means a clean tree. Any git failure is reported as None so a
-    missing/broken git never blocks a deploy.
+    Empty list means clean; any git failure returns None so deploy is not blocked.
     """
     if not (target / ".git").exists():
         return None
@@ -1741,11 +1676,10 @@ def _uncommitted_changes(target: Path) -> list[str] | None:
 
 
 def _confirm_unsafe_deploy(target: Path, assume_yes: bool) -> bool:
-    """Guard a LIVE deploy into a target with uncommitted work.
+    """Require explicit confirmation for a LIVE deploy into a dirty/no-git target.
 
-    Deploy writes ~485 files and can delete retired harness files. If the
-    target has uncommitted changes there is no clean `git checkout` to undo
-    it, so require an explicit --yes (or an interactive confirmation).
+    Deploy writes many files and can remove retired harness files; without a clean
+    `git checkout` the operator must opt in via --yes or an interactive prompt.
     """
     dirty = _uncommitted_changes(target)
     if dirty is None:
@@ -1782,13 +1716,9 @@ def _ask_yes_no(question: str) -> bool:
 
 
 def _ensure_mirrors() -> int:
-    """Materialize the generated mirrors before anything copies them.
+    """Materialize generated mirrors before copying them; rc != 0 refuses the deploy.
 
-    This repo does not track the mirrors: `.kilo/` is the only source and
-    `make setup` rebuilds them. A fresh clone therefore has none, and copying
-    that would ship a harness whose engines load nothing while its lock declares
-    files that do not exist - worse than refusing to deploy. The generator
-    verifies what it wrote against `.kilo/mirror-manifest.json`.
+    A fresh clone has no mirrors; shipping a partial harness is worse than refusing.
     """
     print("\n--- Generated mirrors ---")
     rc = generate_harness.main(["--harness", "all"])
@@ -1813,18 +1743,10 @@ def _harness_version() -> str:
 
 
 def _write_governance_lock(target: Path) -> None:
-    """Write the target's `.harness.lock` for the governance-only profile.
+    """Write the target `.harness.lock` for the governance-only profile.
 
-    `_generate_harness_lock` cannot be reused here: it derives `[shared_files]`
-    from `SHARED_DIRS` and always emits the full template, whose `[boundaries]
-    dirs` and root `files` list name engine trees this profile never ships.
-    A lock that declares absent agents and skills is worse than a short one, so
-    this writes the same keys the readers use and says what it shipped:
-
-    * `[harness] mode` and `content_fingerprint` -- read by
-      `tools/harness_fingerprint.lock_value` (garden's fingerprint check);
-    * `[shared_files] paths` -- read by `lock_shared_paths`, hashed with the same
-      `content_fingerprint` the full writer uses.
+    The full template names engine dirs this profile never ships; this emits the
+    keys readers use: `[harness] mode`/`content_fingerprint` and `[shared_files]`.
     """
     shared = [
         rel for rel in GOVERNANCE_PROFILE_FILES if rel.split("/")[0] in SHARED_DIRS
@@ -1847,14 +1769,7 @@ def _write_governance_lock(target: Path) -> None:
 
 
 def _unsatisfied_local_hooks(shipped: tuple[str, ...]) -> list[str]:
-    """Local pre-commit entries whose tool this profile does not ship.
-
-    `.pre-commit-config.yaml` ships unmodified (the profile has no licence to
-    edit it), and its `repo: local` block runs `python tools/hook_runner.py` and
-    `python tools/validate_schemas.py`. Neither is in the whitelist, so the file
-    would reference tools that are absent. Read the entries rather than
-    hardcode the names, so an edited config cannot make this note lie.
-    """
+    """Local pre-commit entries whose tool is not in the shipped whitelist."""
     try:
         text = (ROOT / ".pre-commit-config.yaml").read_text(
             encoding="utf-8", errors="replace"
@@ -1874,12 +1789,9 @@ def _unsatisfied_local_hooks(shipped: tuple[str, ...]) -> list[str]:
 
 
 def deploy_governance_only(target_path: Path, dry_run: bool) -> int:
-    """Ship exactly the governance gate, with no engine tree at all.
+    """Ship exactly the governance gate with no engine tree.
 
-    No mirror generation, no DIRS_ALL/ROOT_FILES copy, no memory templates: the
-    whitelist is the whole deploy. All sources are checked before the first
-    write, so a missing file cannot leave a half-deployed gate that looks
-    installed.
+    Validates every source first, then writes the whitelist and its own lock.
     """
     missing = [rel for rel in GOVERNANCE_PROFILE_FILES if not (ROOT / rel).is_file()]
     if missing:
@@ -1980,14 +1892,7 @@ def deploy(
         if (target_path / name).is_file()
     }
 
-    if engine == "kilo":
-        dirs = DIRS_KILO
-
-    elif engine == "opencode":
-        dirs = DIRS_OPENCODE
-
-    else:
-        dirs = DIRS_ALL
+    dirs = _dirs_for_engine(engine)
 
     mode = "DRY RUN" if dry_run else "LIVE"
     print(f"=== Solo-Code Harness Deploy ({mode}) ===")
@@ -1996,53 +1901,16 @@ def deploy(
     print(f"  Engine : {engine}")
     print()
 
-    total_new, total_upd, total_skip = 0, 0, 0
-
     print("--- Root Files ---")
-    for f in ROOT_FILES:
-        src = ROOT / f
-        if not src.exists():
-            print(f"  [SKIP] {f} — not found")
-            total_skip += 1
-            continue
-        if f in MERGE_ROOT_FILES:
-            status = _merge_list_file(src, target_path / f, dry_run, base=target_path)
-        elif f in PROJECT_OWNED_ROOT_FILES:
-            status = _write_if_absent(src, target_path / f, dry_run, base=target_path)
-        else:
-            status = copy_file(src, target_path / f, dry_run, base=target_path)
-        print(status)
-        if "[NEW]" in status or "[DRY]" in status:
-            total_new += 1
-        elif "[UPD]" in status or "[MRG]" in status:
-            total_upd += 1
-        elif "[KEEP]" in status:
-            total_skip += 1
+    total_new, total_upd, total_skip = _copy_root_files(target_path, dry_run)
 
-    for d in dirs:
-        src = ROOT / d
-        name = d.rstrip("/").replace("\\", "/")
-        print(f"\n--- {name}/ ---")
-        dst = target_path / d
-        n, u, skipped = copy_tree(src, dst, dry_run)
-
-        for s in skipped[:5]:
-            print(s)
-        if len(skipped) > 5:
-            print(
-                f"  ... and {len(skipped) - 5} more files (use --dry-run for full list)"
-            )
-
-        total_new += n
-        total_upd += u
-        total_skip += len(skipped)
-
-        if not dry_run:
-            print(f"  Copied: {n} new, {u} updated")
+    n, u, s = _copy_engine_dirs(target_path, dirs, dry_run, dry_run_hint=True)
+    total_new += n
+    total_upd += u
+    total_skip += s
 
     _print_opencode_skills_note(dirs)
 
-    # ── Step 2.4: Generate .github/agents/ for Copilot ───────────
     # ── Step 2.45: Blank memory templates (never leak our own memory) ──
     print("\n--- Project Memory (blank templates) ---")
     _write_blank_memory_templates(target_path, dirs, dry_run)
@@ -2230,13 +2098,10 @@ def _print_audit(findings: dict[str, list[str]], preserved: list[str]) -> int:
 
 
 def audit_target(target_path: Path, dirs: list[str]) -> int:
-    """Report drift between a deployed target and this harness. Writes nothing.
+    """Report drift between a deployed target and this harness; writes nothing.
 
-    Five categories, because each one needs a different action: a MISSING file was never
-    shipped, a DIVERGED one is a harness file the project edited and the next deploy
-    overwrites, a RETIRED one is a leftover the next deploy removes, MISSING_RULES means
-    the merged .gitignore lost a harness rule, and LOCK_DRIFT means the lock no longer
-    describes the tree. A project-owned path is reported as preserved, never as drift.
+    Categories: MISSING, DIVERGED, RETIRED, MISSING_RULES, LOCK_DRIFT; paths the
+    project owns are reported as preserved, never as drift.
     """
     findings: dict[str, list[str]] = {name: [] for name in AUDIT_CATEGORIES}
     preserved: list[str] = []

@@ -54,6 +54,7 @@ def make_repo(tmp_path: Path) -> Path:
     tools_dir = tmp_path / "tools"
     tools_dir.mkdir()
     shutil.copyfile(TOOLS / "context_pack.py", tools_dir / "context_pack.py")
+    shutil.copyfile(TOOLS / "_common.py", tools_dir / "_common.py")
 
     git_dir = tmp_path / ".git"
     (git_dir / "refs" / "heads").mkdir(parents=True)

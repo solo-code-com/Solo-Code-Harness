@@ -22,12 +22,9 @@ LAYOUT:
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
-import os
 import shutil
 import sys
-import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,6 +35,11 @@ TOOLS = Path(__file__).resolve().parent
 for _entry in (str(ROOT), str(TOOLS)):
     if _entry not in sys.path:
         sys.path.insert(0, _entry)
+
+try:
+    from tools import _common
+except ImportError:
+    import _common  # noqa: F401
 
 SOLOCODE_DIR = Path(".solocode")
 RESTORE_DIR = SOLOCODE_DIR / "restore"
@@ -187,23 +189,7 @@ def _referenced_blobs(root_path: Path) -> set[str] | None:
 
 
 def _write_bytes_atomically(target: Path, data: bytes) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-        dir=str(target.parent),
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
-        raise
+    _common.write_bytes_atomically(target, data)
 
 
 def usage_size(root: str | Path) -> dict[str, int]:

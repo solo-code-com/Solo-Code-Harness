@@ -2,13 +2,8 @@
 """
 Garden — Drift Detection
 =========================
-Checks for stale artifacts, missing generated files, and dead links
-between .kilo/ (source of truth) ↔ .claude/ (generated) and
-.kilo/ ↔ .copilot/ (synced by tools/generate_harness.py) directories.
-
-.opencode/ was removed in v4.0.0, then reintroduced in v4.2.0 as a
-first-class primary engine — see .harness.lock and .kilo/memory/MEMORY.md
-"Decisions" section.
+Checks for stale artifacts, missing generated files and dead links between
+`.kilo/` (source of truth) and the generated engine mirrors.
 
 Usage:
     python tools/garden.py             # full scan
@@ -23,6 +18,7 @@ import os
 import re
 import subprocess  # noqa: S404 — runs `git ls-files` / `git diff` only
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -49,18 +45,10 @@ _SCAN_SKIP_DIRS = {
 
 
 def _doc_scan_skip_dirs(root: Path) -> set[str]:
-    """Directories the doc-scanning checks must not walk into.
+    """Directories doc-scanning checks must not walk into.
 
-    Beyond the usual build/cache noise, this excludes reference repos --
-    unpacked upstream projects kept alongside the harness for study. They are
-    detected as top-level directories with zero git-tracked files (harness
-    directories all contain tracked files), so a newly unpacked repo is
-    excluded the moment it lands rather than when someone remembers to add it
-    to a list. Without this, one unpacked repo reported 169 drift issues, none
-    of which were the harness's own.
-
-    Degrades to the static set when git is unavailable, so a non-repo checkout
-    still scans everything rather than silently skipping real drift.
+    Also excludes top-level dirs with zero git-tracked files (unpacked reference
+    repos); degrades to the static set when git is unavailable.
     """
     skip = set(_SCAN_SKIP_DIRS)
     try:
@@ -170,12 +158,10 @@ _HISTORICAL_CACHE: dict[str, frozenset[str]] = {}
 
 
 def historical_docs(root: Path) -> frozenset[str]:
-    """Repo-relative docs exempt from the doc citation checks.
+    """Repo-relative docs exempt from doc citation/flags/enforcement checks.
 
-    A historical record quotes paths that existed when it was written; removing
-    a tool does not make the record wrong. The list is a file so the exemption
-    is reviewable, and a test asserts every entry still exists -- an exemption
-    for a file that is gone would be an invisible hole.
+    A historical record may cite a removed path; the list is a reviewable file
+    and a test asserts every entry still exists (no invisible holes).
     """
     key = str(root)
     cached = _HISTORICAL_CACHE.get(key)
@@ -192,6 +178,45 @@ def historical_docs(root: Path) -> frozenset[str]:
     )
     _HISTORICAL_CACHE[key] = entries
     return entries
+
+
+def _iter_doc_texts(
+    root: Path,
+    index: _TreeIndex,
+    skip_dirs: set[str],
+    historical: frozenset[str],
+    *,
+    skip_report_docs: bool = False,
+) -> Iterator[tuple[Path, str, str]]:
+    """Yield (path, repo-relative posix path, text) for scannable markdown docs.
+
+    Skips ignored dirs, historical docs, archives/plans and (when requested)
+    docs/review* or docs/*report* files; unreadable files are skipped too.
+    """
+    for md in index.md_files:
+        try:
+            rel_parts = md.relative_to(root).parts
+        except ValueError:
+            continue
+        if any(part in skip_dirs for part in rel_parts):
+            continue
+        rel_posix = md.relative_to(root).as_posix()
+        if rel_posix in historical:
+            continue
+        posix = md.as_posix()
+        if "decisions-archive" in md.name or "/plans/" in posix:
+            continue
+        if (
+            skip_report_docs
+            and "/docs/" in posix
+            and ("review" in md.name or "report" in md.name)
+        ):
+            continue
+        try:
+            text = md.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        yield md, rel_posix, text
 
 
 def _load_skip_skills() -> set[str]:
@@ -249,13 +274,7 @@ def check_agents(src: Path, dst: Path, dst_label: str) -> list[str]:
 
 
 def _permission_block(path: Path) -> str:
-    """Return an agent file's `permission:` block as normalized text ("" if none).
-
-    Agents are the one artifact whose frontmatter is semantically transformed
-    per engine, so the manual-parity engines (.copilot, .gemini) must carry the
-    source block verbatim. Comparing this text is what catches a hand-edit that
-    reached only some engines -- `check_agents` compares filenames only.
-    """
+    """Return an agent file's `permission:` block as normalized text ("" if none)."""
     lines = path.read_text(encoding="utf-8").splitlines()
     if not lines or lines[0].strip() != "---":
         return ""
@@ -277,11 +296,7 @@ def _permission_block(path: Path) -> str:
 
 
 def check_agent_permissions(src: Path, dst: Path, dst_label: str) -> list[str]:
-    """Check the `permission:` block matches between .kilo/agents/ and a mirror.
-
-    A `bash: deny` -> `bash: ask` change once reached .kilo/ and .opencode/ while
-    .copilot/ and .gemini/ kept the old value, and garden still reported 0 drift.
-    """
+    """Check the `permission:` block matches between .kilo/agents/ and a mirror."""
     issues: list[str] = []
     src_dir = src / "agents"
     dst_dir = dst / "agents"
@@ -316,12 +331,7 @@ def check_instructions(src: Path, dst: Path, dst_label: str) -> list[str]:
 
 
 def check_instruction_content(src: Path, dst: Path, dst_label: str) -> list[str]:
-    """Check src/instruction/*.md content matches dst/instruction/*.md exactly.
-
-    Instructions have no per-engine frontmatter transform (unlike skills, whose
-    SKILL.md frontmatter legitimately differs per engine schema), so a byte-
-    for-byte diff is the correct check here -- any mismatch is real drift.
-    """
+    """Check src/instruction/*.md content matches dst/instruction/*.md exactly."""
     issues: list[str] = []
     src_dir = src / "instruction"
     dst_dir = dst / "instruction"
@@ -341,8 +351,7 @@ def check_instruction_content(src: Path, dst: Path, dst_label: str) -> list[str]
 
 
 def _split_frontmatter(text: str) -> tuple[str, str]:
-    """Split a markdown file into (frontmatter incl. delimiters, body). Returns
-    ("", text) if there's no `---`-delimited frontmatter block."""
+    """Split markdown into (frontmatter incl. delimiters, body), or ("", text)."""
     if text.startswith("---\n"):
         end = text.find("\n---\n", 4)
         if end != -1:
@@ -351,18 +360,10 @@ def _split_frontmatter(text: str) -> tuple[str, str]:
 
 
 def check_skill_content(src: Path, dst_skill_dir: Path, dst_label: str) -> list[str]:
-    """Check skill directory content matches between .kilo/skill/ and a
-    manually-mirrored engine (dst_skill_dir).
+    """Check skill directory content matches between .kilo/skill/ and a mirror.
 
-    SKILL.md is compared body-only (frontmatter stripped): frontmatter
-    legitimately differs per engine (e.g. Copilot requires quoted
-    `description` strings + a `license` field, Kilo doesn't) -- diffing it
-    would be a constant false positive. Every other file in the skill's
-    directory tree (shared/, scripts/, per-language dirs, etc.) is compared
-    byte-for-byte, and missing/extra files between the two sides are
-    reported -- non-SKILL.md files have no frontmatter exemption and any
-    subdirectory drift is real content loss, not an intentional platform
-    adaptation.
+    SKILL.md is compared body-only (frontmatter legitimately differs per engine);
+    every other file is compared byte-for-byte, with missing/extra files reported.
     """
     issues: list[str] = []
     src_dir = src / "skill"
@@ -465,19 +466,10 @@ def _command_body(path: Path) -> str:
 def check_commands(
     src: Path, dst: Path, dst_label: str, *, compare_body: bool = False
 ) -> list[str]:
-    """Check that every .kilo/command/*.md has a counterpart in dst/command/.
+    """Check every .kilo/command/*.md has a counterpart in dst/command/.
 
-    `run_engine_checks` covered agents, skills, instructions and memory but
-    never commands, so .copilot/ silently lost `ship.md` with no drift ever
-    reported -- the hardcoded "expect 13" in test_integration.py masked it
-    from that side too. .claude/ has its own command check in check_claude()
-    (it uses the plural `commands/` directory name).
-
-    With `compare_body`, the bodies of files present on both sides are compared
-    too. Names alone stayed green while .copilot/command/review.md kept
-    `--model gpt-6.1-sol` in its body after .kilo/command/review.md was updated
-    (measured 2026-11-19). Frontmatter is excluded because it legitimately
-    differs per engine (.kilo uses `task:`, Copilot uses `mode:`).
+    With `compare_body`, bodies of files present on both sides are compared too
+    (frontmatter legitimately differs per engine and is excluded).
     """
     issues: list[str] = []
     src_cmd = src / "command"
@@ -540,12 +532,9 @@ def _issue_matches_skip(issue: str, skip_set: set[str]) -> bool:
 
 
 def check_shared_state() -> list[str]:
-    """Check .solocode/shared-state.db integrity — IF it exists.
+    """Check .solocode/shared-state.db integrity only when it exists.
 
-    The DB is local-only by design: gitignored + deploy-excluded, created on
-    first engine run. A fresh checkout (CI, clone, deploy) legitimately has no
-    DB, so its absence is NOT drift — treating it as such breaks every clean
-    environment. We only validate integrity/staleness when the DB is present.
+    The DB is local-only and created on first run, so absence is not drift.
     """
     issues: list[str] = []
     db_path = ROOT / ".solocode" / "shared-state.db"
@@ -579,14 +568,8 @@ def check_gemini(
 ) -> list[str]:
     """Parity checks for the Gemini/Antigravity engine (.gemini/antigravity/).
 
-    Gemini uses different directory names/paths than the other engines:
-      .kilo/agents      -> .gemini/antigravity/agents
-      .kilo/skill       -> .gemini/antigravity/skills   (plural, nested under antigravity/)
-      .kilo/instruction -> .gemini/antigravity/instruction
-    No memory/ parity check: Gemini stores project knowledge under
-    knowledge/ (artifacts + metadata.json), not a MEMORY.md/project-
-    conventions.md mirror like the other engines -- not a comparable shape.
-    Commands are checked against .kilo/command with documented exceptions.
+    Gemini uses different dir names/paths (agents, skills plural, commands plural,
+    instruction); commands allow documented GEMINI_COMMAND_EXCEPTIONS.
     """
     issues: list[str] = []
     skip_set = skip_set or set()
@@ -682,18 +665,8 @@ def check_gemini(
 def check_opencode(src: Path, dst: Path) -> list[str]:
     """Parity checks for the OpenCode engine (.opencode/), OpenCode v2.
 
-    OpenCode mirrors .kilo/ with transforms (see tools/opencode_engine.py):
-      .kilo/agents  -> .opencode/agents  (Kilo `permission:` object rewritten
-                     to v2 ordered `permissions:` arrays)
-      .kilo/command -> .opencode/commands (plural, copied verbatim)
-      .kilo/instruction -> .opencode/skills/<id>/SKILL.md (on-demand skills;
-                     v2 loads only AGENTS.md for always-on rules)
-    The .kilo/skill/* library is NOT mirrored: v2 loads .opencode/skills/ and
-    .agents/skills/, so a mirror of the same ids would register every skill
-    twice; those load from .agents/skills/ alone (this
-    check flags mirror ids under .opencode/skills/).
-    Plus root opencode.json (v1-safe: model default + legacy `permission`) and
-    .opencode/opencode.json (v2-only `providers`).
+    Mirrors agents, commands, on-demand instruction skills and config; the
+    .kilo/skill/* library is not mirrored (loaded from .agents/skills/ instead).
     """
     issues: list[str] = []
 
@@ -784,13 +757,7 @@ def check_skill_proposals(root: Path = ROOT) -> list[str]:
 def check_harness_fingerprint(root: Path) -> list[str]:
     """Compare .harness.lock's content_fingerprint with the declared files.
 
-    The lock names which files are harness; this proves they are the bytes the
-    recorded version shipped. The lock's ``[harness] mode`` decides what a
-    mismatch means: a deployed target customises harness files legitimately, so
-    there it is a WARN and returns [] (garden stays green); on the source side
-    it fails the gate, because the root lock is regenerated on every commit. A
-    lock with no ``mode`` is treated as root and fails closed, with an issue
-    telling the operator to regenerate it.
+    Target locks warn and stay green; root locks (or a lock missing mode) fail.
     """
     lock_path = root / ".harness.lock"
     try:
@@ -867,12 +834,7 @@ def check_harness_fingerprint(root: Path) -> list[str]:
 
 
 def _parse_agent_yaml_list(text: str, key: str) -> list[str]:
-    """Extract a top-level YAML list (e.g. `skills:` / `agents:`) without PyYAML.
-
-    Only handles the simple `key:` followed by `  - item` block style used in
-    agent.yaml. Stops at the next top-level key (a line starting in column 0
-    that is not a list item). Stdlib-only to keep the harness zero-dependency.
-    """
+    """Extract a top-level YAML list (`key:` + `- item` block) without PyYAML."""
     items: list[str] = []
     in_block = False
     for raw in text.splitlines():
@@ -901,13 +863,7 @@ _INVARIANT_ENFORCEMENTS = frozenset({"blocking", "advisory"})
 
 
 def check_manifest(root: Path) -> list[str]:
-    """feat-010: validate agent.yaml skills/agents match real .kilo/ file counts.
-
-    Prevents drift between the published manifest (agent.yaml) and reality:
-      - skills listed must match .kilo/skill/*/ directory names exactly
-      - agents listed must match .kilo/agents/*.md file stems exactly
-      - version must match the harness version in .harness.lock
-    """
+    """Validate agent.yaml skills/agents lists and version against reality."""
     issues: list[str] = []
     manifest = root / "agent.yaml"
     if not manifest.is_file():
@@ -960,12 +916,8 @@ def check_manifest(root: Path) -> list[str]:
 def check_invariant_anchors(root: Path = ROOT) -> list[str]:
     """Cross-check contracts/invariants.json against prose anchors.
 
-    A project with no registry is not governed and returns []. Otherwise an
-    invariant without an anchor, an anchor naming an unknown id, or the same
-    anchor in more than one document is drift: the prose and the checkable
-    registry have stopped describing the same behaviour. An "enforcement" value
-    outside blocking|advisory is drift too, because the gate that reads it would
-    reject the whole registry at run time.
+    Orphan invariants, unknown anchor ids, repeated anchors and invalid
+    enforcement values are drift; a missing registry is not governed.
     """
     registry = root / "contracts" / "invariants.json"
     if not registry.is_file():
@@ -1224,18 +1176,10 @@ _RUNTIME_PATH_PREFIXES = (".solocode/", ".kilo/logs/", ".claude/logs/")
 
 
 def check_doc_paths(root: Path = ROOT, *, index: _TreeIndex | None = None) -> list[str]:
-    """Verify that repo paths cited in docs actually resolve on disk.
+    """Verify repo paths cited in docs resolve on disk.
 
-    Motivated by three real cases that survived every gate for months:
-    `.opencode/tests/test-guard.mjs` in the PR checklist, `.claude/state/`
-    called "the existing convention" in handoff/SKILL.md, and a
-    `tools/eval.py --check-triggers` loop in writing-great-skills -- none
-    of which existed. Counts were already checked; paths were not.
-
-    Only *anchored* paths are checked: the first segment must match a real
-    top-level entry (so `src/models/user.py` in a generic example is
-    ignored). Lines that explicitly say a path is missing/renamed opt out
-    via _PATH_NEGATION_MARKERS, and runtime-generated paths are skipped.
+    Only anchored paths (first segment is a real top-level entry) are checked;
+    negation markers opt out and runtime-generated prefixes are skipped.
     """
     issues: list[str] = []
     skip_dirs = _doc_scan_skip_dirs(root)
@@ -1244,29 +1188,9 @@ def check_doc_paths(root: Path = ROOT, *, index: _TreeIndex | None = None) -> li
         index = build_tree_index(root)
     historical = historical_docs(root)
 
-    for md in index.md_files:
-        # Check relative path parts from root, not absolute path
-        try:
-            rel_parts = md.relative_to(root).parts
-        except ValueError:
-            continue
-        if any(part in skip_dirs for part in rel_parts):
-            continue
-        if md.relative_to(root).as_posix() in historical:
-            continue
-        # Archives and plan snapshots describe history; paths may be gone by design.
-        posix = md.as_posix()
-        if (
-            "decisions-archive" in md.name
-            or "/plans/" in posix
-            or ("/docs/" in posix and ("review" in md.name or "report" in md.name))
-        ):
-            continue
-        try:
-            text = md.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-
+    for _md, rel_posix, text in _iter_doc_texts(
+        root, index, skip_dirs, historical, skip_report_docs=True
+    ):
         for lineno, line in enumerate(text.splitlines(), 1):
             low = line.lower()
             if any(marker in low for marker in _PATH_NEGATION_MARKERS):
@@ -1278,24 +1202,16 @@ def check_doc_paths(root: Path = ROOT, *, index: _TreeIndex | None = None) -> li
                     continue
                 if not (root / cited).exists():
                     issues.append(
-                        f"{md.relative_to(root).as_posix()}:{lineno} cites "
-                        f"`{cited}` — no such path"
+                        f"{rel_posix}:{lineno} cites `{cited}` — no such path"
                     )
     return issues
 
 
 def _script_flag_surface(root: Path, script: str) -> str:
-    """Every string in which a valid flag for `script` could appear.
+    """Every string where a valid flag for `script` could appear.
 
-    The source text is the surface, plus the string literals handed to
-    argparse's `add_argument` / `add_option` / `add_parser` calls. No process is
-    spawned: a literal flag string always appears in the file that defines the
-    parser, and a flag generated from a non-literal cannot be documented
-    reliably in the first place, so reading the source covers the flags that
-    running `--help` used to list -- including a hand-rolled sys.argv parser,
-    which produces no help output at all. `--help` is added when the file builds
-    an argparse parser, because argparse injects `-h/--help` into every parser
-    and subparser itself, so no literal in the file spells it out.
+    Reads source plus argparse/string literals (hand-rolled parsers included);
+    adds `--help` when the file builds an argparse parser. Never spawns a process.
     """
     try:
         source = (root / script).read_text(encoding="utf-8", errors="ignore")
@@ -1336,22 +1252,10 @@ _LONG_FLAG = re.compile(r"(--[a-z][a-z0-9-]*)")
 
 
 def check_doc_flags(root: Path = ROOT, *, index: _TreeIndex | None = None) -> list[str]:
-    """Verify CLI flags shown in docs actually exist in the script's source.
+    """Verify long CLI flags cited in docs exist in the named script's source.
 
-    check_doc_paths() proves a cited file exists; it cannot tell whether the
-    *invocation* is real. Three `.gemini/` commands told agents to run
-    `python tools/garden.py --strict` -- garden.py reads no argument but
-    `--staged`, so the flag was silently ignored and the docs implied a strict
-    mode that does not exist.
-
-    Only long flags on scripts inside tools/ and .github/scripts/ are
-    checked. Verification is deliberately generous, because a false
-    positive here would push someone to delete a working flag:
-      - subcommand flags are covered by reading the literals passed to
-        `add_parser`, which argparse hides from the top-level help;
-      - the flag is accepted if it appears in the script source at all,
-        which covers tools that parse `sys.argv` by hand and therefore
-        have no argparse help (e.g. security_scan.py's `--strict`).
+    Flags are matched anywhere in the script or its argparse string literals;
+    missing scripts are reported too.
     """
     issues: list[str] = []
     skip_dirs = _doc_scan_skip_dirs(root)
@@ -1360,24 +1264,7 @@ def check_doc_flags(root: Path = ROOT, *, index: _TreeIndex | None = None) -> li
         index = build_tree_index(root)
     historical = historical_docs(root)
 
-    for md in index.md_files:
-        # Check relative path parts from root, not absolute path
-        try:
-            rel_parts = md.relative_to(root).parts
-        except ValueError:
-            continue
-        if any(part in skip_dirs for part in rel_parts):
-            continue
-        if md.relative_to(root).as_posix() in historical:
-            continue
-        posix = md.as_posix()
-        if "decisions-archive" in md.name or "/plans/" in posix:
-            continue
-        try:
-            text = md.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-
+    for _md, rel_posix, text in _iter_doc_texts(root, index, skip_dirs, historical):
         for lineno, line in enumerate(text.splitlines(), 1):
             if any(m in line.lower() for m in _PATH_NEGATION_MARKERS):
                 continue
@@ -1386,13 +1273,8 @@ def check_doc_flags(root: Path = ROOT, *, index: _TreeIndex | None = None) -> li
                 if not flags:
                     continue
                 if not (root / script).exists():
-                    # Missing script in a fenced command block. check_doc_paths()
-                    # only reads backticked paths, so `python tools/eval_harness.py
-                    # --min-score 60` inside a ```bash fence was invisible to both
-                    # checks -- wrong directory AND an invented flag.
                     issues.append(
-                        f"{md.relative_to(root).as_posix()}:{lineno} runs "
-                        f"`python {script}` — no such script"
+                        f"{rel_posix}:{lineno} runs `python {script}` — no such script"
                     )
                     continue
                 if script not in help_cache:
@@ -1403,7 +1285,7 @@ def check_doc_flags(root: Path = ROOT, *, index: _TreeIndex | None = None) -> li
                 for flag in flags:
                     if flag not in help_text:
                         issues.append(
-                            f"{md.relative_to(root).as_posix()}:{lineno} documents "
+                            f"{rel_posix}:{lineno} documents "
                             f"`python {script} {flag}` — no such flag in the script"
                         )
     return issues
@@ -1429,19 +1311,10 @@ _CAN_BLOCK = re.compile(
 def check_enforcement_claims(
     root: Path = ROOT, *, index: _TreeIndex | None = None
 ) -> list[str]:
-    """Verify that a script described as blocking can actually block.
+    """Verify a script cited as blocking actually contains a blocking exit/deny.
 
-    check_doc_paths/check_doc_flags prove a citation *resolves*; neither
-    reads what the script does. algorithmic-discipline/SKILL.md told four
-    engines that `quality-gate.js` "sẽ tự động ném ra lỗi và chặn commit"
-    for a missing ALGO-CHECK tag. That file never mentions ALGO-CHECK, and
-    all three of its exits are `process.exit(0)` -- its own header even
-    says "1 = WARNING (non-blocking)". The prose invented an enforcement
-    layer, which is worse than no rule: it invites relying on it.
-
-    Deliberately narrow. Only fires when a line pairs a blocking verb with
-    a backticked script path, so it cannot judge prose in general -- but
-    that pairing is exactly the claim a reader will act on.
+    Narrow on purpose: fires only when a line pairs a blocking verb with a
+    backticked script path; missing scripts are left to check_doc_paths.
     """
     issues: list[str] = []
     skip_dirs = _doc_scan_skip_dirs(root)
@@ -1450,24 +1323,7 @@ def check_enforcement_claims(
         index = build_tree_index(root)
     historical = historical_docs(root)
 
-    for md in index.md_files:
-        # Check relative path parts from root, not absolute path
-        try:
-            rel_parts = md.relative_to(root).parts
-        except ValueError:
-            continue
-        if any(part in skip_dirs for part in rel_parts):
-            continue
-        if md.relative_to(root).as_posix() in historical:
-            continue
-        posix = md.as_posix()
-        if "decisions-archive" in md.name or "/plans/" in posix:
-            continue
-        try:
-            text = md.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-
+    for _md, rel_posix, text in _iter_doc_texts(root, index, skip_dirs, historical):
         for lineno, line in enumerate(text.splitlines(), 1):
             if not _ENFORCE_VERB.search(line):
                 continue
@@ -1497,7 +1353,7 @@ def check_enforcement_claims(
                         verdict[script] = True
                 if not verdict[script]:
                     issues.append(
-                        f"{md.relative_to(root).as_posix()}:{lineno} says "
+                        f"{rel_posix}:{lineno} says "
                         f"`{script}` blocks/rejects, but it only ever exits 0"
                     )
     return issues
@@ -1580,18 +1436,7 @@ _PATTERN_COUNT_CLAIMS: list[tuple[re.Pattern[str], str, str]] = [
 def check_pattern_counts(root: Path = ROOT) -> list[str]:
     """Verify documented guard-pattern counts match the real pattern lists.
 
-    README.md advertised "33 destructive patterns + 15 secret patterns"
-    while guard.py actually held 21 secret patterns: commit 340ae20 added
-    six prefixed-token formats (sk-ant-, sk-proj-, npm_, glpat-, dop_v1_,
-    Bearer) and never touched the prose. The number understated the
-    harness, but the direction is not the point -- nothing was checking it,
-    so it could drift either way, and an overstated security claim is the
-    dangerous version of this bug.
-
-    check_doc_counts() could not catch it: that scanner only knows
-    skills/agents/commands/instructions, all counted from directory
-    listings. These counts come from list literals inside a Python module,
-    so they need ast, not a glob.
+    Counts come from list literals in source modules, measured via ast.
     """
     issues: list[str] = []
     measured: dict[tuple[str, str], int | None] = {}
@@ -1634,13 +1479,9 @@ MEMORY_MD_CHAR_LIMIT = 8_000
 
 
 def check_instruction_caps(root: Path = ROOT) -> list[str]:
-    """Flag always-on instruction files that are past their size caps.
+    """Flag always-on instruction files past their size caps.
 
-    The AGENTS_MD_WARN_RATIO..cap band is a printed warning, not an issue: garden
-    stays green
-    while the file is still under the cap. An unreadable file fails closed with
-    one issue, so a size check can never abort the later garden checks with a
-    traceback.
+    The warn band prints a warning; an unreadable file fails closed with one issue.
     """
     issues: list[str] = []
 
@@ -1709,22 +1550,8 @@ _LAUNCHER_OPTIN_MARKERS = (
 def check_launcher_defaults(root: Path = ROOT) -> list[str]:
     """Fail if a launcher passes a harness-disabling flag unconditionally.
 
-    The gap this closes: claude-env.ps1 injected `--bare` on every launch,
-    including its no-arg path (`& claude --bare`). Per `claude --help`,
-    bare mode skips hooks and CLAUDE.md auto-discovery -- so the documented
-    way to start this harness ran with guard.py, memory_gate, quality_gate,
-    security_post and both session hooks inert, while README.md and
-    CLAUDE.md advertised them as active.
-
-    Every existing gate looked straight past it. check_enforcement_claims()
-    verifies a hook *can* exit non-zero and that settings.json wires it up;
-    it has no notion of the process being started in a mode where hooks are
-    never invoked at all. A harness that exists but is not in force is the
-    failure mode this repo is supposed to prevent.
-
-    Narrow on purpose: only flags a flag literal that is both un-negated and
-    outside any conditional/warning context, i.e. the unconditional default
-    path. Opt-in support for these modes is legitimate and stays silent.
+    Only un-negated flags outside conditional/warning/comment context are flagged;
+    opt-in support for reduced modes stays silent.
     """
     issues: list[str] = []
 
@@ -1771,13 +1598,9 @@ def _key_from_env_file(env_file: Path) -> str:
 
 
 def check_skill_index(root: Path = ROOT) -> list[str]:
-    """Verify the committed `.kilo/skill-index.json` matches `.kilo/skill/`.
+    """Verify committed `.kilo/skill-index.json` matches `.kilo/skill/`.
 
-    The index is committed and derived, so it can go stale exactly like a
-    mirror: a skill added, renamed or re-described in `.kilo/skill/` leaves the
-    router scoring an index nobody rebuilt. Issues name the skill, never a JSON
-    fragment -- a drifted `keywords` list is not something to read in a gate
-    line, it is something to regenerate.
+    Issues name the skill and the rebuild command, never raw JSON fragments.
     """
     from tools import skill_index
 
@@ -1827,25 +1650,10 @@ def check_skill_index(root: Path = ROOT) -> list[str]:
 
 
 def check_skill_refs(root: Path = ROOT) -> list[str]:
-    """Verify skill names cited as skills resolve to a real skill.
+    """Verify skill names cited as skills resolve to a real skill, agent or command.
 
-    The router (`using-agent-skills`) sent readers to five skills that have
-    never existed -- `test-driven-development`, `code-review-and-quality`,
-    `code-simplification`, `git-workflow-and-versioning` and
-    `api-and-interface-design` -- 104 references across four engines. Each
-    had a real counterpart under a different name (`testing-patterns`,
-    `code-review-expert`, `simplify-code`, `git-workflow-master`,
-    `api-patterns`), so the harness looked complete while its own index
-    pointed at nothing.
-
-    Invisible to check_doc_paths(): the names appear as bare words, not
-    paths, and every one reads like a plausible skill. Agents and commands
-    count as valid targets, since skills legitimately reference both.
-
-    Known limit: only the marked forms in _SKILL_REF_FORMS are checked, so
-    a bare mention in a heading ("### With test-driven-development") still
-    slips through. Widening it costs more in false positives than the
-    remaining coverage is worth.
+    Only explicitly marked forms in _SKILL_REF_FORMS are checked; bare mentions
+    are ignored to avoid false positives.
     """
     issues: list[str] = []
     real = {p.parent.name for p in (root / ".kilo" / "skill").glob("*/SKILL.md")}
@@ -1909,21 +1717,10 @@ _SYMLINK_PRUNE_DIRS = {
 
 
 def check_no_symlinks(root: Path = ROOT) -> list[str]:
-    """Report symlinks -- and entries resolving outside the repo -- in harness dirs.
+    """Report symlinks, or entries resolving outside the repo, in harness dirs.
 
-    Every other check in this file compares *content*, and content is what
-    the OS returns after following the path. A symlink placed inside .kilo/
-    or one of its mirrors therefore makes those comparisons pass by
-    construction, even when the mirror points outside the repository: the
-    parity check reads the same bytes on both sides because it is reading
-    the same file. Only the link itself can reveal that, so this check walks
-    the harness directories and reports two things -- an entry that IS a
-    symlink (with its target), and an entry whose resolution lands outside
-    `root`. The second covers Windows junctions, which redirect exactly like
-    a symlink but report is_symlink() as False.
-
-    Symlinked directories are reported and not descended into: their
-    contents belong to the target, which may not be in this repo at all.
+    Content checks read through symlinks/junctions; only checking the path itself
+    catches a mirror that points outside. Linked dirs are reported, not descended.
     """
     issues: list[str] = []
     resolved_root = root.resolve()
@@ -1987,10 +1784,7 @@ _HOOK_SCRIPT_TOKEN = re.compile(r"[A-Za-z0-9_./\\-]+\.(?:js|py)\b")
 def check_script_syntax(root: Path = ROOT) -> list[str]:
     """Parse every Python script under the gate directories; report failures.
 
-    An absent directory is fine -- a deployed target need not carry every
-    engine's hooks -- but a file that exists and cannot be read is an issue:
-    skipping it silently would report a clean tree while the script is
-    unusable.
+    Absent dirs are fine; unreadable files are reported, never silently skipped.
     """
     issues: list[str] = []
     for rel_dir in _SYNTAX_SCAN_DIRS:
@@ -2014,13 +1808,9 @@ def check_script_syntax(root: Path = ROOT) -> list[str]:
 
 
 def check_hook_references(root: Path = ROOT) -> list[str]:
-    """Check every hooks.json command names a script that exists, once each.
+    """Check every hooks.json command names an existing script, with unique ids.
 
-    A `hook` command pointing at a removed script only fails at runtime, in
-    the middle of a session -- the worst moment to discover it. Duplicate ids
-    are reported too: the profiles select hooks by id, so a duplicate makes
-    one entry unreachable without any error. An absent hooks.json is not an
-    issue; a malformed one is one issue, never a traceback.
+    Absent hooks.json is not an issue; malformed JSON is one issue, never a traceback.
     """
     path = root / ".kilo" / "hooks" / "hooks.json"
     try:

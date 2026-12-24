@@ -47,13 +47,10 @@ one records content from outside the repository as if it were generated.
 
 from __future__ import annotations
 
-import contextlib
-import hashlib
 import json
 import os
 import subprocess  # noqa: S404 - fixed git argv, no shell
 import sys
-import tempfile
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
@@ -63,9 +60,17 @@ for _entry in (str(TOOLS_DIR.parent), str(TOOLS_DIR)):
         sys.path.insert(0, _entry)
 
 try:
-    from tools import workspace_snapshot
+    from tools import _common
 except ImportError:
-    import workspace_snapshot
+    import _common  # noqa: F401
+
+
+def _load_sibling(module_name: str):
+    """Import a sibling tool module (tools/ may not be on sys.path)."""
+    return _common.load_sibling(module_name, TOOLS_DIR)
+
+
+workspace_snapshot = _load_sibling("workspace_snapshot")
 
 MANIFEST_PATH = Path(".kilo/mirror-manifest.json")
 
@@ -134,7 +139,7 @@ DAMAGE_PREFIXES: tuple[str, ...] = (
 
 def _digest(path: Path) -> str:
     """Return the sha256 hex digest of a file's bytes."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return _common.sha256_file(path)
 
 
 def _rel(root: Path, path: Path) -> str:
@@ -341,14 +346,8 @@ def manifest_state(root: Path) -> str:
 def _git_quiet(root: Path, *args: str) -> bool:
     """True when `git <args>` exits 0; False on any failure, never raises."""
     try:
-        completed = subprocess.run(  # noqa: S603 - fixed git argv, no shell
-            ["git", *args],  # noqa: S607 - "git" from PATH is intended
-            cwd=root,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except (OSError, ValueError):
+        completed = _common.git_run(root, *args)
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
     return completed.returncode == 0
 
@@ -395,35 +394,15 @@ def write(
         )
         + "\n"
     )
-    tmp: Path | None = None
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
         # newline="\n": .gitattributes requires eol=lf, and the default Windows
         # translation would write CRLF and leave the manifest dirty.
-        with tempfile.NamedTemporaryFile(
-            "w",
-            encoding="utf-8",
-            newline="\n",
-            dir=target.parent,
-            prefix=".mirror-manifest-",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-            tmp = Path(handle.name)
-        os.replace(tmp, target)
-        tmp = None
+        _common.write_text_atomically(target, payload, os_module=os)
         return 0
     except OSError as exc:
         reason = exc.strerror or str(exc)
         print(f"[WARN] could not write {target}: {reason}", file=sys.stderr)
         return 1
-    finally:
-        if tmp is not None:
-            with contextlib.suppress(OSError):
-                tmp.unlink(missing_ok=True)
 
 
 def _damage(lines: list[str]) -> list[str]:

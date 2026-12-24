@@ -7,14 +7,16 @@ post-run scope report compare the same files and ignore the same generated noise
 
 from __future__ import annotations
 
-import contextlib
-import hashlib
 import json
 import os
 import posixpath
 import sys
-import tempfile
 from pathlib import Path
+
+try:
+    from tools import _common
+except ImportError:
+    import _common  # noqa: F401
 
 SNAPSHOT_IGNORED_DIRS = frozenset(
     {
@@ -154,24 +156,11 @@ def load_stat_cache(root: Path) -> dict[str, tuple[int, int, str]]:
 def save_stat_cache(root: Path, cache: dict[str, tuple[int, int, str]]) -> None:
     """Write the stat cache atomically; an unwritable cache path is not an error."""
     path = stat_cache_path(root)
-    payload = {key: [val[0], val[1], val[2]] for key, val in cache.items()}
+    payload = json.dumps({key: [val[0], val[1], val[2]] for key, val in cache.items()})
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=".stat-cache.", suffix=".tmp", dir=str(path.parent)
-        )
+        _common.write_text_atomically(path, payload, os_module=os)
     except OSError:
         return
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except OSError:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
 
 
 def snapshot_workspace(root: Path) -> dict[str, str]:
@@ -214,7 +203,7 @@ def snapshot_workspace(root: Path) -> dict[str, str]:
                 ):
                     digest = cached[2]
                 else:
-                    digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+                    digest = _common.sha256_file(file_path)
             except OSError:
                 continue
             snapshot[key] = digest

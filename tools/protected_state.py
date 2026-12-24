@@ -10,7 +10,6 @@ moving fence rules, or hiding changes in ignored build directories.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import stat
@@ -24,9 +23,17 @@ for _entry in (str(ROOT), str(TOOLS)):
         sys.path.insert(0, _entry)
 
 try:
-    from tools import workspace_snapshot
+    from tools import _common
 except ImportError:
-    import workspace_snapshot  # noqa: F401
+    import _common  # noqa: F401
+
+
+def _load_sibling(module_name: str):
+    """Import a sibling tool module (tools/ may not be on sys.path)."""
+    return _common.load_sibling(module_name, TOOLS)
+
+
+workspace_snapshot = _load_sibling("workspace_snapshot")
 
 # `.solocode/task-receipts` is the one protected directory where an addition is
 # allowed, and only when a caller passes it to `new_violations` via
@@ -75,11 +82,7 @@ HOME_PROTECTED_PATHS = (
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return _common.sha256_file(path)
 
 
 def _entry(path: Path) -> str:

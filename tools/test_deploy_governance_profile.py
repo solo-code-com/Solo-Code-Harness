@@ -27,6 +27,7 @@ WHITELIST = (
     ".github/scripts/security_scan.py",
     ".pre-commit-config.yaml",
     "tools/__init__.py",
+    "tools/_common.py",
     "tools/config/historical-docs.txt",
     "tools/config/review-policy.json",
     "tools/control_paths.py",

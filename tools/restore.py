@@ -32,9 +32,17 @@ for _entry in (str(ROOT), str(TOOLS)):
         sys.path.insert(0, _entry)
 
 try:
-    from tools import workspace_snapshot
+    from tools import _common
 except ImportError:
-    import workspace_snapshot  # noqa: F401
+    import _common  # noqa: F401
+
+
+def _load_sibling(module_name: str):
+    """Import a sibling tool module (tools/ may not be on sys.path)."""
+    return _common.load_sibling(module_name, TOOLS)
+
+
+workspace_snapshot = _load_sibling("workspace_snapshot")
 
 
 class RestoreError(RuntimeError):
@@ -128,11 +136,7 @@ class CountsDict(dict):
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return _common.sha256_file(path)
 
 
 def new_run_id(now: datetime.datetime | None = None) -> str:
@@ -362,8 +366,7 @@ def capture(
 
     store.mkdir(parents=True, exist_ok=True)
     manifest_file = store / "manifest.json"
-    with manifest_file.open("w", encoding="utf-8") as handle:
-        json.dump(manifest_data, handle, indent=2)
+    _common.write_text_atomically(manifest_file, json.dumps(manifest_data, indent=2))
 
     # Only now, with the new manifest on disk: it is the newest snapshot, so an
     # oldest-first prune cannot pick it by accident.

@@ -48,12 +48,16 @@ Headless note (all found on a real run):
 from __future__ import annotations
 
 import argparse
-import contextlib
 import os
 import shutil
 import subprocess  # noqa: S404 — runs this checkout's own pinned launcher
 import sys
 from pathlib import Path
+
+try:
+    from tools import _delegate_core as _core
+except ImportError:  # pragma: no cover - script-dir import path
+    import _delegate_core as _core
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -70,16 +74,12 @@ PASSTHROUGH_ENVS = ("DEEPSEEK_BASE_URL",)
 
 
 def _stderr(message: str) -> None:
-    print(f"[dsh_delegate] {message}", file=sys.stderr)
+    _core.prefixed_stderr("dsh_delegate", message)
 
 
 def _load_sibling(module_name: str):
     """Import a sibling tool (tools/ may not be on sys.path)."""
-    if str(TOOLS_DIR) not in sys.path:
-        sys.path.insert(0, str(TOOLS_DIR))
-    import importlib
-
-    return importlib.import_module(module_name)
+    return _core.import_sibling(module_name, TOOLS_DIR)
 
 
 def _load_registry():
@@ -97,12 +97,7 @@ def _make_streams_encoding_safe() -> None:
     (cp1252) raised UnicodeEncodeError mid-report on a real run. Reconfigure both
     streams to UTF-8 with replacement, exactly as opencode_delegate does.
     """
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is None:
-            continue
-        with contextlib.suppress(ValueError, OSError):
-            reconfigure(encoding="utf-8", errors="replace")
+    _core.make_streams_encoding_safe()
 
 
 def load_env_file(path: Path) -> dict[str, str]:
@@ -185,16 +180,12 @@ def run_dsh(
     # reachable from `session_control`.
     run_id = registry.record_start("dsh", pid=proc.pid, argv=command, log_path=dsh_dir)
 
-    timed_out = False
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _load_control().kill_tree(proc.pid)
-        stdout, stderr = proc.communicate()
-
-    registry.record_finish(
-        run_id, proc.returncode, state="timeout" if timed_out else "exited"
+    stdout, stderr, timed_out, _error = _core.collect_registered_output(
+        proc,
+        run_id,
+        registry=registry,
+        load_control=_load_control,
+        timeout_s=timeout_s,
     )
     if timed_out:
         return 124, stdout or "", f"Timeout after {timeout_s}s"

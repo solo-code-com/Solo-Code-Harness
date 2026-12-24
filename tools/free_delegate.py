@@ -41,6 +41,11 @@ import sys
 import time
 from pathlib import Path
 
+try:
+    from tools import _delegate_core as _core
+except ImportError:  # pragma: no cover - script-dir import path
+    import _delegate_core as _core
+
 ROOT = Path(__file__).resolve().parent.parent
 
 # ── Control path enforcement ────────────────────────────────────────────────────
@@ -52,30 +57,14 @@ def _git_porcelain(directory: Path) -> str:
     Empty is silent on purpose: a directory without git metadata cannot be
     judged this way, and a false failure would teach callers to bypass the gate.
     """
-    try:
-        proc = subprocess.run(  # noqa: S603 -- fixed argv, no shell
-            ["git", "-C", str(directory), "status", "--porcelain"],  # noqa: S607
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    if proc.returncode != 0:
-        return ""
-    return proc.stdout
+    return _core.git_porcelain(directory)
 
 
 def _control_violations(directory: Path, porcelain: str | None = None) -> list[str]:
     """Control paths changed in the directory."""
-    try:
-        import control_paths
-    except ImportError:  # pragma: no cover - script-dir import path
-        from tools import control_paths  # type: ignore[no-redef]
     if porcelain is None:
         porcelain = _git_porcelain(directory)
-    return control_paths.violations(porcelain)
+    return _core.load_control_paths().violations(porcelain)
 
 
 def _new_control_violations(
@@ -84,13 +73,10 @@ def _new_control_violations(
     before_digests: dict[str, str | None] | None = None,
 ) -> list[str]:
     """Control paths this run introduced, ignoring pre-existing dirt."""
-    try:
-        import control_paths
-    except ImportError:  # pragma: no cover - script-dir import path
-        from tools import control_paths  # type: ignore[no-redef]
     porcelain = _git_porcelain(directory)
     digest_root = _load_sibling("worktree").repo_root(directory)
-    return control_paths.new_violations(
+    return _core.new_control_violations(
+        _core.load_control_paths(),
         before,
         porcelain,
         before_digests=before_digests,
@@ -158,8 +144,7 @@ def resolve_binary(platform: str, explicit: str | None = None) -> list[str] | No
 
 
 def _stderr(message: str) -> None:
-    sys.stderr.write(message + "\n")
-    sys.stderr.flush()
+    _core.newline_stderr(message)
 
 
 EVIDENCE_MAX_LINES = 40
@@ -318,10 +303,7 @@ def parse_codex_output(raw: str) -> str:
 
 
 def _load_sibling(module_name: str):
-    tools_dir = str(Path(__file__).resolve().parent)
-    if tools_dir not in sys.path:
-        sys.path.insert(0, tools_dir)
-    return __import__(module_name)
+    return _core.dunder_import_sibling(module_name, Path(__file__).resolve().parent)
 
 
 def tier_guard(directory: str | Path, *, allow_client_data: bool = False) -> str | None:
@@ -363,25 +345,14 @@ def snapshot_root():
     The snapshot covers ROOT rather than --directory on purpose: a fence that
     only watches the allowed directory can never see the write it must catch.
     """
-    try:
-        if not ROOT.is_dir():
-            return None
-        return _load_sibling("workspace_snapshot").snapshot_workspace(ROOT)
-    except OSError:
-        return None
+    return _core.snapshot_tree(ROOT, load_sibling=_load_sibling)
 
 
 def scope_violations(before, after, allowed: Path) -> list[str] | None:
     """Changed repo paths outside `allowed`, or None when a snapshot is missing."""
-    if before is None or after is None:
-        return None
-    module = _load_sibling("workspace_snapshot")
-    changed = module.changed_workspace_paths(before, after)
-    try:
-        prefix = allowed.resolve().relative_to(ROOT).as_posix()
-    except ValueError:
-        prefix = ""  # the target is outside the repo, so nothing changed is inside
-    return module.paths_outside_directory(changed, prefix)
+    return _core.scope_violations(
+        before, after, allowed, root=ROOT, load_sibling=_load_sibling
+    )
 
 
 LOCK_EXIT_CODE = 5
@@ -389,10 +360,7 @@ LOCK_EXIT_CODE = 5
 
 def _lock_key(directory: Path) -> str:
     """The directory as the lock table keys it: repo-relative, "." at the root."""
-    try:
-        return directory.relative_to(ROOT).as_posix() or "."
-    except ValueError:
-        return str(directory)
+    return _core.lock_key(directory, ROOT)
 
 
 def acquire_lock(
@@ -406,89 +374,59 @@ def acquire_lock(
     unserialised. Without a session_id, two runs of the SAME arm match each other
     as the same holder and the second silently overwrites the first lock.
     """
-    try:
-        module = _load_sibling("shared_state")
-    except ImportError:
-        return True
-    try:
-        with module.SharedState() as state:
-            return bool(
-                state.acquire_directory_lock(
-                    _lock_key(directory),
-                    engine=f"free-{platform}",
-                    model=model,
-                    session_id=session_id,
-                    reason="FreeModel headless write delegation",
-                )
-            )
-    except Exception as exc:  # noqa: BLE001 - a broken lock service must deny
-        _stderr(
-            "free_delegate: lock service failed "
-            f"({type(exc).__name__}); refusing to write without a lock"
-        )
-        return False
+    return _core.acquire_lock_guarded(
+        load_shared_state=lambda: _load_sibling("shared_state"),
+        key=_lock_key(directory),
+        engine=f"free-{platform}",
+        model=model,
+        session_id=session_id,
+        reason="FreeModel headless write delegation",
+        emit=_stderr,
+        label="free_delegate",
+        missing_module_allows=True,
+    )
 
 
 def acquire_admission() -> int | None:
     """Reserve a concurrent-run slot on the FreeModel quota lane."""
-    try:
-        module = _load_sibling("shared_state")
-        with module.SharedState() as state:
-            return state.acquire_admission(lane="freemodel")
-    except Exception as exc:  # noqa: BLE001 - a broken gate must deny a write
-        _stderr(
-            "free_delegate: admission service failed "
-            f"({type(exc).__name__}); refusing to start"
-        )
-        return None
+    return _core.acquire_admission_lease(
+        lambda: _load_sibling("shared_state").SharedState(),
+        lane="freemodel",
+        emit=_stderr,
+        label="free_delegate",
+    )
 
 
 def release_admission(lease_id: int) -> None:
     """Release the FreeModel slot without masking the worker's exit code."""
-    try:
-        module = _load_sibling("shared_state")
-        with module.SharedState() as state:
-            state.release_admission(lease_id, lane="freemodel")
-    except Exception as exc:  # noqa: BLE001 - must never mask the run result
-        _stderr(
-            f"free_delegate: could not release the admission lease ({type(exc).__name__})"
-        )
+    _core.release_admission_lease(
+        lambda: _load_sibling("shared_state").SharedState(),
+        lease_id,
+        lane="freemodel",
+        emit=_stderr,
+        label="free_delegate",
+    )
 
 
 def release_lock(directory: Path, platform: str, session_id: str = "") -> None:
     """Release the directory lock; a failure here must never mask the run result."""
-    try:
-        module = _load_sibling("shared_state")
-        with module.SharedState() as state:
-            state.release_directory_lock(
-                _lock_key(directory), engine=f"free-{platform}", session_id=session_id
-            )
-    except Exception as exc:  # noqa: BLE001 - must never mask the run result
-        # A stuck lock is worth reporting; raising here would replace the worker's
-        # exit code with a lock error, which is the worse failure.
-        _stderr(
-            f"free_delegate: could not release the directory lock ({type(exc).__name__})"
-        )
+    _core.release_lock_guarded(
+        load_shared_state=lambda: _load_sibling("shared_state"),
+        key=_lock_key(directory),
+        engine=f"free-{platform}",
+        session_id=session_id,
+        emit=_stderr,
+        label="free_delegate",
+    )
 
 
 def capture(directory: Path) -> str | None:
     """Copy the directory into the restore store so --restore-on-failure can undo."""
-    try:
-        module = _load_sibling("restore")
-        snap = module.capture(ROOT, directory)
-        return getattr(snap, "run_id", None)
-    except Exception:  # noqa: BLE001 - a missing snapshot must not block the run
-        return None
+    return _core.capture_run_id(_load_sibling, ROOT, directory)
 
 
 def restore(directory: Path, run_id: str) -> bool:
-    try:
-        module = _load_sibling("restore")
-        snap = module.load(ROOT, run_id)
-        module.apply(ROOT, snap)
-        return True
-    except Exception:  # noqa: BLE001
-        return False
+    return _core.restore_run_id(_load_sibling, ROOT, run_id)
 
 
 def run_argv(
@@ -547,32 +485,26 @@ def log_session(
     """
     if exit_code == 0 and not changed:
         return
-    try:
-        module = _load_sibling("shared_state")
-        with module.SharedState() as state:
-            state.add_session_entry(
-                engine=f"free-{platform}",
-                model=model,
-                session_id=session_id,
-                summary=(
-                    f"{platform} {model} exit={exit_code} in {elapsed}s"
-                    + (f"; changed {len(changed)} file(s)" if changed else "")
-                    + (f"; {scope_note}" if scope_note else "")
-                )[:500],
-                files_changed=changed[:50],
-                verification={"scope_clean": exit_code == 0},
-            )
-    except Exception as exc:  # noqa: BLE001 - the log must never fail a run
-        _stderr(f"free_delegate: session log skipped ({type(exc).__name__})")
+    summary = (
+        f"{platform} {model} exit={exit_code} in {elapsed}s"
+        + (f"; changed {len(changed)} file(s)" if changed else "")
+        + (f"; {scope_note}" if scope_note else "")
+    )
+    _core.add_session_entry(
+        load_shared_state=lambda: _load_sibling("shared_state"),
+        engine=f"free-{platform}",
+        model=model,
+        session_id=session_id,
+        summary=summary,
+        files_changed=changed,
+        scope_clean=exit_code == 0,
+        emit=_stderr,
+        label="free_delegate",
+    )
 
 
 def log_run(entry: dict) -> None:
-    try:
-        LOG.parent.mkdir(parents=True, exist_ok=True)
-        with LOG.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry) + "\n")
-    except OSError:
-        pass
+    _core.append_jsonl_row(LOG, entry)
 
 
 def delegate(args: argparse.Namespace) -> int:
@@ -600,9 +532,7 @@ def delegate(args: argparse.Namespace) -> int:
     before_porcelain = ""
     before_control_digests: dict[str, str | None] | None = None
     protected_state = _load_sibling("protected_state")
-    before_protected_state = None
-    with contextlib.suppress(Exception):
-        before_protected_state = protected_state.fingerprint(ROOT)
+    before_protected_state = _core.safe_state(protected_state, "fingerprint", ROOT)
     if not args.allow_control_paths:
         before_porcelain = _git_porcelain(Path(args.directory))
         _dirty = _control_violations(Path(args.directory), porcelain=before_porcelain)
@@ -639,14 +569,14 @@ def delegate(args: argparse.Namespace) -> int:
     if not prompt.strip():
         _stderr("free_delegate: empty prompt")
         return 2
-    if args.handoff is not None:
-        prefix = _load_sibling("context_pack").handoff_prefix(
-            args.handoff or None, root=ROOT
-        )
-        if prefix:
-            prompt = prefix + prompt
-        else:
-            _stderr("[handoff] no fresh checkpoint; using the prompt as given")
+    prompt = _core.prepend_handoff(
+        prompt,
+        args.handoff,
+        load_prefix=lambda path: _load_sibling("context_pack").handoff_prefix(
+            path, root=ROOT
+        ),
+        emit=_stderr,
+    )
 
     child_env = dict(os.environ)
     anthropic = env.get("FREEMODE_BASE_URL_Anthropic", "https://cc.freemodel.dev")
@@ -874,27 +804,14 @@ def delegate(args: argparse.Namespace) -> int:
             control = _new_control_violations(
                 directory, before_porcelain, before_control_digests
             )
-            if control:
-                _stderr(
-                    "[control-path] worker changed harness control paths: "
-                    + ", ".join(control)
-                )
-                return 3
-            if before_protected_state is None:
-                _stderr(
-                    "[control-path] could not fingerprint protected state before the run"
-                )
-                return 3
-            protected_violations = protected_state.new_violations(
-                before_protected_state,
-                protected_state.fingerprint(ROOT),
+            code = _core.control_path_violation(control, emit=_stderr)
+            if code:
+                return code
+            state_code = _core.protected_state_violation(
+                protected_state, ROOT, before_protected_state, emit=_stderr
             )
-            if protected_violations:
-                _stderr(
-                    "[control-path] worker changed protected state: "
-                    + ", ".join(protected_violations)
-                )
-                return 3
+            if state_code:
+                return state_code
         if rc == 0 and write and before is not None and after is not None:
             changed = _load_sibling("workspace_snapshot").changed_workspace_paths(
                 before, after
@@ -997,11 +914,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is not None:
-            with contextlib.suppress(ValueError, OSError):
-                reconfigure(encoding="utf-8", errors="replace")
+    _core.make_streams_encoding_safe()
     args = build_parser().parse_args(argv)
     return delegate(args)
 

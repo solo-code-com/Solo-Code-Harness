@@ -24,6 +24,7 @@ import json
 import os
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 # ─── Shared Block/Secret Rules ───────────────────────────────────────────────
@@ -541,6 +542,45 @@ def normalize_command(command: str, *, already_unwrapped: bool = False) -> str:
     return cmd
 
 
+def _scan_quoted_spans(text: str, replacer: Callable[[str, bool], str]) -> str:
+    """Scan escape-aware quoted spans, calling `replacer(span, closed)`.
+
+    A quote behind an odd backslash run is content, not the span's end, when the
+    quote that really closes the span follows it (`\\""`). An unterminated span
+    is passed to `replacer` as the rest of the text with `closed=False`.
+    """
+    out: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char not in "'\"":
+            out.append(char)
+            index += 1
+            continue
+        end = index + 1
+        while end < len(text):
+            if text[end] != char:
+                end += 1
+                continue
+            run = 0
+            cursor = end - 1
+            while cursor >= 0 and text[cursor] == "\\":
+                run += 1
+                cursor -= 1
+            if run % 2 == 0:
+                break
+            if end + 1 < len(text) and text[end + 1] == char:
+                end += 1
+                continue
+            break
+        if end >= len(text):
+            out.append(replacer(text[index:], False))
+            break
+        out.append(replacer(text[index : end + 1], True))
+        index = end + 1
+    return "".join(out)
+
+
 def mask_separator_quotes(command: str) -> str:
     """Blank quoted spans that contain a shell separator.
 
@@ -559,37 +599,13 @@ def mask_separator_quotes(command: str) -> str:
     its own quote is still the end, the reading the round-9 pin relies on to
     expose its wipe.
     """
-    out: list[str] = []
-    index = 0
-    while index < len(command):
-        char = command[index]
-        if char not in "'\"":
-            out.append(char)
-            index += 1
-            continue
-        end = index + 1
-        while end < len(command):
-            if command[end] != char:
-                end += 1
-                continue
-            run = 0
-            cursor = end - 1
-            while cursor >= 0 and command[cursor] == "\\":
-                run += 1
-                cursor -= 1
-            if run % 2 == 0:
-                break
-            if end + 1 < len(command) and command[end + 1] == char:
-                end += 1
-                continue
-            break
-        if end >= len(command):
-            out.append(command[index:])
-            break
-        span = command[index : end + 1]
-        out.append("''" if any(sep in span for sep in ";&|") else span)
-        index = end + 1
-    return "".join(out)
+
+    def replace(span: str, closed: bool) -> str:
+        if closed and any(sep in span for sep in ";&|"):
+            return "''"
+        return span
+
+    return _scan_quoted_spans(command, replace)
 
 
 def find_destructive(command: str, depth: int = 0) -> str | None:
@@ -633,36 +649,7 @@ def blank_quoted_spans(text: str) -> str:
     ``mask_separator_quotes`` (an escaped quote read as the span's end) would
     otherwise blank the wrong region here.
     """
-    out: list[str] = []
-    index = 0
-    while index < len(text):
-        char = text[index]
-        if char not in "'\"":
-            out.append(char)
-            index += 1
-            continue
-        end = index + 1
-        while end < len(text):
-            if text[end] != char:
-                end += 1
-                continue
-            run = 0
-            cursor = end - 1
-            while cursor >= 0 and text[cursor] == "\\":
-                run += 1
-                cursor -= 1
-            if run % 2 == 0:
-                break
-            if end + 1 < len(text) and text[end + 1] == char:
-                end += 1
-                continue
-            break
-        if end >= len(text):
-            out.append("''")
-            break
-        out.append("''")
-        index = end + 1
-    return "".join(out)
+    return _scan_quoted_spans(text, lambda _span, _closed: "''")
 
 
 def find_secret(text: str) -> str | None:
@@ -879,6 +866,18 @@ def executor_mode_exempt(file_path: str, root: Path | None = None) -> bool:
     )
 
 
+def _require_type(
+    value: object, expected_type: type, msg: str, executor_on: bool
+) -> bool:
+    """True when `value` matches; else deny when the gate is on, or return False."""
+    if isinstance(value, expected_type):
+        return True
+    if not executor_on:
+        return False
+    deny(msg)
+    return False
+
+
 def main() -> int:
     try:
         raw = sys.stdin.read()
@@ -895,27 +894,41 @@ def main() -> int:
     # Type-check the payload and every field before any string operation: a
     # malformed payload must deny, never raise. A client reads a crash as a
     # non-blocking error, so an exception here silently opens the gate.
-    if not isinstance(payload, dict):
-        if not executor_on:
-            return 0
-        deny("tool call payload is not a JSON object, so it cannot be inspected.")
+    if not _require_type(
+        payload,
+        dict,
+        "tool call payload is not a JSON object, so it cannot be inspected.",
+        executor_on,
+    ):
+        return 0
     tool = payload.get("tool_name", "")
-    if not isinstance(tool, str):
-        if not executor_on:
-            return 0
-        deny("tool call payload has no string tool_name, so it cannot be inspected.")
+    if not _require_type(
+        tool,
+        str,
+        "tool call payload has no string tool_name, so it cannot be inspected.",
+        executor_on,
+    ):
+        return 0
     tool_input = payload.get("tool_input", {})
     if tool_input is None:
         tool_input = {}
-    if not isinstance(tool_input, dict):
-        if not executor_on:
-            return 0
-        deny("tool call payload has no object tool_input, so it cannot be inspected.")
+    if not _require_type(
+        tool_input,
+        dict,
+        "tool call payload has no object tool_input, so it cannot be inspected.",
+        executor_on,
+    ):
+        return 0
 
     if tool == "Bash":
         command = tool_input.get("command", "") or ""
-        if not isinstance(command, str):
-            deny("Bash payload has no string command, so it cannot be inspected.")
+        if not _require_type(
+            command,
+            str,
+            "Bash payload has no string command, so it cannot be inspected.",
+            True,
+        ):
+            return 0
         hit = find_destructive(command)
         if hit:
             deny(
@@ -948,13 +961,14 @@ def main() -> int:
             file_path = tool_input.get("file_path")
         # The gate's own denial still comes last, so the more specific security
         # messages below win when both would fire.
-        if not isinstance(file_path, str) or not file_path:
-            if executor_on:
-                deny(
-                    "write tool payload has no string file_path, so the target "
-                    "cannot be inspected."
-                )
+        file_path_msg = (
+            "write tool payload has no string file_path, so the target "
+            "cannot be inspected."
+        )
+        if not _require_type(file_path, str, file_path_msg, executor_on):
             file_path = ""
+        elif not file_path and executor_on:
+            deny(file_path_msg)
         basename = os.path.basename(file_path)
         if basename in PROTECTED_FILES:
             deny(
@@ -968,39 +982,43 @@ def main() -> int:
             ("new_string", tool_input.get("new_string")),
             ("new_source", tool_input.get("new_source")),
         ):
-            if value is not None and not isinstance(value, str):
-                if not executor_on:
-                    return 0
-                deny(
-                    f"write tool payload field '{name}' is not a string, so it "
-                    f"cannot be inspected."
-                )
+            if value is not None and not _require_type(
+                value,
+                str,
+                f"write tool payload field '{name}' is not a string, so it "
+                f"cannot be inspected.",
+                executor_on,
+            ):
+                return 0
         fragments = tool_input.get("edits")
         if fragments is None:
             fragments = []
-        if not isinstance(fragments, list):
-            if not executor_on:
-                return 0
-            deny(
-                "write tool payload field 'edits' is not a list, so it cannot "
-                "be inspected."
-            )
+        if not _require_type(
+            fragments,
+            list,
+            "write tool payload field 'edits' is not a list, so it cannot "
+            "be inspected.",
+            executor_on,
+        ):
+            return 0
         for edit in fragments:
-            if not isinstance(edit, dict):
-                if not executor_on:
-                    return 0
-                deny(
-                    "write tool payload has an edit that is not an object, so it "
-                    "cannot be inspected."
-                )
+            if not _require_type(
+                edit,
+                dict,
+                "write tool payload has an edit that is not an object, so it "
+                "cannot be inspected.",
+                executor_on,
+            ):
+                return 0
             fragment = edit.get("new_string")
-            if fragment is not None and not isinstance(fragment, str):
-                if not executor_on:
-                    return 0
-                deny(
-                    "write tool payload has an edit whose new_string is not a "
-                    "string, so it cannot be inspected."
-                )
+            if fragment is not None and not _require_type(
+                fragment,
+                str,
+                "write tool payload has an edit whose new_string is not a "
+                "string, so it cannot be inspected.",
+                executor_on,
+            ):
+                return 0
         # The size cap outranks the content scans, exactly as in the Kilo hook:
         # a payload past the read cap cannot be inspected, so it is denied
         # before find_secret/check_skill_risk would read it. It still sits

@@ -2,47 +2,12 @@
 """
 Coverage Gate — per-file coverage ratchet
 ==========================================
-Tracks test coverage per file and prevents coverage from decreasing.
-Coverage can only stay the same or improve, never regress, except that a
-production file may lose up to COVERAGE_TOLERANCE (1.0 point) without failing,
-because files exercised through subprocesses are measured noisily; such drops
-are still reported as notes.
+Tracks per-file coverage per platform; coverage may not regress except a drop
+within COVERAGE_TOLERANCE (reported as a note). Test files are checked by
+collected-test counts instead of numeric comparison.
 
-Budget lives in `tools/config/coverage-budget.json` with format:
-{
-  "platforms": {
-    "win32": {
-      "path/to/file.py": 85.5,
-      "another/file.py": 100.0
-    }
-  },
-  "test_counts": {
-    "win32": {
-      "tools/test_x.py": 12
-    }
-  }
-}
-
-Each platform owns its section because coverage percentages are not comparable
-across platforms: `tools/test_win_sandbox.py` is 100% on Windows and 51.8% on
-Linux (its tests skip there), and `tools/session_registry.py` is 92.1% against
-83.5% because the Windows branch never runs on Linux. One shared floor therefore
-fails on every platform but the one it was measured on.
-
-Budget keys are POSIX-relative paths (`tools/garden.py`), never OS-native ones,
-so the same key is valid on Windows, macOS and Linux.
-
-Test files keep their entries but are never compared numerically, because their
-percentage measures how much of the test code this platform ran (a POSIX-only test
-skips on Windows), not how much production code the suite exercises. Their
-presence is still required: a budgeted test file missing from the run means its
-tests were deleted, renamed or failed to collect.
-
-`test_counts` closes the last gap in that rule. A test file whose test bodies were
-emptied still collects and still appears in the run, so its presence proves
-nothing, and its percentage is not compared. Each platform records how many tests
-every test file collected there; a file that collects fewer fails, and --capture
-emits those baselines as `TEST_COUNTS` chunks.
+Budget lives in `tools/config/coverage-budget.json`; platform sections are
+independent because coverage percentages are not comparable across platforms.
 
 Usage:
     python tools/coverage_gate.py             # enforce this platform's budget
@@ -77,37 +42,23 @@ LAST_TOTAL_COVERAGE: float | None = None
 _COLLECTED_COUNTS_CACHE: tuple[list[str] | None, dict[str, int]] | None = None
 COVERAGE_FILE = ROOT / ".coverage"
 
-# Live-API tests: coverage depends on whether the provider answered, so a drop here
-# says nothing about lost tests. Exempt from the ratchet, never written by --update.
-# The exemption covers a lower number only: the file must still appear in the run,
-# because an absent entry means its tests were deleted or failed to collect.
+# Live-API tests: coverage depends on provider answers, so a drop says nothing
+# about lost tests; exempt from the ratchet, never written by --update, still
+# required to run.
 RATCHET_EXEMPT = {"tools/test_e2e.py"}
 
-# Percentage points a production file may lose before the ratchet fails.
-# A file exercised through a subprocess is measured by the parent's import, not the
-# child's execution, so its number is noisy: measured on CI, `.github/scripts/
-# boundary_audit.py` recorded 65.1% on the linux baseline and 64.2% on the very next
-# enforcing run of the same commit, with no code change. Treating that swing as a
-# regression reddens a green tree at random; a drop within this many points is a
-# note instead, so it stays visible without failing the gate.
+# Percentage points a production file may lose before the ratchet fails. Files
+# exercised through a subprocess are measured noisily (same commit measured 65.1%
+# then 64.2% on CI), so a drop within tolerance is a note instead of a failure.
 COVERAGE_TOLERANCE = 1.0
 
-# Percentage below which a test file's coverage has collapsed rather than skipped.
-# A test file's percentage swings with platform skips, so it cannot use the 1.0
-# production tolerance; but a fall to ~0% is not a skip - it is a deleted test
-# body, which still collects the same number of tests and still appears in the
-# run. 20 points absorbs a real platform gap while still catching total loss.
+# A test file's percentage tracks platform skips, not test body content; a fall
+# below this floor catches emptied bodies that still collect the same count.
 TEST_FILE_COVERAGE_FLOOR = 20.0
 
 
 class TestRunFailed(RuntimeError):  # noqa: N818 — the name pins the reported failure type
-    """The suite ran but tests failed. Reported separately from a coverage problem.
-
-    A red suite still writes coverage.json, so the old code measured coverage over a
-    run that had already failed and reported `[OK] Coverage maintained`. Keeping this
-    a distinct type is what lets the CLI say "tests failed" instead of the generic
-    `[FAIL] coverage run: ...`, which sent the reader looking at the budget.
-    """
+    """The suite ran but tests failed; reported separately from a coverage problem."""
 
     def __init__(self, summary: str, count: int):
         self.summary = summary
@@ -123,13 +74,8 @@ def is_test_file(path: str) -> bool:
 def load_budget(budget_file: Path = BUDGET_FILE) -> dict[str, dict[str, float]]:
     """Read the coverage budget as one section per platform.
 
-    Returns empty dict if file doesn't exist (first run).
-    Raises on malformed JSON.
-
-    A file still in the OLD shape - a single top-level `"files"` map - is read as
-    `{"win32": <those files>}` and not as a neutral budget. Those numbers were
-    measured on Windows, so an older checkout keeps working while a Linux run no
-    longer enforces Windows percentages it cannot match.
+    Returns {} when missing; an old flat `files` map is read as win32. Raises
+    ValueError on malformed JSON or invalid percentages.
     """
     if not budget_file.exists():
         # `return` here made load_budget() return None, and --report then did
@@ -173,10 +119,7 @@ def load_budget(budget_file: Path = BUDGET_FILE) -> dict[str, dict[str, float]]:
 def load_min_total(budget_file: Path = BUDGET_FILE) -> dict[str, float]:
     """Read the per-platform overall-coverage floor, or {} when none is set.
 
-    A missing key means no floor is enforced, so every existing budget keeps
-    working. A malformed floor fails loudly for the same reason a malformed
-    per-file budget does: a gate that silently drops its own threshold is worse
-    than one that never had it.
+    Malformed input raises ValueError so a broken gate never silently drops its floor.
     """
     if not budget_file.exists():
         return {}
@@ -200,15 +143,9 @@ def load_min_total(budget_file: Path = BUDGET_FILE) -> dict[str, float]:
 def load_test_counts(
     budget_file: Path = BUDGET_FILE,
 ) -> dict[str, dict[str, int]]:
-    """Read the collected-test baselines, one section per platform.
+    """Read collected-test baselines one section per platform, or {} if absent.
 
-    Returns empty dict when the file is absent or has no `test_counts` section,
-    which means no platform has a count baseline yet. Raises on malformed JSON or a
-    section that is not `{platform: {path: int}}`.
-
-    Kept separate from load_budget() so the coverage ratchet keeps reading exactly
-    the shape it was written against: `test_counts` is a sibling of `platforms`,
-    not a field inside it.
+    Sibling of `platforms`; raises ValueError on malformed shapes or counts.
     """
     if not budget_file.exists():
         return {}
@@ -244,15 +181,10 @@ def save_budget(
     platform: str | None = None,
     test_counts: dict[str, int] | None = None,
 ) -> None:
-    """Save one platform's coverage budget, leaving the other sections as they are.
+    """Save one platform's coverage budget, leaving other sections untouched.
 
-    Only `platform` (the running one by default) is replaced: a baseline measured
-    on another platform cannot be reproduced here, so rewriting it would lower or
-    raise a number this run has no evidence for.
-
-    `test_counts`, when given, replaces this platform's collected-test section the
-    same way. None preserves whatever the file already holds, so a caller that only
-    measured coverage cannot drop the counts.
+    `test_counts` when given replaces this platform's counts; None preserves them.
+    Refuses to overwrite a malformed budget; writes LF on every platform for git.
     """
     platform = platform or sys.platform
     budget_file.parent.mkdir(parents=True, exist_ok=True)
@@ -289,14 +221,7 @@ def save_budget(
 
 
 def _test_failure_detail(output: str) -> tuple[int, int, str]:
-    """Read pytest's summary out of its output: (failed, collected, first failure).
-
-    pytest prints `FAILED path::test - reason` lines and one summary line such as
-    `2 failed, 5 passed in 3.20s`. Both are taken from the last short-summary block,
-    because an earlier traceback can also contain the word FAILED. A run killed by a
-    timeout or a segfault prints neither, so the caller falls back to exit code 1 and
-    a generic reason - never to a silent pass.
-    """
+    """Extract (failed, collected, first failure) from pytest output; never silent pass."""
     failed = 0
     collected = 0
     reason = ""
@@ -316,12 +241,7 @@ def _test_failure_detail(output: str) -> tuple[int, int, str]:
 
 
 def _coverage_env() -> dict[str, str]:
-    """Environment for the main coverage run, enabling sysmon on Python 3.12+.
-
-    `COVERAGE_CORE=sysmon` selects coverage.py's lower-overhead core. It is passed
-    only to the main coverage subprocess, never to collect-only or other runs, and
-    an explicit COVERAGE_CORE in the environment always wins.
-    """
+    """Environment for the main coverage run; enables sysmon on Python 3.12+."""
     env = dict(os.environ)
     if sys.version_info >= (3, 12) and "COVERAGE_CORE" not in os.environ:
         env["COVERAGE_CORE"] = "sysmon"
@@ -341,17 +261,9 @@ def run_coverage(
 ) -> dict[str, float]:
     """Run pytest with coverage and return per-file coverage percentages.
 
-    Returns dict mapping file path to coverage percentage.
-
-    The whole-suite run stays the default, so every existing caller is unchanged.
-    A test subset must pass `cov_targets` as DOTTED module names: `--cov=tools/
-    garden.py` makes pytest-cov report "No data to report" and write no
-    coverage.json (measured), while `--cov=tools.garden` works.
-    The run also records per-file collected-test counts through the
-    HARNESS_TEST_COUNTS_OUT hook in tools/conftest.py, so collect_test_counts()
-    can reuse them instead of a second collect-only pytest process.
-    Also records the run's overall percentage in LAST_TOTAL_COVERAGE when
-    coverage.json carries a totals block.
+    Whole-suite by default; subsets pass DOTTED `cov_targets` because `--cov=path`
+    makes pytest-cov write no coverage.json. Records collected test counts through
+    `HARNESS_TEST_COUNTS_OUT` and stores overall coverage in LAST_TOTAL_COVERAGE.
     """
     global LAST_TOTAL_COVERAGE, _COLLECTED_COUNTS_CACHE
     LAST_TOTAL_COVERAGE = None
@@ -487,12 +399,7 @@ def run_coverage(
 
 
 def staged_change_set() -> list[str]:
-    """The staged paths, or [] outside a repository.
-
-    checklist.py invokes `coverage_gate.py --affected` with no arguments, so the
-    gate has to find the change set itself. `--cached` is what the receipt gate and
-    pre-commit both measure, so it is the same tree these results describe.
-    """
+    """Return staged paths, or [] outside a repository."""
     try:
         proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
             ["git", "diff", "--cached", "--name-only"],  # noqa: S607 - resolved via PATH
@@ -512,16 +419,10 @@ def staged_change_set() -> list[str]:
 
 
 def affected_coverage(changed: list[str]) -> int:
-    """Enforce the ratchet on the modules this change touched, in one pytest run.
+    """Ratchet only the budgeted modules touched by `changed`, in one pytest run.
 
-    Exit 0 when every touched budgeted module kept its baseline, 1 when one dropped
-    or could not be measured, 2 when the change set cannot be narrowed (the caller
-    should run the full gate). Only the touched modules are compared: the other
-    budgeted files did not run, and `check_ratchet` would report all 74 budgeted test
-    files as "did not run at all" - measured, 76 violations from a one-file run.
-
-    The subset is measured ONCE, with `--cov` already applied. Running a bare subset
-    and then re-running it under coverage would pay twice for the same tests.
+    Returns 0 maintained, 1 regression/unmeasurable, 2 cannot narrow (caller falls
+    back to the full ratchet). The subset runs once with `--cov` already applied.
     """
     sys.path.insert(0, str(ROOT / "tools"))
     import affected_tests  # sibling tool, imported where it is used
@@ -614,23 +515,11 @@ def affected_coverage(changed: list[str]) -> int:
 
 
 def collect_test_counts(test_paths: list[str] | None = None) -> dict[str, int]:
-    """Count how many tests each test file collects on this platform.
+    """Count tests each test file collects on this platform.
 
-    Reuses the counts recorded by the most recent successful `run_coverage()`
-    when that run covers the request: a whole-suite cache serves only a
-    whole-suite request, and a subset cache is filtered to the requested paths
-    only when the cached run selected those same paths. Otherwise this falls
-    back to `pytest --collect-only -q -p no:cacheprovider`.
-
-    The collect-only fallback prints one `path::test_name` line per collected
-    test, plus a trailing `N tests collected` summary that contains no `::` and
-    is ignored by construction. A run that fails prints one warning and returns
-    {} rather than reporting "no tests", so a collection error can never make
-    the count check look satisfied.
-
-    `test_paths` narrows the collection to those files; the caller passes the same
-    repo-relative paths the coverage run used. Existing callers pass nothing and keep
-    the whole-suite behaviour.
+    Reuses counts cached by a matching successful `run_coverage()`; otherwise runs
+    `pytest --collect-only -q -p no:cacheprovider`. A failed collection returns {}.
+    `test_paths` narrows to specific files; None keeps whole-suite behaviour.
     """
     if _COLLECTED_COUNTS_CACHE is not None:
         cached_selected, cached_counts = _COLLECTED_COUNTS_CACHE
@@ -690,25 +579,12 @@ def check_ratchet(
     notes: list[str] | None = None,
     test_files: set[str] | None = None,
 ) -> tuple[bool, list[str]]:
-    """Check if coverage decreased for any file on the current platform.
+    """Check per-file coverage on the current platform against its budget.
 
-    Only `platforms[sys.platform]` is compared: another platform's baselines were
-    measured where some of this run's tests skip, so comparing them would report
-    regressions that do not exist. A missing section passes here because main()
-    has already printed the documented [SKIP] line - a skip that is announced,
-    never inferred from an empty comparison.
-
-    A drop within COVERAGE_TOLERANCE is appended to `notes`, not `violations`:
-    subprocess-driven files are noisy, but the drop must stay visible.
-
-    Test files keep their own rule: they are never compared against the production
-    tolerance, because their percentage tracks platform skips. `test_files` names
-    the ones to floor-check (derived from the budget's `test_` basenames when None);
-    only a fall from above TEST_FILE_COVERAGE_FLOOR to below it fails, and only
-    when the file ran - an absent file is the clearer message above.
-
-    Returns:
-        (passed, violations) where violations lists files with decreased coverage
+    Only `platforms[sys.platform]` is compared. Drops within COVERAGE_TOLERANCE
+    are notes; test files are not compared numerically except a collapse below
+    TEST_FILE_COVERAGE_FLOOR. Missing test/exempt files still fail (deleted tests).
+    Returns (passed, violations).
     """
     if notes is None:
         notes = []
@@ -805,11 +681,9 @@ def check_floor(
     total: float | None,
     notes: list[str],
 ) -> tuple[bool, list[str]]:
-    """Compare the suite's overall percentage with the configured floor.
+    """Compare overall suite coverage with the configured floor.
 
-    No floor configured, or no total measured (a test double replaced
-    run_coverage), is announced in `notes` rather than read as a pass: a silent
-    pass would claim a guarantee the run did not check.
+    No floor, or no total measured, returns a note rather than a silent pass.
     """
     if floor is None:
         return True, []
@@ -829,20 +703,10 @@ def check_test_counts(
     collected: dict[str, int],
     notes: list[str] | None = None,
 ) -> tuple[bool, list[str]]:
-    """Check that no test file collects fewer tests than its recorded baseline.
+    """Check no test file collects fewer tests than its recorded baseline.
 
-    A test file whose bodies were deleted still collects and still appears in the
-    coverage run, so the coverage ratchet cannot see it: test files are excluded
-    from the numeric comparison, and presence alone is proven by the shell of the
-    file. The collected count can see it, per file and per platform - the same
-    scoping the coverage baselines use, because platform-only tests legitimately
-    collect on one platform and not another.
-
-    `recorded` is None when the platform has no `test_counts` section: that is a
-    note, not a failure, and coverage enforcement carries on.
-
-    Returns:
-        (passed, violations) where violations lists files that lost tests
+    `recorded` None means counts are not configured for this platform (a note, not
+    a failure). Returns (passed, violations) naming files that lost tests.
     """
     if notes is None:
         notes = []
@@ -872,15 +736,7 @@ def check_budget_paths(
     platforms: dict[str, dict[str, float]],
     root: Path = ROOT,
 ) -> tuple[bool, list[str]]:
-    """Verify every budgeted path in every platform section exists on disk.
-
-    A deleted file leaves a stale key that coverage comparison silently skips
-    when no measurement arrives for it. Checking every platform section before
-    running coverage catches residue from any platform immediately.
-
-    Returns:
-        (passed, violations) where violations lists missing budgeted paths.
-    """
+    """Verify every budgeted path in every platform section exists on disk."""
     violations: list[str] = []
     for platform in sorted(platforms):
         for path in sorted(platforms[platform]):
@@ -893,23 +749,13 @@ def check_budget_paths(
 
 
 BASELINE_CHUNK_SIZE = 3000
-"""Characters per emitted baseline chunk.
-
-GitHub truncates an annotation message at 4096 characters, and the Linux section
-has 121 entries, so the single captured line arrived cut in half and unusable.
-3000 leaves room for the `::notice::` prefix the workflow adds.
-"""
+"""Characters per emitted baseline chunk; GitHub truncates annotations at 4096."""
 
 
 def chunk_baseline(
     section: dict[str, float | int], chunk_size: int = BASELINE_CHUNK_SIZE
 ) -> list[str]:
-    """Split one platform's compact JSON section into annotation-safe chunks.
-
-    Chunks are plain slices of the compact JSON, so joining them in order gives
-    back the exact string `json.loads` accepts - no per-chunk JSON, which would
-    not concatenate into a document.
-    """
+    """Split compact JSON into annotation-safe slices that concatenate exactly."""
     payload = json.dumps(section, separators=(",", ":"), sort_keys=True)
     return [
         payload[offset : offset + chunk_size]
@@ -918,12 +764,7 @@ def chunk_baseline(
 
 
 def harness_tests_present(root: Path) -> bool:
-    """Does this checkout contain the harness's own tests?
-
-    A deployed target is a runtime copy: `deploy.py` excludes `tools/test_*.py` by policy, so the
-    budget's baselines cannot be reproduced there and every file reads 0%. That is a different kind
-    of checkout, not a regression.
-    """
+    """Does this checkout contain the harness's own tests (`tools/test_*.py`)?"""
     return any((root / "tools").glob("test_*.py"))
 
 
@@ -1122,12 +963,8 @@ def main() -> int:
 
 
 def _full_ratchet() -> int:
-    """Enforce every budgeted file, which means running the whole suite.
+    """Enforce every budgeted file; a deployed runtime copy with no tests skips."""
 
-    Measured on a real target: the gate failed with 40-odd files at 0% while the project was
-    perfectly fine, because a deployed copy ships no harness tests and the budget keeps the full
-    repo's baselines. Nothing to enforce is not the same as a regression.
-    """
     if not harness_tests_present(ROOT):
         print(
             "[SKIP] No tools/test_*.py in this checkout: a deployed runtime copy has no harness"

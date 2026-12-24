@@ -385,7 +385,7 @@ def test_checklist_runs_the_documented_gates() -> None:
     assert "Pytest" in source
     # The gate LABEL, not the phrase: the skip warning carries the same words, so a bare
     # `"Stdlib Only" in source` stays green when the label is renamed. Measured.
-    assert 'run_check(\n        "Stdlib Only",' in source
+    assert '_script_gate(\n        "Stdlib Only",' in source
 
     # Making the call is not enough: a result nobody appends is printed nowhere
     # and can never fail the summary. A bare count would break on every gate
