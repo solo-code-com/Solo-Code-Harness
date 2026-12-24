@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import time
+import zlib
 from pathlib import Path
 
 import pytest
@@ -318,6 +319,14 @@ def _make_blob(root: Path, content: bytes) -> Path:
     return path
 
 
+def _make_compressed_blob(root: Path, content: bytes) -> Path:
+    sha = hashlib.sha256(content).hexdigest()
+    path = root / retention.BLOBS_DIR / sha[:2] / f"{sha}.z"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(zlib.compress(content, 6))
+    return path
+
+
 def _manifest_data(root: Path, name: str, blob_sha: str) -> dict:
     return {
         "run_id": name,
@@ -417,3 +426,31 @@ def test_corrupt_manifest_prevents_blob_deletion(tmp_path: Path) -> None:
     result = retention.apply(tmp_path, forced, archive=False)
     assert orphan.is_file()
     assert result["blobs"] == []
+
+
+def test_orphan_compressed_blob_is_planned_and_collected(tmp_path: Path) -> None:
+    """An unreferenced .z blob is reported in the plan and deleted on apply."""
+    orphan = _make_compressed_blob(tmp_path, b"orphan compressed")
+
+    planned = retention.plan(tmp_path, keep_restore=5)
+    rel = orphan.relative_to(tmp_path).as_posix()
+    assert planned["blobs"] == [rel]
+    assert planned["counts"]["blobs"]["move"] == 1
+
+    result = retention.apply(tmp_path, planned, archive=False)
+    assert not orphan.exists()
+    assert result["blobs"] == [rel]
+    assert result["counts"]["blobs"] == 1
+
+
+def test_referenced_compressed_blob_is_kept(tmp_path: Path) -> None:
+    """A .z blob named by a snapshot manifest (bare sha) is not collected."""
+    blob = _make_compressed_blob(tmp_path, b"kept compressed")
+    sha = blob.name[:-2]
+    _make_referencing_snapshot(tmp_path, "r1", sha)
+
+    planned = retention.plan(tmp_path, keep_restore=5)
+    assert planned["blobs"] == []
+
+    retention.apply(tmp_path, planned, archive=False)
+    assert blob.is_file()

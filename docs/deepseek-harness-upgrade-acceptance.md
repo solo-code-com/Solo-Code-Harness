@@ -2,8 +2,8 @@
 
 > **Người thực hiện:** Kilo (model `deepseek/deepseek-v4.1-flash`).
 > **Ngày:** 2026-09-26.
-> **Kế hoạch nguồn:** [`deepseek-harness-upgrade-review-plan.md`](deepseek-harness-upgrade-review-plan.md), [`deepseek-harness-upgrade-review-followup.md`](deepseek-harness-upgrade-review-followup.md).
-> **Phản biện:** [`deepseek-harness-upgrade-review-response.md`](deepseek-harness-upgrade-review-response.md), [`deepseek-harness-upgrade-review-response-round2.md`](deepseek-harness-upgrade-review-response-round2.md).
+> **Kế hoạch nguồn:** plan + followup lưu verbatim trong [`archive-harness-upgrade-review-and-audit-reports-2026.md`](archive-harness-upgrade-review-and-audit-reports-2026.md).
+> **Phản biện:** hai vòng response lưu verbatim trong [`archive-harness-upgrade-review-and-audit-reports-2026.md`](archive-harness-upgrade-review-and-audit-reports-2026.md).
 > **Phạm vi:** Sáu bước đã chốt (Bước 0–6). Không xoá DB/lock; mọi lệnh destructive đều không dùng.
 
 ---

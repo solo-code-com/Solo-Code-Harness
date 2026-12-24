@@ -22,6 +22,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -59,20 +60,48 @@ DEFAULT_MAX_BYTES = 100 * 1024 * 1024
 # for an operator who wants a longer history.
 MAX_RESTORE_SNAPSHOTS = 10
 _RUN_ID_PATTERN = re.compile(r"^restore-\d{8}-\d{6}-[0-9a-f]{6}$")
+_SHA256_NAME_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+_BLOB_SHARD_HEX = "0123456789abcdef"
 
 
 def _blob_path(root: Path, digest: str) -> Path:
-    """Location of the content-addressed blob for a sha256 hex digest."""
+    """Location of the legacy raw blob for a sha256 hex digest."""
     return root / BLOBS_DIR / digest[:2] / digest
+
+
+def _compressed_blob_path(root: Path, digest: str) -> Path:
+    """Location of the zlib-compressed blob for a sha256 hex digest."""
+    return root / BLOBS_DIR / digest[:2] / f"{digest}.z"
+
+
+def _existing_blob(root: Path, digest: str) -> tuple[Path, bool] | None:
+    """Return (path, is_compressed) for a stored blob, preferring the .z form."""
+    compressed = _compressed_blob_path(root, digest)
+    if compressed.is_file():
+        return compressed, True
+    raw = _blob_path(root, digest)
+    if raw.is_file():
+        return raw, False
+    return None
+
+
+def _write_decompressed_blob(source: Path, target: Path) -> None:
+    """Stream a zlib-compressed blob into `target`."""
+    decompressor = zlib.decompressobj()
+    with source.open("rb") as src, target.open("wb") as out:
+        for chunk in iter(lambda: src.read(65536), b""):
+            out.write(decompressor.decompress(chunk))
+        out.write(decompressor.flush())
 
 
 def _store_blob(root: Path, source: Path) -> str:
     """Stream `source` into the content-addressed store in one read pass.
 
-    The chunk written to the temp file is the same chunk hashed, so a large file
-    is read once instead of once for the copy and once for the hash. The blob is
-    published with an atomic replace only when it is absent; an existing blob is
-    left untouched and the temp file is removed.
+    Each chunk is hashed from the original bytes, then compressed at zlib level
+    6 into the temp file, so a large file is read once. The blob key is the
+    SHA-256 of the original uncompressed bytes and the blob is published as
+    `<sha>.z` with an atomic replace only when absent; an existing blob is left
+    untouched and the temp file is removed.
     """
     blobs_root = root / BLOBS_DIR
     blobs_root.mkdir(parents=True, exist_ok=True)
@@ -80,16 +109,18 @@ def _store_blob(root: Path, source: Path) -> str:
     fd, tmp_name = tempfile.mkstemp(prefix=".blob-", suffix=".tmp", dir=str(blobs_root))
     tmp_path = Path(tmp_name)
     try:
+        compressor = zlib.compressobj(6)
         with os.fdopen(fd, "wb") as out, source.open("rb") as src:
             for chunk in iter(lambda: src.read(65536), b""):
                 digest.update(chunk)
-                out.write(chunk)
+                out.write(compressor.compress(chunk))
+            out.write(compressor.flush())
             out.flush()
         sha = digest.hexdigest()
-        blob_path = _blob_path(root, sha)
-        if blob_path.is_file():
+        if _existing_blob(root, sha) is not None:
             tmp_path.unlink(missing_ok=True)
             return sha
+        blob_path = _compressed_blob_path(root, sha)
         blob_path.parent.mkdir(parents=True, exist_ok=True)
         os.replace(tmp_path, blob_path)
         return sha
@@ -137,6 +168,106 @@ class CountsDict(dict):
 
 def _sha256(path: Path) -> str:
     return _common.sha256_file(path)
+
+
+def compress_existing_blobs(root: Path) -> dict[str, object]:
+    """Rewrite legacy raw blobs as zlib-compressed `<sha>.z` files.
+
+    A raw blob is only removed after its compressed replacement is published.
+    A blob whose bytes do not hash to its name, or that already has a `.z`
+    sibling, is left untouched and reported.
+    """
+    root_path = root if isinstance(root, pathlib.Path) else Path(root)
+    blobs_root = root_path / BLOBS_DIR
+    result: dict[str, object] = {
+        "compressed": 0,
+        "skipped": 0,
+        "mismatched": 0,
+        "bytes_before": 0,
+        "bytes_after": 0,
+        "mismatched_paths": [],
+    }
+    if not blobs_root.is_dir() or blobs_root.is_symlink():
+        return result
+
+    compressed_count = 0
+    skipped_count = 0
+    mismatched_count = 0
+    bytes_before = 0
+    bytes_after = 0
+    mismatched_paths: list[str] = []
+
+    shards = sorted(blobs_root.iterdir())
+    for shard in shards:
+        if (
+            not shard.is_dir()
+            or shard.is_symlink()
+            or len(shard.name) != 2
+            or any(ch not in _BLOB_SHARD_HEX for ch in shard.name)
+        ):
+            continue
+        try:
+            raw_blobs = sorted(shard.iterdir())
+        except OSError:
+            continue
+        for raw_path in raw_blobs:
+            if raw_path.is_symlink() or not raw_path.is_file():
+                continue
+            name = raw_path.name
+            if not _SHA256_NAME_PATTERN.fullmatch(name) or name[:2] != shard.name:
+                continue
+            try:
+                raw_size = raw_path.stat().st_size
+            except OSError:
+                continue
+            bytes_before += raw_size
+            compressed_path = _compressed_blob_path(root_path, name)
+            if compressed_path.is_file():
+                skipped_count += 1
+                bytes_after += raw_size
+                continue
+            try:
+                data = raw_path.read_bytes()
+            except OSError:
+                skipped_count += 1
+                bytes_after += raw_size
+                continue
+            if hashlib.sha256(data).hexdigest() != name:
+                mismatched_count += 1
+                mismatched_paths.append(raw_path.relative_to(root_path).as_posix())
+                bytes_after += raw_size
+                continue
+            compressed = zlib.compress(data, 6)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".blob-", suffix=".tmp", dir=str(blobs_root)
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "wb") as out:
+                    out.write(compressed)
+                    out.flush()
+                if compressed_path.is_file():
+                    tmp_path.unlink(missing_ok=True)
+                    skipped_count += 1
+                    bytes_after += raw_size
+                    continue
+                compressed_path.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(tmp_path, compressed_path)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+                raise
+            raw_path.unlink()
+            compressed_count += 1
+            bytes_after += len(compressed)
+
+    result["compressed"] = compressed_count
+    result["skipped"] = skipped_count
+    result["mismatched"] = mismatched_count
+    result["bytes_before"] = bytes_before
+    result["bytes_after"] = bytes_after
+    result["mismatched_paths"] = mismatched_paths
+    return result
 
 
 def new_run_id(now: datetime.datetime | None = None) -> str:
@@ -314,7 +445,7 @@ def capture(
                     cached is not None
                     and cached[0] == st.st_mtime_ns
                     and cached[1] == file_size
-                    and _blob_path(abs_root, cached[2]).is_file()
+                    and _existing_blob(abs_root, cached[2]) is not None
                 ):
                     # The source stat is unchanged and the blob is already stored:
                     # no need to read the file again.
@@ -591,21 +722,27 @@ def apply(
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
         if entry.kind == "file":
-            if legacy_store:
+            compressed_blob = False
+            found = _existing_blob(abs_root, entry.value)
+            if found is None:
+                found = _existing_blob(snapshot.root.resolve(), entry.value)
+            if found is not None:
+                source, compressed_blob = found
+            elif legacy_store:
                 source = store_files / path_str
                 if not source.is_file():
                     raise FileNotFoundError(f"Restore store file missing: {source}")
             else:
-                source = _blob_path(abs_root, entry.value)
-                if not source.is_file():
-                    fallback = _blob_path(snapshot.root.resolve(), entry.value)
-                    if fallback.is_file():
-                        source = fallback
-                    else:
-                        raise FileNotFoundError(f"Restore blob missing: {source}")
+                raise FileNotFoundError(
+                    "Restore blob missing: "
+                    f"{_compressed_blob_path(abs_root, entry.value)}"
+                )
             if target.is_symlink() or target.is_file():
                 target.unlink(missing_ok=True)
-            shutil.copyfile(source, target)
+            if compressed_blob:
+                _write_decompressed_blob(source, target)
+            else:
+                shutil.copyfile(source, target)
             try:  # noqa: SIM105
                 os.chmod(target, int(entry.mode, 8))
             except OSError:
@@ -705,6 +842,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--keep", default=5, type=int, help="Number of snapshots to keep"
     )
 
+    p_compress = subparsers.add_parser(
+        "compress", help="Compress legacy raw blobs in place"
+    )
+    p_compress.add_argument(
+        "--root", default=Path("."), type=Path, help="Workspace root"
+    )
+
     return parser
 
 
@@ -755,6 +899,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Pruned {len(removed)} snapshots:")
         for r in removed:
             print(f"  {r}")
+        return 0
+    elif args.subcommand == "compress":
+        try:
+            result = compress_existing_blobs(args.root)
+        except OSError as exc:
+            print(f"compress failed: {exc}", file=sys.stderr)
+            return 1
+        print(
+            f"Compressed {result['compressed']} blobs, "
+            f"skipped {result['skipped']}, "
+            f"mismatched {result['mismatched']} "
+            f"({result['bytes_before']} -> {result['bytes_after']} bytes)"
+        )
+        for path in result["mismatched_paths"]:
+            print(f"  mismatched blob skipped: {path}")
         return 0
     return 1
 

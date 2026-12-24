@@ -9,6 +9,7 @@ import os
 import stat
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 
 import pytest
@@ -546,9 +547,10 @@ def test_capture_stores_content_in_a_deduped_blob_store(tmp_path: Path) -> None:
     blobs = _blob_files(root)
     assert len(blobs) == 1
     blob = blobs[0]
-    assert blob.name == hashlib.sha256(b"shared bytes").hexdigest()
-    assert blob.parent.name == blob.name[:2]
-    assert blob.read_bytes() == b"shared bytes"
+    sha = hashlib.sha256(b"shared bytes").hexdigest()
+    assert blob.name == f"{sha}.z"
+    assert blob.parent.name == sha[:2]
+    assert zlib.decompress(blob.read_bytes()) == b"shared bytes"
     assert len(snap.entries) == 2
 
     os.utime(blob, (1_000_000, 1_000_000))
@@ -638,3 +640,448 @@ def test_apply_raises_when_the_blob_is_missing(tmp_path: Path) -> None:
 
     with pytest.raises(FileNotFoundError):
         restore.apply(root, snap)
+
+
+def test_capture_cache_hit_accepts_compressed_and_raw_blobs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A cached unchanged file skips _store_blob for a .z blob and a raw blob."""
+    root = tmp_path
+    (root / "a.txt").write_bytes(b"cache hit bytes")
+    restore.capture(root, root, run_id="restore-20261124-100001-112231")
+
+    calls: list[Path] = []
+    original = restore._store_blob
+
+    def _tracked(root_path: Path, source: Path) -> str:
+        calls.append(source)
+        return original(root_path, source)
+
+    monkeypatch.setattr(restore, "_store_blob", _tracked)
+    restore.capture(root, root, run_id="restore-20261124-100002-112232")
+    assert calls == []
+
+    blob = _blob_files(root)[0]
+    assert blob.name.endswith(".z")
+    sha = blob.name[:-2]
+    raw = blob.with_name(sha)
+    blob.rename(raw)
+
+    restore.capture(root, root, run_id="restore-20261124-100003-112233")
+    assert calls == []
+    assert raw.is_file()
+    assert not blob.exists()
+
+
+def test_capture_stores_zlib_compressed_blob_keyed_by_original_sha(
+    tmp_path: Path,
+) -> None:
+    """A capture stores <sha>.z keyed by the SHA-256 of the original bytes."""
+    root = tmp_path
+    payload = b"zlib blob payload\n"
+    (root / "a.txt").write_bytes(payload)
+
+    snap = restore.capture(root, root)
+    entry = next(e for e in snap.entries if e.path == "a.txt")
+    sha = hashlib.sha256(payload).hexdigest()
+    assert entry.value == sha
+
+    blobs = _blob_files(root)
+    assert len(blobs) == 1
+    blob = blobs[0]
+    assert blob.name == f"{sha}.z"
+    assert blob.parent.name == sha[:2]
+    assert zlib.decompress(blob.read_bytes()) == payload
+
+
+def test_round_trip_apply_restores_identical_bytes_and_mode(tmp_path: Path) -> None:
+    """A compressed blob round-trips binary bytes and file mode exactly."""
+    root = tmp_path
+    target = root / "binary.dat"
+    payload = bytes(range(256)) + b"\r\n\x00tail"
+    target.write_bytes(payload)
+    original_mode = stat.S_IMODE(target.stat().st_mode)
+
+    snap = restore.capture(root, root)
+    target.write_bytes(b"corrupted")
+    counts = restore.apply(root, snap)
+
+    assert counts["restore"] == 1
+    assert target.read_bytes() == payload
+    assert stat.S_IMODE(target.stat().st_mode) == original_mode
+
+
+def test_compression_shrinks_a_compressible_payload(tmp_path: Path) -> None:
+    """The stored .z blob is smaller than highly repetitive source bytes."""
+    root = tmp_path
+    payload = b"repeat-me-" * 2000
+    (root / "repeat.txt").write_bytes(payload)
+
+    restore.capture(root, root)
+    blobs = _blob_files(root)
+    assert len(blobs) == 1
+    stored = blobs[0]
+    assert stored.name.endswith(".z")
+    assert stored.stat().st_size < len(payload)
+    assert zlib.decompress(stored.read_bytes()) == payload
+
+
+def test_snapshot_with_only_a_raw_blob_still_applies(tmp_path: Path) -> None:
+    """A legacy raw <sha> blob with no .z sibling is still restored."""
+    root = tmp_path
+    target = root / "raw.txt"
+    original = b"raw legacy blob bytes\n"
+    target.write_bytes(original)
+    mode = f"{stat.S_IMODE(target.stat().st_mode):o}"
+    run_id = "restore-20261124-100000-abcdef"
+    sha = hashlib.sha256(original).hexdigest()
+    blob = root / restore.RESTORE_DIR / "blobs" / sha[:2] / sha
+    blob.parent.mkdir(parents=True)
+    blob.write_bytes(original)
+    snapshot_dir = root / restore.RESTORE_DIR / run_id
+    snapshot_dir.mkdir(parents=True)
+    manifest = {
+        "run_id": run_id,
+        "root": str(root),
+        "directory": str(root),
+        "created": "2026-11-24T10:00:00+00:00",
+        "partial": False,
+        "stopped_at": None,
+        "entries": [
+            {
+                "path": "raw.txt",
+                "kind": "file",
+                "value": sha,
+                "size": len(original),
+                "mode": mode,
+            }
+        ],
+    }
+    (snapshot_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    target.write_bytes(b"tampered")
+    snap = restore.load(root, run_id)
+    counts = restore.apply(root, snap)
+
+    assert counts["restore"] == 1
+    assert target.read_bytes() == original
+
+
+def test_legacy_files_store_still_applies(tmp_path: Path) -> None:
+    """A legacy <run_id>/files/<path> snapshot with no blob still restores."""
+    root = tmp_path
+    nested = root / "nested"
+    nested.mkdir()
+    target = nested / "legacy.txt"
+    original = b"legacy files tree bytes\n"
+    target.write_bytes(original)
+    mode = f"{stat.S_IMODE(target.stat().st_mode):o}"
+    run_id = "restore-20261124-100001-abcdef"
+    legacy_dir = root / restore.RESTORE_DIR / run_id
+    store_file = legacy_dir / "files" / "nested" / "legacy.txt"
+    store_file.parent.mkdir(parents=True)
+    store_file.write_bytes(original)
+    manifest = {
+        "run_id": run_id,
+        "root": str(root),
+        "directory": str(root),
+        "created": "2026-11-24T10:00:00+00:00",
+        "partial": False,
+        "stopped_at": None,
+        "entries": [
+            {
+                "path": "nested/legacy.txt",
+                "kind": "file",
+                "value": hashlib.sha256(original).hexdigest(),
+                "size": len(original),
+                "mode": mode,
+            }
+        ],
+    }
+    (legacy_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    target.write_bytes(b"tampered")
+    snap = restore.load(root, run_id)
+    counts = restore.apply(root, snap)
+
+    assert counts["restore"] == 1
+    assert target.read_bytes() == original
+    assert f"{stat.S_IMODE(target.stat().st_mode):o}" == mode
+
+
+def test_compress_existing_blobs_rewrites_raw_as_z(tmp_path: Path) -> None:
+    """A raw blob becomes <sha>.z and the raw file is removed."""
+    root = tmp_path
+    payload = b"compressible raw blob bytes " * 200
+    sha = hashlib.sha256(payload).hexdigest()
+    raw = root / restore.RESTORE_DIR / "blobs" / sha[:2] / sha
+    raw.parent.mkdir(parents=True)
+    raw.write_bytes(payload)
+    compressed = raw.with_name(f"{sha}.z")
+
+    result = restore.compress_existing_blobs(root)
+
+    assert result["compressed"] == 1
+    assert result["skipped"] == 0
+    assert result["mismatched"] == 0
+    assert result["bytes_before"] == len(payload)
+    assert result["bytes_after"] == compressed.stat().st_size
+    assert result["bytes_after"] < result["bytes_before"]
+    assert not raw.exists()
+    assert compressed.is_file()
+    assert zlib.decompress(compressed.read_bytes()) == payload
+
+
+def test_compress_existing_blobs_reports_a_mismatched_blob(tmp_path: Path) -> None:
+    """Content that does not hash to its name is reported and left untouched."""
+    root = tmp_path
+    name = hashlib.sha256(b"expected bytes").hexdigest()
+    wrong = b"different bytes"
+    raw = root / restore.RESTORE_DIR / "blobs" / name[:2] / name
+    raw.parent.mkdir(parents=True)
+    raw.write_bytes(wrong)
+    compressed = raw.with_name(f"{name}.z")
+
+    result = restore.compress_existing_blobs(root)
+
+    assert result["compressed"] == 0
+    assert result["mismatched"] == 1
+    assert result["mismatched_paths"] == [raw.relative_to(root).as_posix()]
+    assert raw.read_bytes() == wrong
+    assert not compressed.exists()
+
+
+def test_compress_existing_blobs_skips_when_z_already_exists(tmp_path: Path) -> None:
+    """An existing .z blob is left untouched and the raw sibling is skipped."""
+    root = tmp_path
+    payload = b"already compressed bytes"
+    sha = hashlib.sha256(payload).hexdigest()
+    raw = root / restore.RESTORE_DIR / "blobs" / sha[:2] / sha
+    raw.parent.mkdir(parents=True)
+    raw.write_bytes(payload)
+    compressed = raw.with_name(f"{sha}.z")
+    compressed.write_bytes(zlib.compress(payload, 6))
+    existing = compressed.read_bytes()
+
+    result = restore.compress_existing_blobs(root)
+
+    assert result["compressed"] == 0
+    assert result["skipped"] == 1
+    assert result["mismatched"] == 0
+    assert raw.is_file()
+    assert compressed.read_bytes() == existing
+
+
+def test_cli_compress_runs_and_returns_zero(tmp_path: Path, capsys) -> None:
+    """The compress subcommand migrates raw blobs and returns 0."""
+    root = tmp_path
+    payload = b"cli compress payload " * 50
+    sha = hashlib.sha256(payload).hexdigest()
+    raw = root / restore.RESTORE_DIR / "blobs" / sha[:2] / sha
+    raw.parent.mkdir(parents=True)
+    raw.write_bytes(payload)
+
+    code = restore.main(["compress", "--root", str(root)])
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "Compressed 1" in out
+    assert not raw.exists()
+    assert (raw.parent / f"{sha}.z").is_file()
+
+
+def test_compress_existing_blobs_returns_zeros_without_blobs_dir(
+    tmp_path: Path,
+) -> None:
+    """A missing blobs directory is treated as an empty store."""
+    result = restore.compress_existing_blobs(tmp_path)
+
+    assert result["compressed"] == 0
+    assert result["skipped"] == 0
+    assert result["mismatched"] == 0
+    assert result["bytes_before"] == 0
+    assert result["bytes_after"] == 0
+    assert result["mismatched_paths"] == []
+
+
+def test_compress_existing_blobs_skips_non_shard_entries(tmp_path: Path) -> None:
+    """Files and non-two-hex directories at the blobs root are skipped."""
+    root = tmp_path
+    blobs_root = root / restore.BLOBS_DIR
+    blobs_root.mkdir(parents=True)
+    (blobs_root / "stray.txt").write_text("not a shard", encoding="utf-8")
+    (blobs_root / "abc").mkdir()
+    (blobs_root / "gg").mkdir()
+
+    result = restore.compress_existing_blobs(root)
+
+    assert result["compressed"] == 0
+    assert result["skipped"] == 0
+    assert result["mismatched"] == 0
+    assert (blobs_root / "stray.txt").is_file()
+
+
+def test_compress_existing_blobs_skips_a_shard_iterdir_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """An unreadable shard is skipped instead of aborting the migration."""
+    root = tmp_path
+    shard = root / restore.BLOBS_DIR / "aa"
+    shard.mkdir(parents=True)
+    real_iterdir = Path.iterdir
+
+    def flaky_iterdir(self: Path):
+        if self == shard:
+            raise OSError("locked shard")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", flaky_iterdir)
+
+    result = restore.compress_existing_blobs(root)
+
+    assert result["compressed"] == 0
+    assert result["skipped"] == 0
+    assert result["mismatched"] == 0
+
+
+def test_compress_existing_blobs_skips_non_file_raw_entries(
+    tmp_path: Path,
+) -> None:
+    """A directory inside a valid shard is not treated as a raw blob."""
+    root = tmp_path
+    shard = root / restore.BLOBS_DIR / "aa"
+    nested = shard / "nested"
+    nested.mkdir(parents=True)
+
+    result = restore.compress_existing_blobs(root)
+
+    assert result["compressed"] == 0
+    assert result["skipped"] == 0
+    assert result["mismatched"] == 0
+    assert nested.is_dir()
+
+
+def test_compress_existing_blobs_skips_raw_when_stat_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """An OSError reading the raw blob's stat skips it."""
+    root = tmp_path
+    payload = b"stat fails"
+    sha = hashlib.sha256(payload).hexdigest()
+    raw = root / restore.BLOBS_DIR / sha[:2] / sha
+    raw.parent.mkdir(parents=True)
+    raw.write_bytes(payload)
+
+    real_is_file = Path.is_file
+    real_stat = Path.stat
+
+    def file_check(self: Path) -> bool:
+        if self == raw:
+            return True
+        return real_is_file(self)
+
+    def failing_stat(self: Path, *, follow_symlinks: bool = True):
+        if self == raw and follow_symlinks:
+            raise OSError("stat failed")
+        return real_stat(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "is_file", file_check)
+    monkeypatch.setattr(Path, "stat", failing_stat)
+
+    result = restore.compress_existing_blobs(root)
+
+    assert result["compressed"] == 0
+    assert result["skipped"] == 0
+    assert result["bytes_before"] == 0
+    assert raw.lstat().st_size == len(payload)
+
+
+def test_compress_existing_blobs_skips_raw_when_read_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """An OSError reading the raw blob bytes counts it as skipped."""
+    root = tmp_path
+    payload = b"read fails"
+    sha = hashlib.sha256(payload).hexdigest()
+    raw = root / restore.BLOBS_DIR / sha[:2] / sha
+    raw.parent.mkdir(parents=True)
+    raw.write_bytes(payload)
+    real_read_bytes = Path.read_bytes
+
+    def failing_read_bytes(self: Path) -> bytes:
+        if self == raw:
+            raise OSError("read failed")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", failing_read_bytes)
+
+    result = restore.compress_existing_blobs(root)
+
+    assert result["compressed"] == 0
+    assert result["skipped"] == 1
+    assert result["bytes_before"] == len(payload)
+    assert result["bytes_after"] == len(payload)
+    assert raw.exists()
+    assert not (raw.parent / f"{sha}.z").exists()
+
+
+def test_compress_existing_blobs_skips_when_z_appears_after_temp_write(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A .z blob that appears before publish wins and the raw stays."""
+    root = tmp_path
+    payload = b"race with another compressor " * 20
+    sha = hashlib.sha256(payload).hexdigest()
+    blobs_root = root / restore.BLOBS_DIR
+    raw = blobs_root / sha[:2] / sha
+    raw.parent.mkdir(parents=True)
+    raw.write_bytes(payload)
+    compressed = raw.with_name(f"{sha}.z")
+
+    real_is_file = Path.is_file
+    calls = 0
+
+    def racing_is_file(self: Path) -> bool:
+        nonlocal calls
+        if self == compressed:
+            calls += 1
+            return calls > 1
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", racing_is_file)
+
+    result = restore.compress_existing_blobs(root)
+
+    assert calls == 2
+    assert result["compressed"] == 0
+    assert result["skipped"] == 1
+    assert result["bytes_after"] == len(payload)
+    assert raw.exists()
+    assert not compressed.exists()
+    assert not list(blobs_root.glob("*.tmp"))
+
+
+def test_compress_existing_blobs_cleans_temp_when_replace_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """An os.replace failure removes the temp file and re-raises."""
+    root = tmp_path
+    payload = b"replace fails"
+    sha = hashlib.sha256(payload).hexdigest()
+    blobs_root = root / restore.BLOBS_DIR
+    raw = blobs_root / sha[:2] / sha
+    raw.parent.mkdir(parents=True)
+    raw.write_bytes(payload)
+    compressed = raw.with_name(f"{sha}.z")
+
+    def failing_replace(src: object, dst: object) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(restore.os, "replace", failing_replace)
+
+    with pytest.raises(OSError):
+        restore.compress_existing_blobs(root)
+
+    assert raw.exists()
+    assert not compressed.exists()
+    assert not list(blobs_root.glob("*.tmp"))

@@ -545,6 +545,80 @@ def test_agents_skills_are_generated_for_any_harness(tmp_path, monkeypatch):
     assert (tmp_path / ".agents" / "skills" / "demo" / "SKILL.md").is_file()
 
 
+def _write_generator_tree(root: Path) -> None:
+    _write(root / ".kilo" / "instruction" / "rules-git.md", "RULES\n")
+    _write(root / ".kilo" / "agents" / "worker.md", "AGENT\n")
+    _write(
+        root / ".kilo" / "skill" / "demo" / "SKILL.md",
+        "---\nname: demo\n---\nbody\n",
+    )
+    _write(root / ".kilo" / "command" / "plan.md", "---\n---\nPlan\n")
+
+
+def test_default_engines_sync_all_three_mirrors(tmp_path, monkeypatch):
+    """No --engines flag keeps today's behaviour: every mirror tree is synced."""
+    _write_generator_tree(tmp_path)
+    monkeypatch.setattr(generate_harness, "ROOT_DIR", tmp_path)
+    monkeypatch.setattr(generate_harness, "SKIP_FILE", tmp_path / "absent-skip.txt")
+
+    generate_harness.main(["--harness", "opencode", "--no-manifest"])
+
+    assert (tmp_path / ".opencode").is_dir()
+    assert (tmp_path / ".agents" / "skills" / "demo" / "SKILL.md").is_file()
+    gemini = tmp_path / ".gemini" / "antigravity"
+    assert (gemini / "instruction" / "rules-git.md").is_file()
+    assert (gemini / "agents" / "worker.md").is_file()
+    assert (gemini / "skills" / "demo" / "SKILL.md").is_file()
+
+
+def test_engines_subset_skips_unselected_mirror_trees(tmp_path, monkeypatch):
+    """A subset writes the selected trees and leaves the others untouched."""
+    _write_generator_tree(tmp_path)
+    monkeypatch.setattr(generate_harness, "ROOT_DIR", tmp_path)
+    monkeypatch.setattr(generate_harness, "SKIP_FILE", tmp_path / "absent-skip.txt")
+
+    generate_harness.main(
+        [
+            "--harness",
+            "opencode",
+            "--no-manifest",
+            "--engines",
+            "opencode,agents",
+        ]
+    )
+
+    assert (tmp_path / ".opencode").is_dir()
+    assert (tmp_path / ".agents" / "skills" / "demo" / "SKILL.md").is_file()
+    assert not (tmp_path / ".gemini").exists()
+
+
+def test_engines_gemini_only_skips_opencode_and_agents(tmp_path, monkeypatch):
+    """Selecting one mirror must not emit the two it did not name."""
+    _write_generator_tree(tmp_path)
+    monkeypatch.setattr(generate_harness, "ROOT_DIR", tmp_path)
+    monkeypatch.setattr(generate_harness, "SKIP_FILE", tmp_path / "absent-skip.txt")
+
+    generate_harness.main(
+        ["--harness", "opencode", "--no-manifest", "--engines", "gemini"]
+    )
+
+    gemini = tmp_path / ".gemini" / "antigravity"
+    assert (gemini / "instruction" / "rules-git.md").is_file()
+    assert (gemini / "agents" / "worker.md").is_file()
+    assert (gemini / "skills" / "demo" / "SKILL.md").is_file()
+    assert not (tmp_path / ".opencode").exists()
+    assert not (tmp_path / ".agents").exists()
+
+
+def test_engines_rejects_unknown_mirror_name(capsys):
+    """A typo in --engines is a usage error, not a silently skipped mirror."""
+    with pytest.raises(SystemExit) as excinfo:
+        generate_harness.main(["--engines", "opencode,codex"])
+
+    assert excinfo.value.code == 2
+    assert "codex" in capsys.readouterr().err
+
+
 # ─── main(): --if-stale, --no-manifest and the manifest owner ────────────────
 
 

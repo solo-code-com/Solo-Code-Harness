@@ -42,6 +42,7 @@ SKIP_FILE = (
     TOOLS_DIR / "opencode-skip-skills.txt"
 )  # legacy name, still the skill skip-list
 KILO_DIR = ROOT_DIR / ".kilo"
+MIRROR_ENGINES = ("opencode", "gemini", "agents")
 
 
 def _load_skills_engine():
@@ -99,6 +100,18 @@ def load_skip_list(skip_file: Path) -> set[str]:
     return names
 
 
+def _parse_engines(value: str) -> set[str]:
+    """Parse the comma list accepted by --engines."""
+    selected = {part.strip() for part in value.split(",") if part.strip()}
+    unknown = sorted(selected - set(MIRROR_ENGINES))
+    if not selected or unknown:
+        bad = ", ".join(unknown) if unknown else "(empty)"
+        raise argparse.ArgumentTypeError(
+            f"unknown engine(s): {bad}; choose from {', '.join(MIRROR_ENGINES)}"
+        )
+    return selected
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Generate the OpenCode engine and the shared skill/instruction mirrors from .kilo/ source.",
@@ -110,6 +123,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Which engine to generate. 'all' emits the OpenCode engine; the "
         ".gemini instruction, agent and skill mirrors are synced on every run, "
         "for any --harness value.",
+    )
+    parser.add_argument(
+        "--engines",
+        type=_parse_engines,
+        default=None,
+        metavar="LIST",
+        help="Comma list of mirrors to sync: opencode, gemini, agents. "
+        "Omit to sync all three (default). A subset run leaves "
+        ".kilo/mirror-manifest.json untouched.",
     )
     parser.add_argument(
         "--include-all",
@@ -365,16 +387,21 @@ def _generate(
     skip_names: set[str],
     root: Path = ROOT_DIR,
     owned: set[Path] | None = None,
+    engines: set[str] | None = None,
 ) -> int:
     """Run every generator once against `root` and return the combined status.
 
     `owned` collects the absolute path of every file this run is responsible
     for. The manifest is built from that set, so ownership is declared by the
     code that writes instead of inferred from a disk snapshot.
+
+    `engines` limits which mirror trees are written; None keeps the default of
+    syncing all three.
     """
+    selected = set(MIRROR_ENGINES) if engines is None else set(engines)
     rc = 0
 
-    if harness in ("all", "opencode"):
+    if harness in ("all", "opencode") and "opencode" in selected:
         print("\n--- OpenCode engine ---")
         oc_rc = _load_opencode_engine().generate_all(
             kilo_root, root / ".opencode", root, skip_names=skip_names, owned=owned
@@ -387,20 +414,22 @@ def _generate(
     index_count = _load_skill_index().write(root)
     print(f"Skill index written: {index_count} skills")
 
-    # `.agents/skills/` is the vendor-neutral copy OpenCode reads; no single CLI
-    # owns this path.
-    print("\n--- Agent skills (.agents/skills) ---")
-    ag_rc = _load_skills_engine().generate(
-        kilo_root, root / ".agents", skip_names=skip_names, owned=owned
-    )
-    rc = rc or ag_rc
+    if "agents" in selected:
+        # `.agents/skills/` is the vendor-neutral copy OpenCode reads; no single CLI
+        # owns this path.
+        print("\n--- Agent skills (.agents/skills) ---")
+        ag_rc = _load_skills_engine().generate(
+            kilo_root, root / ".agents", skip_names=skip_names, owned=owned
+        )
+        rc = rc or ag_rc
 
-    print("\n--- Agent mirrors (.gemini) ---")
-    sync_agent_mirrors(kilo_root, root, owned)
-    print("\n--- Instruction mirrors (.gemini) ---")
-    sync_instruction_mirrors(kilo_root, root, owned)
-    print("\n--- Skill mirrors (.gemini) ---")
-    sync_skill_mirrors(kilo_root, root, owned)
+    if "gemini" in selected:
+        print("\n--- Agent mirrors (.gemini) ---")
+        sync_agent_mirrors(kilo_root, root, owned)
+        print("\n--- Instruction mirrors (.gemini) ---")
+        sync_instruction_mirrors(kilo_root, root, owned)
+        print("\n--- Skill mirrors (.gemini) ---")
+        sync_skill_mirrors(kilo_root, root, owned)
     return rc
 
 
@@ -489,10 +518,19 @@ def main(argv: list[str] | None = None) -> int:
             if sink is not None:
                 stack.enter_context(contextlib.redirect_stdout(sink))
             skip_names = set() if args.include_all else load_skip_list(SKIP_FILE)
-            return _generate(args.harness, kilo_root, skip_names, ROOT_DIR, owned)
+            if args.engines is None:
+                return _generate(args.harness, kilo_root, skip_names, ROOT_DIR, owned)
+            return _generate(
+                args.harness,
+                kilo_root,
+                skip_names,
+                ROOT_DIR,
+                owned,
+                engines=args.engines,
+            )
 
     if args.if_stale:
-        if args.no_manifest or not owns_manifest:
+        if args.no_manifest or not owns_manifest or args.engines is not None:
             if not owns_manifest:
                 print(
                     "[WARN] --kilo-root points outside this checkout: the "
@@ -508,7 +546,9 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.write(sink.getvalue())
         return rc
 
-    tracking = not args.no_manifest and owns_manifest
+    # A subset run must not rewrite the complete manifest with only the
+    # selected entries, so only the default (all mirrors) tracks it.
+    tracking = not args.no_manifest and owns_manifest and args.engines is None
     rc = regenerate()
     # Only record a tree that generated cleanly: hashing a half-built tree would
     # hide the damage from the next --if-stale run.

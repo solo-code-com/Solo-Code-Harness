@@ -121,8 +121,16 @@ def _timestamp_label() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S-%fZ")
 
 
+def _blob_digest(name: str) -> str | None:
+    """Bare sha256 hex key for a raw or zlib-compressed blob file name."""
+    stem = name[:-2] if name.endswith(".z") else name
+    if len(stem) == 64 and all(ch in _BLOB_HEX for ch in stem):
+        return stem
+    return None
+
+
 def _is_blob_name(name: str) -> bool:
-    return len(name) == 64 and all(ch in _BLOB_HEX for ch in name)
+    return _blob_digest(name) is not None
 
 
 def _blob_files(root_path: Path) -> list[Path]:
@@ -145,7 +153,8 @@ def _blob_files(root_path: Path) -> list[Path]:
         for child in children:
             if child.is_symlink() or not child.is_file():
                 continue
-            if not _is_blob_name(child.name) or shard.name != child.name[:2]:
+            digest = _blob_digest(child.name)
+            if digest is None or shard.name != digest[:2]:
                 continue
             files.append(child)
     return files
@@ -182,9 +191,10 @@ def _referenced_blobs(root_path: Path) -> set[str] | None:
                 if entry.get("kind") != "file":
                     continue
                 value = entry.get("value")
-                if not isinstance(value, str) or not _is_blob_name(value):
+                digest = _blob_digest(value) if isinstance(value, str) else None
+                if digest is None:
                     return None
-                referenced.add(value)
+                referenced.add(digest)
     return referenced
 
 
@@ -297,7 +307,9 @@ def plan(
         # A manifest that cannot be read might name any blob: delete nothing.
         orphan_blobs: list[Path] = []
     else:
-        orphan_blobs = [p for p in blob_files if p.name not in referenced_blobs]
+        orphan_blobs = [
+            p for p in blob_files if _blob_digest(p.name) not in referenced_blobs
+        ]
     blob_total_bytes = sum(_file_bytes(p) for p in blob_files)
     blob_orphan_bytes = sum(_file_bytes(p) for p in orphan_blobs)
 
@@ -466,7 +478,7 @@ def apply(
         src = root_path / rel_str
         if not src.is_file() or src.is_symlink():
             continue
-        if referenced_blobs is None or src.name in referenced_blobs:
+        if referenced_blobs is None or _blob_digest(src.name) in referenced_blobs:
             continue
         src.unlink()
         deleted_paths.append(rel_str)

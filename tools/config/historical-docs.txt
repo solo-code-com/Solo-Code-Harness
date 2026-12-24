@@ -7,21 +7,10 @@
 #
 # format: <repo-relative path>   # why it is exempt
 
-.gemini/antigravity/handoff/inbox/codex-write-path-plan.md    # delegation plan written before the Codex engine was removed (2026-11-23)
-.gemini/antigravity/handoff/outbox/codex-write-path-report.md # the worker report for that plan
 docs/deepseek-harness-upgrade-acceptance.md                   # dated acceptance record of the 2026-09 upgrade
 docs/INTEGRATION_DESIGN_SPEC.md                               # dated design spec; describes the engine set at that time
 docs/lifecycle-matrix-verification.md                         # dated lifecycle verification record
-.gemini/antigravity/handoff/inbox/followup-fixes-2026-10-03-plan.md   # dated delegation plan; cites files removed with the Claude engine
-.gemini/antigravity/handoff/inbox/full-project-audit-2026-10-03-plan.md   # dated audit plan
-.gemini/antigravity/handoff/inbox/phase3-post-review-fixes.md              # dated phase-3 record
-.gemini/antigravity/handoff/inbox/phase3-workflow-adoption-brief.md        # dated phase-3 brief
-.gemini/antigravity/handoff/inbox/vanilla-adopt-roadmap.md                 # dated roadmap
-.gemini/antigravity/handoff/outbox/followup-fixes-2026-10-03-report.md     # dated report
-.gemini/antigravity/handoff/outbox/full-project-audit-2026-10-03-report.md # dated report
 docs/audit-2026-09-11.md                                                   # dated audit
-docs/handoff-2026-09-11.md                                                 # dated handoff
 docs/INTEGRATION_PLAN.md    # Phase 0-3 porting plan written 2024-11-03 against engines since removed; kept as history, marked Historical Archive in docs/README.md
-.gemini/antigravity/handoff/inbox/phase2-brief.md    # dated phase-2 brief; quotes the CLI wrapper removed 2026-12-03
 integrations/dsh-solo-plugins/packages/solo-code/skills/gemini-delegation/SKILL.md    # vendored distribution snapshot; documents the wrapper at publish time
 integrations/dsh-solo-plugins/packages/solo-code/agents/solocode-orchestrator.md    # vendored distribution snapshot; same reason
