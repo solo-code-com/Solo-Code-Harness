@@ -308,6 +308,18 @@ def test_a_compressed_container_is_skipped_but_an_executable_is_not(gate, tmp_pa
         assert gate.should_skip(tmp_path / name) is False, name
 
 
+def test_coverage_data_and_xdist_shards_are_skipped(gate, tmp_path):
+    """Binary coverage sqlite files can hold secret-like bytes but are not source."""
+    for name in (
+        ".coverage",
+        ".coverage.host.1234",
+        ".coverage.host.1234.abcdef",
+    ):
+        assert gate.should_skip(tmp_path / name) is True, name
+    for name in (".coverage_report.py", "coverage.json"):
+        assert gate.should_skip(tmp_path / name) is False, name
+
+
 def test_flag_value_reads_both_forms(gate):
     assert gate._flag_value(["--baseline", "b.json"], "--baseline") == Path("b.json")
     assert gate._flag_value(["--baseline=b.json"], "--baseline") == Path("b.json")

@@ -501,11 +501,18 @@ def test_harness_test_files_are_never_deployed(tmp_path):
 
     These were excluded by a hand-maintained list, so every new test file
     leaked into deployed projects until someone remembered to add it --
-    test_deploy.py and test_garden.py both did. Now excluded by rule.
+    test_deploy.py and test_garden.py both did. Now excluded by rule, except
+    SHIPPED_TEST_MODULES: a shipped gate imports tools/test_cache.py at runtime.
     """
     test_files = sorted((deploy.ROOT / "tools").glob("test_*.py"))
     assert test_files, "expected harness test files to exist"
+    assert deploy.SHIPPED_TEST_MODULES == ("test_cache.py",)
     for f in test_files:
+        if f.name in deploy.SHIPPED_TEST_MODULES:
+            assert deploy.should_copy(f), (
+                f"{f.name} is imported by a shipped gate and must deploy"
+            )
+            continue
         assert not deploy.should_copy(f), f"harness test file would deploy: {f.name}"
 
 

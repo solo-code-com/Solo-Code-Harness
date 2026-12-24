@@ -578,6 +578,10 @@ def should_skip(file_path: Path) -> bool:
         return True
     if name in SKIP_NAMES:
         return True
+    # Binary coverage sqlite data (including xdist shards in the repo root) can
+    # contain byte sequences that look like secrets; it is not source text.
+    if name == ".coverage" or name.startswith(".coverage."):
+        return True
     parts = file_path.parts
     for part in parts:
         if part in SKIP_DIRS:

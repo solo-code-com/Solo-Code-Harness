@@ -376,6 +376,10 @@ EXCLUDE_FILES = {
     "mirror-manifest.json",
 }
 
+# A shipped gate imports this module at runtime (tools/coverage_gate.py), so it
+# must deploy even though its `test_` prefix normally marks a harness test suite.
+SHIPPED_TEST_MODULES = ("test_cache.py",)
+
 # Default README template for scaffolded projects
 README_TEMPLATE = """# {project_name}
 
@@ -1002,7 +1006,12 @@ def should_copy(path: Path) -> bool:
     # Harness test suites test THIS repo's tooling, never the target project.
     # Excluded by rule, not by an enumerated list that goes stale (see the
     # note in EXCLUDE_FILES).
-    if path.is_file() and name.startswith("test_") and name.endswith(".py"):
+    if (
+        path.is_file()
+        and name.startswith("test_")
+        and name.endswith(".py")
+        and name not in SHIPPED_TEST_MODULES
+    ):
         return False
     if (
         path.is_file()

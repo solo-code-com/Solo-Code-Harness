@@ -16,18 +16,29 @@ Usage:
     python tools/coverage_gate.py --capture   # emit a baseline when this platform has none
     python tools/coverage_gate.py --force-capture  # re-emit the baseline even when one exists
     python tools/coverage_gate.py --affected tools/garden.py  # ratchet the touched modules only
+    python tools/coverage_gate.py --no-cache  # force a fresh whole-suite run
+    python tools/coverage_gate.py --cache     # enable the local test cache (default offline CI off)
 """
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+
+try:
+    from tools import test_cache
+except ImportError:  # pragma: no cover - script-dir import path
+    import test_cache  # type: ignore[no-redef]
 
 ROOT = Path(__file__).resolve().parent.parent
 BUDGET_FILE = ROOT / "tools" / "config" / "coverage-budget.json"
@@ -255,19 +266,351 @@ def _pytest_parallel_args() -> list[str]:
     return ["-n", "auto", "--dist", "loadfile"]
 
 
+def cache_enabled_for_cli(argv: list[str] | None = None) -> bool:
+    """Cache is on locally by default, off with --no-cache or under CI."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    if "--no-cache" in args:
+        return False
+    return not test_cache.is_ci()
+
+
+def _invoke_run_coverage(cache_on: bool) -> dict[str, float]:
+    """Call run_coverage(use_cache=...) without breaking zero-arg test stubs."""
+    try:
+        return run_coverage(use_cache=cache_on)
+    except TypeError as exc:
+        message = str(exc)
+        if "use_cache" in message and "unexpected keyword" in message:
+            return run_coverage()
+        raise
+
+
+def _to_posix_relative(path_value: object, root: Path | None = None) -> str:
+    """Resolve a path value to a repo-relative POSIX path."""
+    base = ROOT if root is None else Path(root)
+    text = str(path_value).replace("\\", "/")
+    candidate = Path(text)
+    if candidate.is_absolute():
+        try:
+            return candidate.resolve().relative_to(base.resolve()).as_posix()
+        except (OSError, ValueError):
+            return candidate.as_posix()
+    while text.startswith("./"):
+        text = text[2:]
+    return text
+
+
+#: A `test_` filename that is not a pytest suite: this module is imported by the
+#: gate itself and holds no tests, so it must not be cached or counted.
+NON_TEST_SUITE_FILES = frozenset({"test_cache.py"})
+
+
+def _contains_tests(path: Path) -> bool:
+    """True when the module defines a test function or a Test* class."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return True
+    for node in ast.walk(tree):
+        if isinstance(
+            node, ast.FunctionDef | ast.AsyncFunctionDef
+        ) and node.name.startswith("test_"):
+            return True
+        if isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            return True
+    return False
+
+
+def _enumerate_test_files() -> list[Path]:
+    tools_dir = ROOT / "tools"
+    try:
+        return sorted(
+            (
+                path
+                for path in tools_dir.glob("test_*.py")
+                if path.is_file()
+                and path.name not in NON_TEST_SUITE_FILES
+                and _contains_tests(path)
+            ),
+            key=lambda path: path.as_posix(),
+        )
+    except OSError:
+        return []
+
+
+def _parse_coverage_report(
+    payload: object,
+) -> tuple[dict[str, int], dict[str, set[int]], dict[str, set[int]]] | None:
+    """Parse statements, statement lines, and executed lines from coverage JSON."""
+    raw_files = payload.get("files") if isinstance(payload, dict) else None
+    if not isinstance(raw_files, dict):
+        return None
+    statements: dict[str, int] = {}
+    statement_lines: dict[str, set[int]] = {}
+    executed_lines: dict[str, set[int]] = {}
+    for raw_path, info in raw_files.items():
+        if not isinstance(raw_path, str) or not isinstance(info, dict):
+            continue
+        summary_block = info.get("summary")
+        if not isinstance(summary_block, dict):
+            continue
+        num_statements = summary_block.get("num_statements")
+        if (
+            isinstance(num_statements, bool)
+            or not isinstance(num_statements, int)
+            or num_statements < 0
+        ):
+            continue
+        rel_path = _to_posix_relative(raw_path)
+        statements[rel_path] = num_statements
+        all_lines: set[int] = set()
+        executed: set[int] = set()
+        for field in ("executed_lines", "missing_lines"):
+            raw_lines = info.get(field, [])
+            if not isinstance(raw_lines, list):
+                return None
+            for line in raw_lines:
+                if isinstance(line, bool) or not isinstance(line, int):
+                    return None
+                all_lines.add(line)
+                if field == "executed_lines":
+                    executed.add(line)
+        statement_lines[rel_path] = all_lines
+        executed_lines[rel_path] = executed
+    if not statements:
+        return None
+    return statements, statement_lines, executed_lines
+
+
+def _run_cached_whole_suite() -> dict[str, float] | None:
+    """Cached whole-suite path; None means fall back to the plain run."""
+    global LAST_TOTAL_COVERAGE, _COLLECTED_COUNTS_CACHE
+    test_files = _enumerate_test_files()
+    if not test_files:
+        return None
+
+    keys: dict[str, str] = {}
+    hits: list[tuple[str, dict, dict]] = []
+    to_run: list[str] = []
+    for path in test_files:
+        rel = _to_posix_relative(path)
+        if test_cache.is_uncacheable(path):
+            to_run.append(rel)
+            continue
+        key = test_cache.key_for(path, root=ROOT)
+        if key is None:
+            to_run.append(rel)
+            continue
+        keys[rel] = key
+        hit = test_cache.lookup(rel, key)
+        if hit is None:
+            to_run.append(rel)
+        else:
+            entry, fragment = hit
+            hits.append((rel, entry, fragment))
+
+    total = len(test_files)
+    if not to_run:
+        files_coverage, overall, merged_counts = test_cache.merge_fragments(
+            [fragment for _, _, fragment in hits],
+            {rel: entry["collected_count"] for rel, entry, _ in hits},
+        )
+        LAST_TOTAL_COVERAGE = overall
+        _COLLECTED_COUNTS_CACHE = (None, merged_counts)
+        print(f"[CACHE] {len(hits)}/{total} test files reused from cache, 0 executed")
+        return files_coverage
+
+    fast_path = not any(rel in keys for rel in to_run)
+    counts_fd, counts_name = tempfile.mkstemp(
+        prefix="harness-test-counts-", suffix=".json"
+    )
+    os.close(counts_fd)
+    counts_file = Path(counts_name)
+    work_dir = Path(tempfile.mkdtemp(prefix="harness-test-cache-"))
+    try:
+        batch_json = work_dir / "coverage-batch.json"
+        # Same default the plain path uses: pytest-cov writes ROOT/.coverage.
+        # Setting COVERAGE_FILE in the child env leaks into tests that spawn
+        # their own coverage/pytest subprocesses and corrupts that sqlite file.
+        data_file = ROOT / ".coverage"
+        selected = list(to_run)
+        ignores = ["--ignore=deepseek-harness-master"]
+        covers = ["--cov=tools", "--cov=.claude", "--cov=.github/scripts"]
+        argv = [
+            sys.executable,
+            "-m",
+            "pytest",
+            *selected,
+            *ignores,
+            *covers,
+            *([] if fast_path else ["--cov-context=test"]),
+            f"--cov-report=json:{batch_json}",
+            "--cov-report=term-missing",
+            "-q",
+            *_pytest_parallel_args(),
+        ]
+        env = _coverage_env()
+        env["HARNESS_TEST_COUNTS_OUT"] = str(counts_file)
+        # coverage 7.15 has no dynamic-context support under sysmon; the
+        # context batch needs --cov-context=test, so force the working core.
+        env["COVERAGE_CORE"] = "sysmon" if fast_path else "ctrace"
+        started = time.perf_counter()
+        proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            argv,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=1800,
+            check=False,
+            cwd=ROOT,
+        )
+        duration = time.perf_counter() - started
+        if (
+            proc.returncode != 0
+            and "no module named pytest" in (proc.stderr or "").lower()
+        ):
+            raise RuntimeError(
+                "pytest not installed. Install with: pip install pytest pytest-cov"
+            )
+        if proc.returncode != 0:
+            failed, collected, summary = _test_failure_detail(proc.stdout or "")
+            if proc.returncode == 5 or collected == 0:
+                raise TestRunFailed("no tests collected", 0)
+            raise TestRunFailed(summary, failed or 1)
+
+        if not batch_json.is_file() or (not fast_path and not data_file.is_file()):
+            return None
+        try:
+            payload = json.loads(batch_json.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None
+        parsed = _parse_coverage_report(payload)
+        if parsed is None:
+            return None
+        statements, statement_lines, executed_lines = parsed
+
+        try:
+            raw_counts = json.loads(counts_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            raw_counts = {}
+        fresh_counts: dict[str, int] = {}
+        if isinstance(raw_counts, dict):
+            for key_path, count in raw_counts.items():
+                if (
+                    isinstance(key_path, str)
+                    and isinstance(count, int)
+                    and not isinstance(count, bool)
+                    and count > 0
+                ):
+                    fresh_counts[_to_posix_relative(key_path)] = count
+        if not fresh_counts:
+            return None
+        # A candidate that collected zero tests is a helper module, not a suite:
+        # drop it from fragments/merge/store but keep it in to_run next run so
+        # a real suite cannot silently vanish.
+        active_to_run = [rel for rel in to_run if rel in fresh_counts]
+        combined_counts: dict[str, int] = {}
+        for rel, entry, _ in hits:
+            count = entry.get("collected_count")
+            if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                combined_counts[rel] = count
+        for rel in active_to_run:
+            combined_counts[rel] = fresh_counts[rel]
+
+        if fast_path:
+            files_coverage, overall, merged_counts = test_cache.merge_fragments(
+                [fragment for _, _, fragment in hits],
+                combined_counts,
+                extra_executed=executed_lines,
+                extra_statements=statements,
+            )
+            LAST_TOTAL_COVERAGE = overall
+            _COLLECTED_COUNTS_CACHE = (None, merged_counts)
+            suite_total = len(hits) + len(active_to_run)
+            print(
+                f"[CACHE] {len(hits)}/{suite_total} test files reused from cache, "
+                f"{len(active_to_run)} executed"
+            )
+            return files_coverage
+
+        split = test_cache.split_coverage_data(
+            data_file, statements, root=ROOT, statement_lines=statement_lines
+        )
+        if not split:
+            return None
+        fresh_fragments: list[dict] = []
+        for rel in active_to_run:
+            fragment = split.get(rel)
+            if fragment is None:
+                return None
+            fresh_fragments.append(fragment)
+        to_run_set = set(to_run)
+        for extra_rel, fragment in split.items():
+            if extra_rel not in to_run_set:
+                fresh_fragments.append(fragment)
+
+        files_coverage, overall, merged_counts = test_cache.merge_fragments(
+            [fragment for _, _, fragment in hits] + fresh_fragments,
+            combined_counts,
+        )
+        for rel in active_to_run:
+            if rel not in keys:
+                continue
+            count = fresh_counts[rel]
+            test_cache.store(rel, keys[rel], split[rel], count, duration_s=duration)
+
+        LAST_TOTAL_COVERAGE = overall
+        _COLLECTED_COUNTS_CACHE = (None, merged_counts)
+        suite_total = len(hits) + len(active_to_run)
+        print(
+            f"[CACHE] {len(hits)}/{suite_total} test files reused from cache, "
+            f"{len(active_to_run)} executed"
+        )
+        return files_coverage
+    finally:
+        counts_file.unlink(missing_ok=True)
+        shutil.rmtree(work_dir, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            (ROOT / "coverage.json").unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            COVERAGE_FILE.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            (ROOT / ".coverage").unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            for shard in ROOT.glob(".coverage.*"):
+                shard.unlink(missing_ok=True)
+
+
 def run_coverage(
     test_paths: list[str] | None = None,
     cov_targets: list[str] | None = None,
+    use_cache: bool = False,
 ) -> dict[str, float]:
     """Run pytest with coverage and return per-file coverage percentages.
 
     Whole-suite by default; subsets pass DOTTED `cov_targets` because `--cov=path`
     makes pytest-cov write no coverage.json. Records collected test counts through
     `HARNESS_TEST_COUNTS_OUT` and stores overall coverage in LAST_TOTAL_COVERAGE.
+    Cache applies only to the whole-suite run and is never used under CI.
     """
     global LAST_TOTAL_COVERAGE, _COLLECTED_COUNTS_CACHE
     LAST_TOTAL_COVERAGE = None
     _COLLECTED_COUNTS_CACHE = None
+
+    if use_cache and test_paths is None and cov_targets is None:
+        if test_cache.is_ci():
+            use_cache = False
+        else:
+            try:
+                cached = _run_cached_whole_suite()
+            except TestRunFailed:
+                raise
+            except Exception:  # noqa: BLE001 - cache is fail-open: fall back to plain run
+                cached = None
+            if cached is not None:
+                return cached
+            LAST_TOTAL_COVERAGE = None
+            _COLLECTED_COUNTS_CACHE = None
 
     selected = ["tools/"] if test_paths is None else list(test_paths)
     ignores = [] if test_paths is not None else ["--ignore=deepseek-harness-master"]
@@ -801,7 +1144,7 @@ def main() -> int:
 
         print("Running coverage...")
         try:
-            current = run_coverage()
+            current = _invoke_run_coverage(cache_enabled_for_cli())
         except TestRunFailed as exc:
             print(f"[FAIL] tests failed, so coverage cannot be enforced: {exc.summary}")
             print(
@@ -851,7 +1194,7 @@ def main() -> int:
         try:
             # Another platform's baselines would read as mass regressions here.
             budget = load_budget().get(sys.platform, {})
-            current = run_coverage()
+            current = _invoke_run_coverage(cache_enabled_for_cli())
         except TestRunFailed as exc:
             print(f"[FAIL] tests failed, so coverage cannot be enforced: {exc.summary}")
             print(
@@ -921,7 +1264,7 @@ def main() -> int:
 
         if force_capture or not has_baseline:
             try:
-                current = run_coverage()
+                current = _invoke_run_coverage(cache_enabled_for_cli())
             except TestRunFailed as exc:
                 print(
                     f"[FAIL] tests failed, so coverage cannot be enforced: {exc.summary}"
@@ -1014,7 +1357,7 @@ def _full_ratchet() -> int:
 
     print("Running coverage...")
     try:
-        current = run_coverage()
+        current = _invoke_run_coverage(cache_enabled_for_cli())
     except TestRunFailed as exc:
         print(f"[FAIL] tests failed, so coverage cannot be enforced: {exc.summary}")
         print(
