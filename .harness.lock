@@ -9,14 +9,14 @@
 # [shared_files] mới là harness; file khác ở đó là CODE DỰ ÁN.
 
 [harness]
-version = "4.4.0"
+version = "4.5.0"
 source = "solo-code-io/solo-code-cli"
-generated_at = "2026-12-25T06:21:01Z"
+generated_at = "2026-12-25T06:28:08Z"
 mode = "root"
-content_fingerprint = "sha256:d8e1bdeca2d0dc16f018c8b847b520c00a078354524573314486ffe0af4b4882"
+content_fingerprint = "sha256:426cba009390a2b1da5d6c2b7b1448debf7ce34d3e20e0041aeb3539671276da"
 # sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
 
-# --- ENGINE STATUS (v4.4.0) ---
+# --- ENGINE STATUS (v4.5.0) ---
 # .opencode/  -> first-class primary agent engine, now targeting OpenCode v2
 #                (@opencode/cli + @opencode/plugin; the v1 line opencode-ai /
 #                @opencode-ai/plugin is retired). tools/opencode_engine.py
@@ -77,6 +77,7 @@ paths = [
     ".github/workflows/release.yml",
     ".vscode/mcp.json",
     "tools/__init__.py",
+    "tools/__main__.py",
     "tools/_common.py",
     "tools/_delegate_core.py",
     "tools/_delegate_test_helpers.py",
@@ -88,6 +89,7 @@ paths = [
     "tools/bench_garden.py",
     "tools/bench_skill_router.py",
     "tools/benchmark_executors.py",
+    "tools/build_pyz.py",
     "tools/check_bypass_claims.py",
     "tools/check_lint_budget.py",
     "tools/check_model_catalog.py",
@@ -181,6 +183,7 @@ paths = [
     "tools/test_bench_skill_router.py",
     "tools/test_benchmark_executors.py",
     "tools/test_boundary_audit.py",
+    "tools/test_build_pyz.py",
     "tools/test_bypass_claims.py",
     "tools/test_cache.py",
     "tools/test_check_lint_budget.py",

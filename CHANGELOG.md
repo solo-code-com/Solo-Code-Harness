@@ -3,6 +3,26 @@
 Release notes for Solo-Code Harness. The heading version matches the git tag and
 the `[harness] version` recorded in `.harness.lock`. Entries start at v4.4.0.
 
+## [v4.5.0] - 2026-12-25
+
+### Added
+- **Content-addressed test & coverage cache (`tools/test_cache.py`)**: Caches per-file test results and `zlib`-compressed coverage fragments under `.solocode/test-cache/` keyed by transitive AST imports, global inputs, and repo-tree fingerprint. Automatically disabled in CI (`--no-cache` available locally). Reduces warm `coverage_gate.py` runs to **4.59s** (`103/103` reused, `0.00pp` delta) and `checklist.py . --full` to **16s**.
+- **AST dead-code auditor (`tools/dead_code_audit.py`)**: Scans `tools/` and `.github/scripts/` for unreferenced module-level symbols while preserving CLI entry points.
+- **Security AST mutation engine (`tools/mutate_security.py`)**: Runs isolated 2-stage fast-fail mutation testing across 6 operators (`cmp_flip`, `bool_flip`, `const_flip`, `deny_neuter`, `boundary_nudge`, `guard_branch_drop`) on the 6 core security modules — verified at **99.44% kill rate** (`179/180` killed, `0` survived, `100%` detected).
+- **Differential shell obfuscation fuzzer (`tools/fuzz_guard_parity.py`)**: Deterministic 600-payload corpus testing Python (`guard_hook.py`) vs. Node (`gate-guard.js`) parity across obfuscated destructive commands, benign code/search commands, and synthetic secrets (`--strict` mode: `0` mismatch, `0` bypass, `0` overblock).
+- **Usage log miner (`tools/log_miner.py`)**: Offline analyzer for `.solocode/*-usage.jsonl`, `route-decisions.jsonl`, and `failure_ledger` reporting latency, token/cache hit ratios, cost estimates, top error signatures, and static context bloat.
+- **Single-file zipapp distribution (`tools/build_pyz.py`, `tools/__main__.py`, `deploy.py --profile zipapp`)**: Packages 34 core modules, configs, and gate scripts into a standalone **148.94 KB** `.solocode/dist/solocode.pyz` (`13/13` subcommands verified without `PYTHONPATH`). Deploys a single executable into target projects in **11 ms** (`0.33s` including build).
+
+### Changed
+- **Guard hardening & Python/Node parity**: Added base64 payload decoding (including unpadded inputs) to `.kilo/hooks/pre-tool-use/gate-guard.js` (resolving 37 parity mismatches) and blocked 63 obfuscated destructive bypasses (fork bombs, shell variable indirection, `eval`, brace expansion, multiline commands) across both Python and Node with `0` benign overblocks.
+- **Prompt & handoff compaction**: Trimmed `EVIDENCE_BOUNDARY` (**-45.4%**) and `STRICT_GUARDRAIL` (**-47.6%**) in `tools/_delegate_core.py` while keeping all safety rules intact; added `compact=True` / `--compact` to `tools/context_pack.py` (**-86.3%** handoff size, default output unchanged).
+- **Production coverage & dead-code cleanup**: Removed 21 dead symbols (312 LOC) across 11 modules and raised production-only coverage from **81.70% → 95.15%** (overall **97.08%**, `0` new `# pragma: no cover`). Added `Production-only coverage` reporting to `tools/coverage_gate.py`.
+- **Zip-safe config loading**: Added `read_package_config()` in `tools/_common.py` supporting both filesystem and `.pyz` archive execution.
+
+### Fixed
+- **Test isolation under `xdist`**: Isolated `COVERAGE_FILE` in `tools/conftest.py` and `tools/coverage_gate.py`, and moved `test_deploy.py::test_upgrade_note` in-process so parallel runs never rewrite `.kilo/mirror-manifest.json` on the repository root.
+- **Stale cache fragment safety**: Added `filter_stale_fragments()` in `tools/test_cache.py` to discard mismatched line entries safely when source line counts change.
+
 ## v4.4.0 (2026-12-10)
 
 Orchestrator hardening. The runtime gate enforces per invariant instead of
