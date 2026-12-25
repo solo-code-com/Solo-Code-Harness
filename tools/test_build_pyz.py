@@ -109,7 +109,10 @@ def test_build_pyz_under_budget_and_runs_isolated(tmp_path: Path):
             (
                 f"import sys; sys.path.insert(0, {str(archive)!r}); "
                 "from tools._common import read_package_config; "
-                "print(len(read_package_config('model-pricing.json')))"
+                "from tools import meter; "
+                "assert len(read_package_config('model-pricing.json')) > 0; "
+                "assert len(meter.load_pricing()) > 0; "
+                "print('OK')"
             ),
         ],
         cwd=run_dir,
@@ -120,7 +123,73 @@ def test_build_pyz_under_budget_and_runs_isolated(tmp_path: Path):
         check=False,
     )
     assert cfg_proc.returncode == 0, cfg_proc.stderr
-    assert int(cfg_proc.stdout.strip()) > 0
+    assert cfg_proc.stdout.strip() == "OK"
+
+    router_proc = _run_pyz(archive, run_dir, ["router", "fix login", "--dry-run"])
+    assert router_proc.returncode == 0, router_proc.stderr
+    assert "model-roles:unreadable" not in router_proc.stdout
+    assert (run_dir / ".solocode" / "route-decisions.jsonl").is_file()
+
+
+def test_log_miner_loads_pricing_from_pyz_without_target_config(tmp_path: Path):
+    archive = tmp_path / "dist" / "solocode.pyz"
+    build_pyz.build_pyz(output=archive)
+
+    proj = tmp_path / "no-config-proj"
+    sc = proj / ".solocode"
+    sc.mkdir(parents=True)
+    assert not (proj / "tools" / "config").exists()
+    (sc / "opencode-usage.jsonl").write_text(
+        json.dumps(
+            {
+                "model": "openai/gpt-6.1-sol",
+                "elapsed_s": 4.2,
+                "prompt_chars": 200,
+                "usage": {
+                    "input": 10000,
+                    "output": 2000,
+                    "reasoning": 0,
+                    "cache": {"read": 0, "write": 0},
+                },
+                "error": None,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    mine_proc = _run_pyz(
+        archive, proj, ["log-miner", "--root", str(proj), "--json", "-"]
+    )
+    assert mine_proc.returncode == 0, mine_proc.stderr
+    report = json.loads(mine_proc.stdout)
+    assert report["total_runs"] == 1
+    assert report["tokens"]["unpriced_runs"] == 0
+    assert report["tokens"]["estimated_cost_usd"] > 0
+
+    direct_proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                f"import json, pathlib, sys; sys.path.insert(0, {str(archive)!r}); "
+                "from tools import log_miner; "
+                f"r = log_miner.mine(pathlib.Path({str(proj)!r})); "
+                "print(json.dumps({'unpriced': r['tokens']['unpriced_runs'], "
+                "'cost': r['tokens']['estimated_cost_usd']}))"
+            ),
+        ],
+        cwd=proj,
+        env=_isolated_env(),
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert direct_proc.returncode == 0, direct_proc.stderr
+    direct = json.loads(direct_proc.stdout)
+    assert direct["unpriced"] == 0
+    assert direct["cost"] > 0
 
 
 def test_build_pyz_cli_check_and_missing_archive(tmp_path: Path, capsys):

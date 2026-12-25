@@ -297,13 +297,16 @@ def test_o2_notebook_edit_allowed_when_the_gate_is_off(gate_off):
     assert gate_off["results"]["O2"]["code"] == 0
 
 
-@pytest.mark.parametrize("case_id", ["O1", "O2"])
+@pytest.mark.parametrize(
+    ("case_id", "expected"),
+    [("O1", 2), ("O2", 0)],
+)
 def test_gate_off_payloads_allowed_in_the_python_gate_too(
-    gate_off, monkeypatch, case_id
+    gate_off, monkeypatch, case_id, expected
 ):
     assert (
         _python_exit_code(_GATE_OFF_PAYLOADS[case_id], gate_off["root"], monkeypatch)
-        == 0
+        == expected
     )
 
 

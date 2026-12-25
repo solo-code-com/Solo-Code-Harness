@@ -105,36 +105,37 @@ def read_reparse_target(path: Path) -> str:
         return "<reparse>"
 
 
-#: Per-root stat cache: rel_path -> [mtime_ns, size, sha256]. Lives under .solocode
-#: so the walk skips it, and lets a snapshot reuse a hash when nothing changed.
+#: Per-root stat cache: rel_path -> [mtime_ns, ctime_ns, size, ino, sha256].
+#: Lives under .solocode so the walk skips it, and detects same-size/same-mtime
+#: edits or file replacements.
 STAT_CACHE_REL_PATH = Path(".solocode") / "stat-cache.json"
-_STAT_CACHE_ENTRY_LEN = 3
+_STAT_CACHE_ENTRY_LEN = 5
 
 
 def stat_cache_path(root: Path) -> Path:
     return Path(root) / STAT_CACHE_REL_PATH
 
 
-def _valid_stat_cache_entry(value: object) -> tuple[int, int, str] | None:
+def _valid_stat_cache_entry(value: object) -> tuple[int, int, int, int, str] | None:
     if not isinstance(value, list) or len(value) != _STAT_CACHE_ENTRY_LEN:
         return None
-    mtime_ns, size, sha = value
-    if not isinstance(mtime_ns, int) or isinstance(mtime_ns, bool):
-        return None
-    if not isinstance(size, int) or isinstance(size, bool):
-        return None
+    mtime_ns, ctime_ns, size, ino, sha = value
+    for field in (mtime_ns, ctime_ns, size, ino):
+        if not isinstance(field, int) or isinstance(field, bool):
+            return None
     if not isinstance(sha, str) or len(sha) != 64:
         return None
     if any(ch not in "0123456789abcdef" for ch in sha):
         return None
-    return (mtime_ns, size, sha)
+    return (mtime_ns, ctime_ns, size, ino, sha)
 
 
-def load_stat_cache(root: Path) -> dict[str, tuple[int, int, str]]:
+def load_stat_cache(root: Path) -> dict[str, tuple[int, int, int, int, str]]:
     """Read the stat cache for `root`; anything missing, corrupt or invalid reads as empty.
 
-    Entries that do not have the exact [mtime_ns, size, sha256] shape are dropped
-    rather than trusted, so a hand-edited or truncated cache degrades to hashing.
+    Entries that do not have the exact [mtime_ns, ctime_ns, size, ino, sha256]
+    shape (including legacy 3-element entries) are dropped rather than trusted,
+    so a stale or hand-edited cache degrades to hashing.
     """
     path = stat_cache_path(root)
     try:
@@ -143,7 +144,7 @@ def load_stat_cache(root: Path) -> dict[str, tuple[int, int, str]]:
         return {}
     if not isinstance(data, dict):
         return {}
-    cache: dict[str, tuple[int, int, str]] = {}
+    cache: dict[str, tuple[int, int, int, int, str]] = {}
     for key, value in data.items():
         if not isinstance(key, str):
             continue
@@ -153,10 +154,14 @@ def load_stat_cache(root: Path) -> dict[str, tuple[int, int, str]]:
     return cache
 
 
-def save_stat_cache(root: Path, cache: dict[str, tuple[int, int, str]]) -> None:
+def save_stat_cache(
+    root: Path, cache: dict[str, tuple[int, int, int, int, str]]
+) -> None:
     """Write the stat cache atomically; an unwritable cache path is not an error."""
     path = stat_cache_path(root)
-    payload = json.dumps({key: [val[0], val[1], val[2]] for key, val in cache.items()})
+    payload = json.dumps(
+        {key: [val[0], val[1], val[2], val[3], val[4]] for key, val in cache.items()}
+    )
     try:
         _common.write_text_atomically(path, payload, os_module=os)
     except OSError:
@@ -166,7 +171,7 @@ def save_stat_cache(root: Path, cache: dict[str, tuple[int, int, str]]) -> None:
 def snapshot_workspace(root: Path) -> dict[str, str]:
     """Hash workspace files so post-run scope validation sees untracked changes too."""
     cache = load_stat_cache(root)
-    updated: dict[str, tuple[int, int, str]] = {}
+    updated: dict[str, tuple[int, int, int, int, str]] = {}
     snapshot: dict[str, str] = {}
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirpath_path = Path(dirpath)
@@ -199,15 +204,23 @@ def snapshot_workspace(root: Path) -> dict[str, str]:
                 if (
                     cached is not None
                     and cached[0] == st.st_mtime_ns
-                    and cached[1] == st.st_size
+                    and cached[1] == st.st_ctime_ns
+                    and cached[2] == st.st_size
+                    and cached[3] == st.st_ino
                 ):
-                    digest = cached[2]
+                    digest = cached[4]
                 else:
                     digest = _common.sha256_file(file_path)
             except OSError:
                 continue
             snapshot[key] = digest
-            updated[key] = (st.st_mtime_ns, st.st_size, digest)
+            updated[key] = (
+                st.st_mtime_ns,
+                st.st_ctime_ns,
+                st.st_size,
+                st.st_ino,
+                digest,
+            )
     save_stat_cache(root, updated)
     return snapshot
 

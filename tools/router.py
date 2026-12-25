@@ -220,10 +220,28 @@ SHADOW_QUESTIONS = {
 }
 
 
+def _in_zipapp() -> bool:
+    """True when this module is loaded from inside a `.pyz` zip archive."""
+    parent = Path(__file__).resolve().parent.parent
+    return parent.is_file() and parent.suffix == ".pyz"
+
+
+def _read_model_roles_bytes() -> bytes:
+    """Read `model-roles.json` from `MODEL_ROLES_PATH`, falling back to zipapp config."""
+    try:
+        return MODEL_ROLES_PATH.read_bytes()
+    except OSError:
+        if _in_zipapp():
+            from tools import _common
+
+            return _common.read_package_config("model-roles.json").encode("utf-8")
+        raise
+
+
 def _config() -> dict:
     """The parsed model-roles.json document; empty when unreadable or not an object."""
-    with contextlib.suppress(OSError, json.JSONDecodeError):
-        config = json.loads(MODEL_ROLES_PATH.read_text(encoding="utf-8"))
+    with contextlib.suppress(OSError, json.JSONDecodeError, UnicodeDecodeError):
+        config = json.loads(_read_model_roles_bytes().decode("utf-8"))
         if isinstance(config, dict):
             return config
     return {}
@@ -231,8 +249,8 @@ def _config() -> dict:
 
 def _roles() -> dict[str, str]:
     """The role -> model-id map from model-roles.json; empty when unreadable."""
-    with contextlib.suppress(OSError, json.JSONDecodeError):
-        config = json.loads(MODEL_ROLES_PATH.read_text(encoding="utf-8"))
+    with contextlib.suppress(OSError, json.JSONDecodeError, UnicodeDecodeError):
+        config = json.loads(_read_model_roles_bytes().decode("utf-8"))
         roles = config.get("roles")
         if isinstance(roles, dict):
             return {k: v for k, v in roles.items() if isinstance(v, str)}
@@ -247,7 +265,7 @@ def _model_for(role: str | None) -> str | None:
 def _evidence() -> str:
     """The rule-table version plus a hash of model-roles.json, or the sentinel."""
     with contextlib.suppress(OSError):
-        digest = hashlib.sha256(MODEL_ROLES_PATH.read_bytes()).hexdigest()[:8]
+        digest = hashlib.sha256(_read_model_roles_bytes()).hexdigest()[:8]
         return f"rules:{RULES_VERSION} model-roles:{digest}"
     return EVIDENCE_UNREADABLE
 
@@ -817,7 +835,12 @@ def append_decision(
     task: str, decision: dict, path: Path | None = None, shadow: dict | None = None
 ) -> None:
     """Append one ledger row; an unwritable ledger must not lose the printed decision."""
-    target = path or LEDGER_PATH
+    if path is not None:
+        target = path
+    elif _in_zipapp():
+        target = Path.cwd() / ".solocode" / "route-decisions.jsonl"
+    else:
+        target = LEDGER_PATH
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("a", encoding="utf-8") as handle:

@@ -63,7 +63,7 @@ def _version_string() -> str:
                 return val.strip()
     except ImportError:
         pass
-    return "4.5.0"
+    return "4.5.1"
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -869,3 +869,47 @@ def test_filter_stale_fragments_drops_mismatched_statement_counts():
     assert files_coverage["target.py"] == 100.0
     assert files_coverage["other.py"] == 75.0
     assert overall == 85.71
+
+
+def test_affected_tests_literal_dynamic_loaders_and_has_dynamic_import(tmp_path):
+    from tools import affected_tests
+
+    static_file = tmp_path / "static_mod.py"
+    static_file.write_text(
+        "import importlib\n"
+        'importlib.import_module("tools.router")\n'
+        'load_sibling("meter")\n'
+        '_load_sibling("log_miner")\n',
+        encoding="utf-8",
+    )
+    deps = affected_tests._dependencies_uncached(static_file)
+    assert {"router", "meter", "log_miner"} <= deps
+    assert affected_tests.has_dynamic_import(static_file) is False
+
+    dyn_file = tmp_path / "dyn_mod.py"
+    dyn_file.write_text(
+        "import importlib\ndef load(name):\n    return importlib.import_module(name)\n",
+        encoding="utf-8",
+    )
+    assert affected_tests.has_dynamic_import(dyn_file) is True
+
+
+def test_key_for_dynamic_import_uses_repo_tree_key_without_memoization(tmp_path):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    test_file = tools / "test_dyn.py"
+    test_file.write_text(
+        "import importlib\n"
+        "def test_x(name='router'):\n"
+        "    importlib.import_module(name)\n",
+        encoding="utf-8",
+    )
+    unrelated = tmp_path / "notes.txt"
+    unrelated.write_text("v1", encoding="utf-8")
+
+    k1 = test_cache.key_for(test_file, root=tmp_path)
+    unrelated.write_text("v2", encoding="utf-8")
+    k2 = test_cache.key_for(test_file, root=tmp_path)
+
+    assert k1 is not None and k2 is not None
+    assert k1 != k2

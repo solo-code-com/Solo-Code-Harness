@@ -782,9 +782,77 @@ def test_require_type_denies_when_executor_on(capsys):
     assert guard._require_type(1, str, "bad value", False) is False
 
 
-def test_main_ignores_unparseable_input(monkeypatch):
-    monkeypatch.setattr(sys, "stdin", io.StringIO("not json"))
+def test_main_allows_empty_stdin(monkeypatch):
+    monkeypatch.setattr(sys, "stdin", io.StringIO("   \n\t  "))
     assert guard.main() == 0
+
+
+def test_main_denies_unparseable_input(monkeypatch):
+    monkeypatch.setattr(sys, "stdin", io.StringIO("not json"))
+    with pytest.raises(SystemExit) as exc:
+        guard.main()
+    assert exc.value.code == 2
+
+
+def test_main_denies_oversized_stdin(monkeypatch):
+    monkeypatch.setattr(sys, "stdin", io.StringIO("a" * (guard.MAX_STDIN_BYTES + 1)))
+    with pytest.raises(SystemExit) as exc:
+        guard.main()
+    assert exc.value.code == 2
+
+
+def test_gate_guard_node_fail_closed_stdin():
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for parity test"
+    script = (
+        Path(__file__).resolve().parent.parent
+        / ".kilo"
+        / "hooks"
+        / "pre-tool-use"
+        / "gate-guard.js"
+    )
+
+    def run_node(data: str) -> int:
+        proc = subprocess.run(
+            [node, str(script)],
+            input=data,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+        return proc.returncode
+
+    assert run_node("   \n") == 0
+    assert run_node("{not json") == 2
+    assert run_node("x" * (1024 * 1024 + 10)) == 2
+
+
+def test_hooks_json_shell_matcher_covers_gate_guard_tools():
+    import re
+
+    repo_root = Path(__file__).resolve().parent.parent
+    js = (repo_root / ".kilo" / "hooks" / "pre-tool-use" / "gate-guard.js").read_text(
+        encoding="utf-8"
+    )
+    match = re.search(r"const SHELL_TOOLS = new Set\(\[(.*?)\]\);", js, re.S)
+    assert match is not None
+    shell_tools = set(re.findall(r"'([^']+)'", match.group(1)))
+    assert shell_tools
+
+    hooks = json.loads(
+        (repo_root / ".kilo" / "hooks" / "hooks.json").read_text(encoding="utf-8")
+    )
+    by_id = {entry["id"]: entry for entry in hooks["hooks"]["PreToolUse"]}
+    for hook_id in ("pre:gate-guard", "pre:hookify-bash"):
+        matcher = by_id[hook_id]["matcher"]
+        matched = set(matcher.split("|"))
+        assert shell_tools <= matched, f"{hook_id} missing: {shell_tools - matched}"
 
 
 def test_main_treats_null_tool_input_as_empty(monkeypatch):

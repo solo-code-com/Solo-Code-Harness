@@ -103,7 +103,15 @@ def load_pricing(pricing_path: Path | None = None) -> dict[str, dict[str, float]
     """
     path = pricing_path or (ROOT / "tools" / "config" / "model-pricing.json")
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        if path.is_file():
+            raw = path.read_text(encoding="utf-8")
+        elif pricing_path is None:
+            from tools import _common
+
+            raw = _common.read_package_config("model-pricing.json")
+        else:
+            return {}
+        payload = json.loads(raw)
     except (OSError, ValueError, UnicodeDecodeError):
         return {}
     models = payload.get("models")
@@ -443,7 +451,8 @@ def _build_recommendations(report: dict[str, Any]) -> list[dict[str, str]]:
 def mine(root: Path = ROOT) -> dict[str, Any]:
     """Mine all operational logs under `root/.solocode/` and return a report dict."""
     solocode_dir = root / ".solocode"
-    pricing = load_pricing(root / "tools" / "config" / "model-pricing.json")
+    root_pricing = root / "tools" / "config" / "model-pricing.json"
+    pricing = load_pricing(root_pricing if root_pricing.is_file() else None)
 
     total_runs = 0
     malformed_rows = 0

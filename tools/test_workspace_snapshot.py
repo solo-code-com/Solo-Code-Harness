@@ -410,7 +410,13 @@ def test_snapshot_uses_cached_hash_without_reading_the_file(tmp_path, monkeypatc
     first = workspace_snapshot.snapshot_workspace(ws)
     st = target.stat()
     cache = workspace_snapshot.load_stat_cache(ws)
-    assert cache["a.txt"] == (st.st_mtime_ns, st.st_size, first["a.txt"])
+    assert cache["a.txt"] == (
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+        st.st_size,
+        st.st_ino,
+        first["a.txt"],
+    )
 
     real_open = Path.open
 
@@ -491,13 +497,15 @@ def test_snapshot_survives_an_unwritable_stat_cache_path(tmp_path):
     [
         "not-a-list",
         [1, 2],
-        [1, 2, "a" * 64, "extra"],
-        [True, 2, "a" * 64],
-        [1, "not-an-int", "a" * 64],
-        [1, True, "a" * 64],
-        [1, 2, 123],
-        [1, 2, "short"],
-        [1, 2, "g" * 64],
+        [1, 2, "a" * 64],
+        [1, 2, 3, 4, "a" * 64, "extra"],
+        [True, 2, 3, 4, "a" * 64],
+        [1, "not-an-int", 3, 4, "a" * 64],
+        [1, 2, True, 4, "a" * 64],
+        [1, 2, 3, "not-an-int", "a" * 64],
+        [1, 2, 3, 4, 123],
+        [1, 2, 3, 4, "short"],
+        [1, 2, 3, 4, "g" * 64],
     ],
 )
 def test_valid_stat_cache_entry_rejects_malformed_entries(value):
@@ -505,9 +513,11 @@ def test_valid_stat_cache_entry_rejects_malformed_entries(value):
 
 
 def test_valid_stat_cache_entry_accepts_a_well_formed_entry():
-    assert workspace_snapshot._valid_stat_cache_entry([1, 2, "a" * 64]) == (
+    assert workspace_snapshot._valid_stat_cache_entry([1, 2, 3, 4, "a" * 64]) == (
         1,
         2,
+        3,
+        4,
         "a" * 64,
     )
 
@@ -530,11 +540,11 @@ def test_load_stat_cache_skips_a_non_string_key(tmp_path, monkeypatch):
     cache_path.write_text("{}", encoding="utf-8")
 
     def _fake_loads(_raw):
-        return {1: [1, 2, "c" * 64], "a.txt": [3, 4, "b" * 64]}
+        return {1: [1, 2, 3, 4, "c" * 64], "a.txt": [3, 4, 5, 6, "b" * 64]}
 
     monkeypatch.setattr(workspace_snapshot.json, "loads", _fake_loads)
 
-    assert workspace_snapshot.load_stat_cache(ws) == {"a.txt": (3, 4, "b" * 64)}
+    assert workspace_snapshot.load_stat_cache(ws) == {"a.txt": (3, 4, 5, 6, "b" * 64)}
 
 
 def test_save_stat_cache_swallows_replace_error_and_removes_temp(tmp_path, monkeypatch):
@@ -551,10 +561,54 @@ def test_save_stat_cache_swallows_replace_error_and_removes_temp(tmp_path, monke
 
     monkeypatch.setattr(workspace_snapshot, "os", _FakeOs)
 
-    workspace_snapshot.save_stat_cache(ws, {"a.txt": (1, 2, "a" * 64)})
+    workspace_snapshot.save_stat_cache(ws, {"a.txt": (1, 2, 3, 4, "a" * 64)})
 
     assert not workspace_snapshot.stat_cache_path(ws).exists()
     assert list((ws / ".solocode").iterdir()) == []
+
+
+def test_snapshot_rehashes_same_size_same_mtime_when_ctime_or_ino_differs(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    target = ws / "a.txt"
+    target.write_text("alpha", encoding="utf-8")
+    st = target.stat()
+    cache_path = workspace_snapshot.stat_cache_path(ws)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    stale_sha = "0" * 64
+    cache_path.write_text(
+        json.dumps(
+            {
+                "a.txt": [
+                    st.st_mtime_ns,
+                    st.st_ctime_ns + 1,
+                    st.st_size,
+                    st.st_ino,
+                    stale_sha,
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    snap = workspace_snapshot.snapshot_workspace(ws)
+    assert snap["a.txt"] == hashlib.sha256(b"alpha").hexdigest()
+
+    cache_path.write_text(
+        json.dumps(
+            {
+                "a.txt": [
+                    st.st_mtime_ns,
+                    st.st_ctime_ns,
+                    st.st_size,
+                    st.st_ino + 1,
+                    stale_sha,
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    snap2 = workspace_snapshot.snapshot_workspace(ws)
+    assert snap2["a.txt"] == hashlib.sha256(b"alpha").hexdigest()
 
 
 def test_snapshot_skips_an_os_walk_filename_that_is_not_a_file(tmp_path, monkeypatch):

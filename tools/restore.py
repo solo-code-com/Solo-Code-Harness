@@ -444,15 +444,23 @@ def capture(
                 if (
                     cached is not None
                     and cached[0] == st.st_mtime_ns
-                    and cached[1] == file_size
-                    and _existing_blob(abs_root, cached[2]) is not None
+                    and cached[1] == st.st_ctime_ns
+                    and cached[2] == file_size
+                    and cached[3] == st.st_ino
+                    and _existing_blob(abs_root, cached[4]) is not None
                 ):
                     # The source stat is unchanged and the blob is already stored:
                     # no need to read the file again.
-                    digest = cached[2]
+                    digest = cached[4]
                 if digest is None:
                     digest = _store_blob(abs_root, item_path)
-                    cache[rel_str] = (st.st_mtime_ns, file_size, digest)
+                    cache[rel_str] = (
+                        st.st_mtime_ns,
+                        st.st_ctime_ns,
+                        file_size,
+                        st.st_ino,
+                        digest,
+                    )
                     cache_changed = True
                 total_bytes += file_size
                 entries.append(

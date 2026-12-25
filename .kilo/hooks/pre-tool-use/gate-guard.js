@@ -1082,12 +1082,21 @@ process.stdin.on('end', () => {
   process.stdout.write(raw);
 
   if (truncated) {
-    process.stderr.write('[GateGuard] Input truncated (>1MB) — allowing, cannot inspect\n');
+    process.stderr.write('[GateGuard] BLOCKED: Input truncated (>1MB) — cannot inspect (fail-closed)\n');
+    process.exit(2);
+  }
+
+  if (!raw.trim()) {
     process.exit(0);
   }
 
   let input;
-  try { input = JSON.parse(raw); } catch { process.exit(0); }
+  try {
+    input = JSON.parse(raw);
+  } catch {
+    process.stderr.write('[GateGuard] BLOCKED: Malformed JSON payload — cannot inspect (fail-closed)\n');
+    process.exit(2);
+  }
 
   // Cross-platform shell tool names
   const SHELL_TOOLS = new Set([

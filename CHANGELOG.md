@@ -3,6 +3,14 @@
 Release notes for Solo-Code Harness. The heading version matches the git tag and
 the `[harness] version` recorded in `.harness.lock`. Entries start at v4.4.0.
 
+## [v4.5.1] - 2026-12-25
+
+### Fixed
+- **Zipapp config & runtime paths (`tools/router.py`, `tools/meter.py`, `tools/log_miner.py`)**: Load `model-roles.json` and `model-pricing.json` from inside `solocode.pyz` when the target project lacks `tools/config/`, including `log_miner.mine()`. Write `route-decisions.jsonl` under `Path.cwd()/.solocode/` when running from a `.pyz`.
+- **Fail-closed guard stdin (`tools/guard_hook.py`, `.kilo/hooks/pre-tool-use/gate-guard.js`)**: Deny with exit code `2` on malformed JSON or payloads exceeding `1 MiB` while keeping empty/whitespace stdin allowed (`0`).
+- **Shell matcher parity (`.kilo/hooks/hooks.json`)**: Expanded `pre:gate-guard` and `pre:hookify-bash` matchers to cover all shell tools in `gate-guard.js` (`Bash|bash|run_command|execute|runCommand|terminal|execute_command|shell|RunCommand`).
+- **Test cache false-green hardening (`tools/affected_tests.py`, `tools/test_cache.py`, `tools/coverage_gate.py`, `tools/workspace_snapshot.py`, `tools/restore.py`)**: Track static literal `import_module`/`load_sibling`/`_load_sibling` edges, route dynamic-import tests to `repo_tree_key`, remove global `repo_tree_key` memoization, and upgrade stat cache keys to `(mtime_ns, ctime_ns, size, ino, sha256)`.
+
 ## [v4.5.0] - 2026-12-25
 
 ### Added

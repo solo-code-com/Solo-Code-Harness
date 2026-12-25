@@ -1071,12 +1071,22 @@ def _require_type(
     return False
 
 
+MAX_STDIN_BYTES = 1024 * 1024
+
+
 def main() -> int:
+    raw = sys.stdin.read(MAX_STDIN_BYTES + 1)
+    if len(raw.encode("utf-8", errors="replace")) > MAX_STDIN_BYTES:
+        deny(
+            f"tool call payload exceeds the {MAX_STDIN_BYTES}-byte stdin read cap, "
+            "so it cannot be inspected (fail-closed)."
+        )
+    if not raw.strip():
+        return 0
     try:
-        raw = sys.stdin.read()
         payload = json.loads(raw)
     except (json.JSONDecodeError, ValueError):
-        return 0  # No parseable input — do not block.
+        deny("malformed JSON tool call payload cannot be inspected (fail-closed).")
 
     # The toggle is read before the payload is inspected: when executor mode is
     # OFF the gate is disabled, and a malformed payload cannot produce a write,

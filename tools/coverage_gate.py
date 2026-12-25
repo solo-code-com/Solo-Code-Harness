@@ -486,12 +486,27 @@ def _run_cached_whole_suite() -> dict[str, float] | None:
     keys: dict[str, str] = {}
     hits: list[tuple[str, dict, dict]] = []
     to_run: list[str] = []
+    # Compute at most once per run instead of global memoization so mid-process
+    # edits never reuse a stale repo_tree_key, and skip git when no test needs it.
+    repo_key_computed = False
+    repo_key: str | None = None
     for path in test_files:
         rel = _to_posix_relative(path)
         if test_cache.is_uncacheable(path):
             to_run.append(rel)
             continue
-        key = test_cache.key_for(path, root=ROOT)
+        needs_repo_key = test_cache.is_repo_wide(path)
+        if not needs_repo_key:
+            affected_mod = test_cache._affected_tests_module()
+            if hasattr(affected_mod, "has_dynamic_import"):
+                needs_repo_key = affected_mod.has_dynamic_import(path)
+        if needs_repo_key and not repo_key_computed:
+            repo_key = test_cache.repo_tree_key(ROOT)
+            repo_key_computed = True
+        if needs_repo_key:
+            key = test_cache.key_for(path, root=ROOT, repo_key=repo_key)
+        else:
+            key = test_cache.key_for(path, root=ROOT)
         if key is None:
             to_run.append(rel)
             continue

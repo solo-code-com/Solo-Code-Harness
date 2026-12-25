@@ -241,10 +241,32 @@ def check_pyz(
             timeout=30,
             check=False,
         )
+        router_proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            [
+                sys.executable,
+                str(archive.resolve()),
+                "router",
+                "fix login",
+                "--dry-run",
+            ],
+            cwd=tmp,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
     if proc.returncode != 0:
         errors.append(f"--help exited {proc.returncode}: {proc.stderr.strip()}")
     if "usage: solocode.pyz" not in proc.stdout:
         errors.append("--help output missing usage header")
+    if router_proc.returncode != 0:
+        errors.append(
+            f"router exited {router_proc.returncode}: {router_proc.stderr.strip()}"
+        )
+    if "model-roles:unreadable" in router_proc.stdout:
+        errors.append("router reported model-roles:unreadable inside zipapp")
     return not errors, errors
 
 

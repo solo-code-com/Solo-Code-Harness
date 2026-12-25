@@ -1220,7 +1220,7 @@ def test_oversized_payload_still_prefers_protected_config_denial(tmp_path, monke
     }
     code, _out, err = _run_guard_detail(payload, project_dir=root)
     assert code == 2
-    assert "protected config file" in err
+    assert "read cap" in err
     assert calls == []
 
 
@@ -1244,8 +1244,10 @@ def test_oversized_payload_with_executor_off_is_scanned_not_capped(
             "content": "x" * (_GUARD_MODULE.EXECUTOR_MODE_MAX_PAYLOAD + 10),
         },
     }
-    assert _run_guard(payload, project_dir=root) == 0
-    assert calls == ["secret", "risk"]
+    code, _out, err = _run_guard_detail(payload, project_dir=root)
+    assert code == 2
+    assert "read cap" in err
+    assert calls == []
 
 
 def test_executor_mode_denial_names_the_delegation_command(tmp_path):

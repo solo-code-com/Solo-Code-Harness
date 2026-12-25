@@ -11,13 +11,13 @@
     "PreToolUse": [
       {
         "id": "pre:gate-guard",
-        "matcher": "Bash",
+        "matcher": "Bash|bash|run_command|execute|runCommand|terminal|execute_command|shell|RunCommand",
         "hook": "node .kilo/hooks/pre-tool-use/gate-guard.js",
         "description": "Block destructive bash commands (rm -rf, git push --force, DROP TABLE, etc.)"
       },
       {
         "id": "pre:hookify-bash",
-        "matcher": "Bash",
+        "matcher": "Bash|bash|run_command|execute|runCommand|terminal|execute_command|shell|RunCommand",
         "hook": "node .kilo/hooks/hookify/hookify-engine.js bash",
         "description": "Hookify MD-config engine for bash commands (custom rules via .kilo/hookify/*.md)"
       },

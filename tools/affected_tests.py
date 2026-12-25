@@ -270,6 +270,18 @@ def _dependencies_uncached(path: Path) -> set[str]:
             for alias in node.names:
                 if alias.name in local:
                     deps.add(alias.name)
+        elif isinstance(node, ast.Call) and node.args:
+            func_name = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else ""
+            )
+            if func_name in ("import_module", "load_sibling", "_load_sibling"):
+                arg0 = node.args[0]
+                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                    deps.update(_names_for(arg0.value, local))
 
     # Path literals: "tools/garden.py"
     for text in _literal_paths(tree):
@@ -298,6 +310,46 @@ def _dependencies_uncached(path: Path) -> set[str]:
 
     deps.discard(_module_name(path))
     return deps
+
+
+def has_dynamic_import(path: Path) -> bool:
+    """True when `path` calls a dynamic loader with a non-literal target.
+
+    Detects `import_module`, `runpy.run_module`, `runpy.run_path`, and
+    `spec_from_file_location` whose target argument cannot be statically
+    resolved to a string literal or module-level literal path constant.
+    """
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return False
+
+    names = _module_level_names(tree)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func_name = (
+            node.func.id
+            if isinstance(node.func, ast.Name)
+            else node.func.attr
+            if isinstance(node.func, ast.Attribute)
+            else ""
+        )
+        if func_name in ("import_module", "run_module", "run_path"):
+            if not node.args:
+                return True
+            arg0 = node.args[0]
+            if not (isinstance(arg0, ast.Constant) and isinstance(arg0.value, str)):
+                return True
+        elif func_name == "spec_from_file_location":
+            if len(node.args) < 2:
+                return True
+            arg1 = node.args[1]
+            if isinstance(arg1, ast.Name) and arg1.id in names:
+                continue
+            if _trailing_py_literal(arg1) is None:
+                return True
+    return False
 
 
 def build_graph() -> dict[str, set[str]]:

@@ -31,17 +31,30 @@ USAGE_GLOB = "*-usage.jsonl"
 HUMAN_UNITS = "USD"
 
 
+_DEFAULT_PRICING_PATH = ROOT / "tools" / "config" / "model-pricing.json"
+
+
 def load_pricing(
-    path: Path = ROOT / "tools" / "config" / "model-pricing.json",
+    path: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Return the pricing table's ``models`` mapping, or {} when unusable.
 
     A missing or unreadable file and any malformed JSON are all treated the
-    same: no price is known, so no cost is estimated from them.
+    same: no price is known, so no cost is estimated from them. When `path` is
+    omitted, reads from disk first and falls back to the zipapp archive config.
     """
+    target = _DEFAULT_PRICING_PATH if path is None else Path(path)
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        if target.is_file():
+            raw = target.read_text(encoding="utf-8")
+        elif path is None:
+            from tools import _common
+
+            raw = _common.read_package_config("model-pricing.json")
+        else:
+            return {}
+        payload = json.loads(raw)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return {}
     models = payload.get("models") if isinstance(payload, dict) else None
     return models if isinstance(models, dict) else {}

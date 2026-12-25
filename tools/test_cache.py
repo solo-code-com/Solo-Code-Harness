@@ -81,7 +81,6 @@ REPO_TREE_SKIP = (
 )
 
 _AFFECTED_MODULE = None
-_REPO_TREE_KEY_CACHE: dict[str, str | None] = {}
 
 
 def is_ci(environ: dict[str, str] | None = None) -> bool:
@@ -108,8 +107,8 @@ def is_uncacheable(test_file: Path | str) -> bool:
 
 
 def clear_repo_tree_cache() -> None:
-    """Drop the per-root memo (tests edit a temp tree between key calls)."""
-    _REPO_TREE_KEY_CACHE.clear()
+    """No-op kept for backward compatibility (repo_tree_key is never memoized)."""
+    return None
 
 
 def _git_head(base: Path) -> str | None:
@@ -131,25 +130,16 @@ def _git_head(base: Path) -> str | None:
 
 
 def repo_tree_key(root: Path | None = None) -> str | None:
-    """Key over the whole repo tree, git HEAD, and global inputs; memoized."""
+    """Key over the whole repo tree, git HEAD, and global inputs (never memoized)."""
     base = ROOT if root is None else Path(root)
-    try:
-        cache_key = str(base.resolve())
-    except OSError:
-        cache_key = str(base)
-    if cache_key in _REPO_TREE_KEY_CACHE:
-        return _REPO_TREE_KEY_CACHE[cache_key]
     try:
         snapshot = workspace_snapshot.snapshot_workspace(base)
     except Exception:  # noqa: BLE001 - cache keys are fail-open, never crash
-        _REPO_TREE_KEY_CACHE[cache_key] = None
         return None
     if not isinstance(snapshot, dict):
-        _REPO_TREE_KEY_CACHE[cache_key] = None
         return None
     head = _git_head(base)
     if head is None:
-        _REPO_TREE_KEY_CACHE[cache_key] = None
         return None
     lines = []
     for path, digest in sorted(snapshot.items()):
@@ -169,9 +159,7 @@ def repo_tree_key(root: Path | None = None) -> str | None:
     lines.append(f"lock={_digest_or_marker(base / '.harness.lock')}")
     lines.append(f"head={head}")
     lines.append(f"global={global_digest(base)}")
-    result = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
-    _REPO_TREE_KEY_CACHE[cache_key] = result
-    return result
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
 
 
 repo_tree_key.cache_clear = clear_repo_tree_cache
@@ -278,14 +266,19 @@ def dependency_files(test_path: Path, root: Path | None = None) -> set[Path]:
     return files
 
 
-def key_for(test_path: Path | str, root: Path | None = None) -> str | None:
+def key_for(
+    test_path: Path | str,
+    root: Path | None = None,
+    *,
+    repo_key: str | None = None,
+) -> str | None:
     """Content-addressed key for one test file; None means treat as a miss."""
     base = ROOT if root is None else Path(root)
     path = Path(test_path)
     if not path.is_absolute():
         path = base / path
     if is_repo_wide(path):
-        tree_key = repo_tree_key(base)
+        tree_key = repo_key if repo_key is not None else repo_tree_key(base)
         if tree_key is None:
             return None
         rel = _repo_relative(path, base)
@@ -293,6 +286,21 @@ def key_for(test_path: Path | str, root: Path | None = None) -> str | None:
             "\n".join(["repo-wide", tree_key, rel]).encode("utf-8")
         ).hexdigest()
     files = dependency_files(path, base)
+    affected = _affected_tests_module()
+    _loader_helpers = frozenset(
+        {"_common.py", "_delegate_core.py", "post_run_checks.py"}
+    )
+    if hasattr(affected, "has_dynamic_import") and any(
+        candidate.name not in _loader_helpers and affected.has_dynamic_import(candidate)
+        for candidate in files
+    ):
+        tree_key = repo_key if repo_key is not None else repo_tree_key(base)
+        if tree_key is None:
+            return None
+        rel = _repo_relative(path, base)
+        return hashlib.sha256(
+            "\n".join(["dynamic-repo-wide", tree_key, rel]).encode("utf-8")
+        ).hexdigest()
     test_rel = _repo_relative(path, base)
     entries = []
     mentions_lock = False
