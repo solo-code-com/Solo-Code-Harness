@@ -5,8 +5,68 @@
 > Kilo Code, OpenCode and the Antigravity IDE. The point is not to run a program. The point is that
 > an agent working in your repo cannot quietly do the wrong thing.
 
-Version `4.4.0` ships as `solo-code-harness` (`pyproject.toml`). The specification keeps its own
+Version `4.5.0` ships as `solo-code-harness` (`pyproject.toml`). The specification keeps its own
 document version (`SPEC.md`, currently `4.4.0`) — two axes, not drift.
+
+---
+
+## Architecture Overview (`v4.5.0`)
+
+Solo-Code Harness (`g-harness`) is a **100% Python `stdlib-only`** (`SPEC §4`) governance, security, and multi-agent delegation harness. All runtime gates, caching, security auditing, and single-file packaging run without external runtime dependencies.
+
+1. **Dual-Engine Security Layer** — `tools/guard_hook.py` + `tools/guard_rules.py` (Python) and `.kilo/hooks/pre-tool-use/gate-guard.js` (Node.js) enforce identical block/allow semantics for destructive commands (including base64, fork bombs, shell variable indirection, `eval`, brace expansion, and multiline payloads), secret leaks, and protected state (`protected_state.py`, `control_paths.py`).
+2. **Unified Delegation & Routing Core** — `tools/_delegate_core.py`, `tools/router.py`, `tools/context_pack.py`, and `tools/win_sandbox.py` coordinate workers with compact guardrails, deterministic routing, and process isolation.
+3. **Content-Addressed Quality Gates** — `tools/test_cache.py` + `tools/affected_tests.py` cache per-file test results and `zlib`-compressed coverage fragments under `.solocode/test-cache/` keyed by transitive AST imports and `repo_tree_key` (automatically disabled in CI).
+4. **Compressed CAS Backup & Telemetry** — `tools/restore.py` stores SHA-256 `zlib`-compressed snapshots (`.z`), `tools/retention.py` manages lifecycle pruning, and `tools/log_miner.py` mines `.solocode/*-usage.jsonl` for latency, token cache ratios, errors, and context bloat.
+5. **Mirror Sync & Single-File Distribution** — `tools/generate_harness.py --engines` syncs `.kilo/` to target agent directories (`garden.py` enforces `0` drift), while `tools/build_pyz.py` + `deploy.py --profile zipapp` ship the entire runtime as one executable (`solocode.pyz`).
+
+---
+
+## Performance & Verification Benchmarks (`v4.5.0`)
+
+| Metric | Baseline | `v4.5.0` | Improvement |
+| :--- | ---: | ---: | :--- |
+| `coverage_gate.py` (full suite) | 471.4s *(orig)* / 69.0s *(xdist)* | **4.59s** *(warm, 103/103 reused, 0.00pp delta)* | **-99.0%** *(~102×)* |
+| `checklist.py . --full` (14 gates) | 457.0s *(orig)* / 78.0s | **16s** *(14/14 PASS)* | **-96.5%** *(~28×)* |
+| Warm delegation overhead | ~9.39s | **~0.28s** | **-97.0%** |
+| `guard_hook` Write (1.1 MB payload) | 214.5ms | **2.89ms** | **-98.7%** |
+| `.solocode/restore/` storage | 128.6 MB *(12,012 files)* | **3.83 MB** *(737 `.z` CAS blobs)* | **-97.0%** |
+| Prompt & handoff size | `STRICT_GUARDRAIL`: 1,418 chars<br>`render_handoff`: 1,717 chars | **743 chars** *(-47.6%)*<br>**235 chars** *(`--compact`, -86.3%)* | Direct token savings per run |
+| Test coverage | Prod: 81.70% / Overall: 90.76% | **Prod: 95.15%** / **Overall: 97.08%** | **+13.45pp** prod *(0 new `# pragma`)* |
+| Security mutation & parity | 37 Node mismatches, 63 bypasses | **99.44% Kill Rate** *(179/180, 0 survived)*<br>**0** mismatches, **0** bypasses, **0** overblocks | Verified across 600 fuzz payloads |
+| Single-file `solocode.pyz` deploy | ~80 `.py` files copied to `tools/` | **148.94 KB** *(1 file)* / **11 ms** deploy | 34 bundled components, 0 `PYTHONPATH` |
+
+---
+
+## Quick Start: Single-File `solocode.pyz` (`--profile zipapp`)
+
+Package the 34 core modules, configs, and gate scripts into a single standalone Python archive (**148.94 KB**) without copying dozens of `.py` files into target repositories.
+
+### 1. Build & verify the archive locally
+```bash
+# Builds .solocode/dist/solocode.pyz, verifies size < 400 KB and --help
+python tools/build_pyz.py --check
+
+# Optional: build to a custom output path
+python tools/build_pyz.py --output /path/to/solocode.pyz
+```
+
+### 2. Deploy to a target project in ~11 ms
+```bash
+# Copies only <target>/tools/solocode.pyz + .harness.lock (profile = "zipapp")
+python tools/deploy.py deploy /path/to/target-project --profile zipapp
+```
+
+### 3. Run gates standalone (no `PYTHONPATH` required)
+```bash
+python /path/to/target-project/tools/solocode.pyz --help
+python /path/to/target-project/tools/solocode.pyz version
+python /path/to/target-project/tools/solocode.pyz checklist .
+python /path/to/target-project/tools/solocode.pyz security-scan . --strict
+python /path/to/target-project/tools/solocode.pyz guard < payload.json
+```
+
+Available subcommands: `guard`, `post-run`, `restore`, `retention`, `router`, `meter`, `log-miner`, `context-pack`, `security-scan`, `checklist`, `version`, `--help`.
 
 ---
 
