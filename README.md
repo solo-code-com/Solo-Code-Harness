@@ -487,6 +487,70 @@ Repository: <https://github.com/solo-code-com/Solo-Code-Harness> (MIT).
 > Antigravity IDE. Mục tiêu không phải chạy một chương trình, mà là để agent làm việc trong repo của
 > bạn không thể âm thầm làm điều sai.
 
+Phiên bản **`4.5.0`** được phân phối dưới tên `solo-code-harness` (`pyproject.toml`).
+
+---
+
+## Tổng quan kiến trúc (`v4.5.0`)
+
+Solo-Code Harness (`g-harness`) là lớp quản trị, bảo mật và điều phối đa agent **100% Python `stdlib-only`** (`SPEC §4`). Mọi cổng kiểm chứng, cache, kiểm toán bảo mật và đóng gói đơn file đều chạy mà không cần phụ thuộc ngoài.
+
+1. **Lớp bảo mật hai engine** — `tools/guard_hook.py` + `tools/guard_rules.py` (Python) và `.kilo/hooks/pre-tool-use/gate-guard.js` (Node.js) đồng nhất quy tắc chặn/cho qua cho lệnh phá hoại (kể cả base64, fork bomb, biến shell gián tiếp, `eval`, brace expansion, lệnh nhiều dòng), rò rỉ secret và trạng thái bảo vệ (`protected_state.py`, `control_paths.py`).
+2. **Lõi điều phối & định tuyến hợp nhất** — `tools/_delegate_core.py`, `tools/router.py`, `tools/context_pack.py` và `tools/win_sandbox.py` điều phối worker với guardrail gọn nhẹ, định tuyến xác định và cô lập tiến trình.
+3. **Cổng chất lượng theo địa chỉ nội dung** — `tools/test_cache.py` + `tools/affected_tests.py` lưu cache kết quả test và mảnh coverage nén `zlib` dưới `.solocode/test-cache/` theo import AST bắc cầu và `repo_tree_key` (tự tắt trong CI).
+4. **Sao lưu CAS nén & đo lường** — `tools/restore.py` lưu snapshot nén `zlib` theo SHA-256 (`.z`), `tools/retention.py` quản lý dọn dẹp vòng đời, và `tools/log_miner.py` đào log `.solocode/*-usage.jsonl` để đo latency, tỉ lệ cache token, lỗi và độ phình context.
+5. **Đồng bộ mirror & phân phối đơn file** — `tools/generate_harness.py --engines` đồng bộ `.kilo/` sang thư mục các engine (`garden.py` đảm bảo `0` drift), còn `tools/build_pyz.py` + `deploy.py --profile zipapp` đóng gói toàn bộ runtime thành 1 file thực thi (`solocode.pyz`).
+
+---
+
+## Benchmark hiệu năng & kiểm chứng (`v4.5.0`)
+
+| Chỉ số | Baseline | `v4.5.0` | Cải thiện |
+| :--- | ---: | ---: | :--- |
+| `coverage_gate.py` (full suite) | 471.4s *(gốc)* / 69.0s *(xdist)* | **4.59s** *(warm, 103/103 tái dùng, lệch 0.00pp)* | **-99.0%** *(~102×)* |
+| `checklist.py . --full` (14 cổng) | 457.0s *(gốc)* / 78.0s | **16s** *(14/14 PASS)* | **-96.5%** *(~28×)* |
+| Overhead delegation (warm) | ~9.39s | **~0.28s** | **-97.0%** |
+| `guard_hook` Write (payload 1.1 MB) | 214.5ms | **2.89ms** | **-98.7%** |
+| Dung lượng `.solocode/restore/` | 128.6 MB *(12,012 file)* | **3.83 MB** *(737 blob CAS `.z`)* | **-97.0%** |
+| Kích thước prompt & handoff | `STRICT_GUARDRAIL`: 1,418 chars<br>`render_handoff`: 1,717 chars | **743 chars** *(-47.6%)*<br>**235 chars** *(`--compact`, -86.3%)* | Tiết kiệm token trực tiếp mỗi lượt |
+| Độ phủ kiểm thử | Prod: 81.70% / Overall: 90.76% | **Prod: 95.15%** / **Overall: 97.08%** | **+13.45pp** prod *(0 `# pragma` mới)* |
+| Đột biến bảo mật & parity | 37 lệch Node, 63 bypass | **99.44% Kill Rate** *(179/180, 0 sống sót)*<br>**0** lệch, **0** bypass, **0** overblock | Kiểm chứng trên 600 payload fuzz |
+| Deploy `solocode.pyz` đơn file | ~80 file `.py` chép vào `tools/` | **148.94 KB** *(1 file)* / **11 ms** deploy | 34 thành phần đóng gói, 0 `PYTHONPATH` |
+
+---
+
+## Bắt đầu nhanh: `solocode.pyz` đơn file (`--profile zipapp`)
+
+Đóng gói 34 module cốt lõi, cấu hình và script cổng kiểm chứng thành một file Python độc lập duy nhất (**148.94 KB**) thay vì chép hàng chục file `.py` vào dự án đích.
+
+### 1. Build và kiểm tra file nén cục bộ
+```bash
+# Build .solocode/dist/solocode.pyz, kiểm tra dung lượng < 400 KB và --help
+python tools/build_pyz.py --check
+
+# Tùy chọn: xuất ra đường dẫn khác
+python tools/build_pyz.py --output /path/to/solocode.pyz
+```
+
+### 2. Deploy vào dự án đích (~11 ms)
+```bash
+# Chỉ chép <target>/tools/solocode.pyz + .harness.lock (profile = "zipapp")
+python tools/deploy.py deploy /path/to/target-project --profile zipapp
+```
+
+### 3. Chạy cổng độc lập (không cần `PYTHONPATH`)
+```bash
+python /path/to/target-project/tools/solocode.pyz --help
+python /path/to/target-project/tools/solocode.pyz version
+python /path/to/target-project/tools/solocode.pyz checklist .
+python /path/to/target-project/tools/solocode.pyz security-scan . --strict
+python /path/to/target-project/tools/solocode.pyz guard < payload.json
+```
+
+Các subcommand khả dụng: `guard`, `post-run`, `restore`, `retention`, `router`, `meter`, `log-miner`, `context-pack`, `security-scan`, `checklist`, `version`, `--help`.
+
+---
+
 ## Nó làm gì, nói đơn giản
 
 Bạn giao một việc. Hệ thống chia việc, giao cho AI phù hợp, rồi kiểm tra kết quả trước khi kết quả vào dự án.
