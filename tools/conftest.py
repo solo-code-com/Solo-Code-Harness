@@ -239,6 +239,20 @@ def _post_run_check_modules() -> tuple[object, ...]:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_child_coverage_file(tmp_path_factory, monkeypatch):
+    """Point spawned child pytest/coverage processes at a throwaway data file.
+
+    Tests spawn child pytest and coverage processes that inherit COVERAGE_FILE
+    and coverage's parallel naming. Under --cov-context=test, a child writing
+    non-context data into the parent worker's shard makes the parent unable to
+    read its own contexts ("no such table: context"). A per-test throwaway path
+    under pytest's temp tree keeps child writes out of the parent run data.
+    """
+    throwaway = tmp_path_factory.getbasetemp() / "child-coverage-file"
+    monkeypatch.setenv("COVERAGE_FILE", str(throwaway))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_existing_test_check(request, monkeypatch):
     """A dirty checkout must not fail a test that merely runs a wrapper.
 

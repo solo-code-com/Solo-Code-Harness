@@ -4,6 +4,7 @@ import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
+from tools import failure_ledger
 from tools.failure_ledger import (
     _classify_failure_layer,
     _unpaired_summary,
@@ -855,3 +856,294 @@ def test_cli_propose_fix_json_is_read_only(tmp_path, capsys):
     assert payload["days"] == 7
     assert payload["top_pattern"]["count"] == 1
     assert _snapshot(root) == before
+
+
+def test_parse_iso_variants_and_duration_formatting():
+    assert failure_ledger._parse_iso(None) is None
+    assert failure_ledger._parse_iso("") is None
+    assert failure_ledger._parse_iso("not-a-date") is None
+    naive = failure_ledger._parse_iso("2026-01-01T10:00:00")
+    assert naive is not None and naive.tzinfo is not None
+
+    assert failure_ledger._format_duration(45.7) == "45s"
+    assert failure_ledger._format_duration(90) == "1m"
+    assert failure_ledger._format_duration(3720) == "1h 2m"
+    assert failure_ledger._median([3, 1, 2]) == 2.0
+
+
+def test_read_table_refuses_unknown_table_and_reports_errors():
+    notes: list[str] = []
+    conn = sqlite3.connect(":memory:")
+
+    assert (
+        failure_ledger._read_table(conn, "secrets", ("id",), label="db", notes=notes)
+        == []
+    )
+    assert "not read by this tool" in notes[-1]
+
+    assert (
+        failure_ledger._read_table(conn, "sessions", ("id",), label="db", notes=notes)
+        == []
+    )
+    assert "not found" in notes[-1]
+
+    conn.execute("CREATE TABLE sessions (id TEXT)")
+    assert (
+        failure_ledger._read_table(
+            conn, "sessions", ("id", "missing"), label="db", notes=notes
+        )
+        == []
+    )
+    assert "missing column(s) missing" in notes[-1]
+    conn.close()
+
+    class _Cursor:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return self._rows
+
+    class _FailingConn:
+        def __init__(self, *, fail_pragma=False, fail_select=False):
+            self.fail_pragma = fail_pragma
+            self.fail_select = fail_select
+
+        def execute(self, sql):
+            if sql.startswith("PRAGMA"):
+                if self.fail_pragma:
+                    raise sqlite3.OperationalError("pragma failed")
+                return _Cursor([(0, "id", "TEXT", 0, None, 0)])
+            if self.fail_select:
+                raise sqlite3.OperationalError("select failed")
+            return _Cursor([("row",)])
+
+    notes = []
+    assert (
+        failure_ledger._read_table(
+            _FailingConn(fail_pragma=True),
+            "sessions",
+            ("id",),
+            label="db",
+            notes=notes,
+        )
+        == []
+    )
+    assert "unreadable" in notes[-1]
+
+    notes = []
+    assert (
+        failure_ledger._read_table(
+            _FailingConn(fail_select=True),
+            "sessions",
+            ("id",),
+            label="db",
+            notes=notes,
+        )
+        == []
+    )
+    assert "unreadable" in notes[-1]
+
+    notes = []
+    assert failure_ledger._read_table(
+        _FailingConn(), "sessions", ("id",), label="db", notes=notes
+    ) == [{"id": "row"}]
+
+
+def test_read_db_reports_open_failure(tmp_path, monkeypatch):
+    path = tmp_path / "shared-state.db"
+    path.write_bytes(b"x")
+
+    def boom(_path):
+        raise sqlite3.OperationalError("cannot open")
+
+    monkeypatch.setattr(failure_ledger, "_connect_read_only", boom)
+    notes: list[str] = []
+    assert (
+        failure_ledger._read_db(
+            path, "session_log", ("timestamp",), label="db", notes=notes
+        )
+        == []
+    )
+    assert "cannot open read-only" in notes[-1]
+
+
+def test_read_jsonl_oserror_and_non_dict_lines(tmp_path):
+    class _BadPath:
+        name = "bad.jsonl"
+
+        def is_file(self):
+            return True
+
+        def read_text(self, **_kwargs):
+            raise OSError("denied")
+
+    notes: list[str] = []
+    assert failure_ledger._read_jsonl(_BadPath(), label="bad", notes=notes) == []
+    assert "unreadable" in notes[-1]
+
+    path = tmp_path / "mixed.jsonl"
+    path.write_text('\n[1, 2]\n"text"\n{"ok": 1}\n', encoding="utf-8")
+    notes = []
+    rows = failure_ledger._read_jsonl(path, label="mixed", notes=notes)
+    assert rows == [{"ok": 1}]
+    assert any("skipped 2 malformed" in note for note in notes)
+
+
+def test_usage_failure_reason_ok_false_and_exit(tmp_path):
+    from tools import failure_ledger as fl
+
+    assert fl._usage_failure_reason({"ok": False}) == "ok=false"
+    assert fl._usage_failure_reason({"exit": 2}) == "exit=2"
+    assert fl._usage_failure_reason({"exit": 0}) is None
+
+
+def test_unpaired_start_with_unparsable_timestamp_is_ignored():
+    entry = _unpaired_summary(
+        [{"ts": "bad", "model": "m", "phase": "start", "run_id": "r"}]
+    )
+    assert entry["unpaired_starts"] == 1
+    assert entry["most_recent_start"] is None
+
+
+def test_verification_error_handles_empty_and_bad_json():
+    from tools import failure_ledger as fl
+
+    assert fl._verification_error("") is None
+    assert fl._verification_error("{not json") is None
+    assert fl._verification_error({"error": "boom"}) == "boom"
+    assert fl._verification_error({"error": ""}) is None
+
+
+def test_print_report_branches_with_data(tmp_path, capsys):
+    root = _seed_repo(tmp_path)
+
+    assert main([str(root)]) == 0
+    out = capsys.readouterr().out
+    assert "duration: median" in out
+    assert "opencode/model-b: $0.002000" in out
+
+    failure_ledger.print_report(
+        {
+            "root": str(root),
+            "sessions": {
+                "total": 0,
+                "latest": None,
+                "session_records": 0,
+                "by_engine": {},
+                "by_status": {},
+                "duration": {"count": 0, "median_s": None, "max_s": None},
+            },
+            "failures": {"total": 0, "by_worker": {}, "by_model": {}, "recent": []},
+            "cost": {
+                "by_model": {},
+                "total": 0.0,
+                "metered_rows": 0,
+                "unmetered_rows": 0,
+            },
+            "workers": {},
+            "unpaired": {},
+            "notes": [],
+        }
+    )
+    out = capsys.readouterr().out
+    assert "no session has both start_time and end_time" in out
+    assert "  - none" in out
+
+
+def test_propose_fix_days_zero_without_failures_uses_no_failures_note(tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    proposal = propose_fix(empty, days=0)
+    assert proposal["top_pattern"] is None
+    assert "no failures recorded" in proposal["notes"]
+
+
+def test_print_proposal_human_output(tmp_path, capsys):
+    root = tmp_path / "repo"
+    _write_usage(
+        root,
+        "opencode",
+        [
+            {
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "model": "model/a",
+                "error": "timeout at 0x1",
+            }
+        ],
+    )
+    assert main([str(root), "--propose-fix"]) == 0
+    out = capsys.readouterr().out
+    assert "worker: opencode" in out
+    assert "evidence:" in out
+    assert "timeout at 0x1" in out
+
+
+def test_lock_version_errors_and_non_harness_lines(tmp_path):
+    assert failure_ledger._lock_version(tmp_path) is None
+
+    lock = tmp_path / ".harness.lock"
+    lock.write_text(
+        '; comment\n[shared]\nversion = "9.9.9"\n[harness]\nnot a pair\n',
+        encoding="utf-8",
+    )
+    assert failure_ledger._lock_version(lock) is None
+
+
+def test_sweep_handles_unreadable_lock(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    lock = project / ".harness.lock"
+    lock.write_text('[harness]\nversion = "4.3.1"\n', encoding="utf-8")
+
+    original = failure_ledger.Path.read_text
+
+    def fake_read_text(self, *args, **kwargs):
+        if self.name == ".harness.lock":
+            raise OSError("denied")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(failure_ledger.Path, "read_text", fake_read_text)
+    entries, skipped = sweep(tmp_path, "4.3.1")
+    assert skipped == 0
+    assert len(entries) == 1
+    assert entries[0]["version"] is None
+    assert entries[0]["content_fingerprint"] is None
+
+
+def test_print_sweep_verdicts(tmp_path, capsys):
+    entries = [
+        {
+            "project": "a",
+            "version": "4.3.1",
+            "reference_version": "4.3.1",
+            "matches": True,
+            "content_fingerprint": "sha256:x",
+            "fingerprint_matches": True,
+        },
+        {
+            "project": "b",
+            "version": None,
+            "reference_version": "4.3.1",
+            "matches": None,
+            "content_fingerprint": None,
+            "fingerprint_matches": None,
+        },
+    ]
+    failure_ledger.print_sweep(entries, tmp_path)
+    out = capsys.readouterr().out
+    assert "match" in out
+    assert "fp match" in out
+    assert "unknown" in out
+
+    failure_ledger.print_sweep([], tmp_path)
+    assert "no .harness.lock found" in capsys.readouterr().out
+
+
+def test_cli_sweep_json_and_empty(tmp_path, capsys):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert main(["--sweep", str(empty), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["projects"] == []
+    assert payload["skipped_duplicates"] == 0

@@ -352,3 +352,276 @@ def test_new_slug_list_order_and_output_tail(tmp_path: Path) -> None:
     listed = sp.list_proposals(tmp_path)
     assert [item["slug"] for item in listed] == ["newer", "older"]
     assert len(listed[0]["last_run"]["output"]) == 2000
+
+
+def test_internal_helpers_validation_and_manifest_errors(tmp_path: Path) -> None:
+    """Cover validation branches, time coercion, and manifest read/write errors."""
+    sp = _load_tool()
+
+    assert sp._resolve_now(None).tzinfo is not None
+    naive = datetime(2026, 5, 1, 12, 0, 0)
+    assert sp._resolve_now(naive) == naive.replace(tzinfo=timezone.utc)
+
+    assert sp._parse_iso(None) is None
+    assert sp._parse_iso("   ") is None
+    assert sp._parse_iso("not-a-date") is None
+    assert sp._parse_iso("2026-01-01T00:00:00") == datetime(
+        2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc
+    )
+    assert sp._parse_iso("2026-01-01T00:00:00Z") == datetime(
+        2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc
+    )
+
+    for bad in ["", "   ", "..", "a..b", "a/b", "a\\b", "x" * 41]:
+        with pytest.raises(ValueError):
+            sp._validate_slug(bad)
+    assert sp._validate_slug("ok-slug") == "ok-slug"
+
+    with pytest.raises(ValueError):
+        sp.new_slug(123)
+    with pytest.raises(ValueError):
+        sp.new_slug("!!!")
+
+    assert sp._coerce_text(None) == ""
+    assert sp._coerce_text(b"bytes-text") == "bytes-text"
+    assert sp._combine_output("out", "err") == "out\nerr"
+    assert sp._combine_output(None, None) == ""
+
+    with pytest.raises(FileNotFoundError):
+        sp._read_manifest(tmp_path, "missing")
+
+    base = tmp_path / sp.PROPOSAL_DIR
+    corrupt_dir = base / "corrupt"
+    corrupt_dir.mkdir(parents=True)
+    (corrupt_dir / "proposal.json").write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError):
+        sp._read_manifest(tmp_path, "corrupt")
+
+    list_dir = base / "as-list"
+    list_dir.mkdir(parents=True)
+    (list_dir / "proposal.json").write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError):
+        sp._read_manifest(tmp_path, "as-list")
+
+
+def test_run_canary_empty_timeout_and_oserror(monkeypatch, tmp_path: Path) -> None:
+    sp = _load_tool()
+    ok, out = sp.run_canary(tmp_path, [])
+    assert ok is False
+    assert "non-empty" in out
+
+    def _raise_timeout(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired("cmd", 1, output="timed out", stderr="err")
+
+    monkeypatch.setattr(sp.subprocess, "run", _raise_timeout)
+    ok, out = sp.run_canary(tmp_path, ["cmd"])
+    assert ok is False
+    assert "timeout after 120s" in out
+    assert "timed out" in out
+
+    def _raise_timeout_empty(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired("cmd", 1)
+
+    monkeypatch.setattr(sp.subprocess, "run", _raise_timeout_empty)
+    ok, out = sp.run_canary(tmp_path, ["cmd"])
+    assert ok is False
+    assert out == "[timeout after 120s]"
+
+    def _raise_oserror(*_args, **_kwargs):
+        raise OSError("nope")
+
+    monkeypatch.setattr(sp.subprocess, "run", _raise_oserror)
+    ok, out = sp.run_canary(tmp_path, ["cmd"])
+    assert ok is False
+    assert "canary execution error" in out
+
+
+def test_validate_skill_and_canary_reject_bad_types(tmp_path: Path) -> None:
+    sp = _load_tool()
+    with pytest.raises(ValueError):
+        sp.propose(tmp_path, "bad-text", 123, ["x"], rationale="r")
+    with pytest.raises(ValueError):
+        sp.propose(tmp_path, "bad-canary-str", "text", "echo hi", rationale="r")
+    with pytest.raises(ValueError):
+        sp.propose(tmp_path, "bad-canary-empty", "text", [], rationale="r")
+    with pytest.raises(ValueError):
+        sp.propose(tmp_path, "bad-canary-part", "text", [""], rationale="r")
+    with pytest.raises(ValueError):
+        sp._validate_canary([1])
+
+
+def test_check_keeps_promoted_state_when_canary_stays_green(tmp_path: Path) -> None:
+    sp = _load_tool()
+    sp.propose(
+        tmp_path,
+        "stays-green",
+        "# Skill\nBody.\n",
+        _py_canary("import sys; sys.exit(0)"),
+        rationale="r",
+    )
+    sp.promote(tmp_path, "stays-green")
+    updated = sp.check(tmp_path, "stays-green")
+    assert updated["state"] == "promoted"
+    assert updated["last_run"]["ok"] is True
+
+
+def test_list_proposals_skips_entries_and_handles_corrupt(tmp_path: Path) -> None:
+    sp = _load_tool()
+    assert sp.list_proposals(tmp_path) == []
+
+    base = tmp_path / sp.PROPOSAL_DIR
+    base.mkdir(parents=True)
+    (base / "stray-file.txt").write_text("x", encoding="utf-8")
+    (base / "no-manifest").mkdir()
+    corrupt = base / "corrupt"
+    corrupt.mkdir()
+    (corrupt / "proposal.json").write_text("{bad", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        sp.list_proposals(tmp_path)
+
+
+def test_expired_skips_manifest_without_valid_slug(tmp_path: Path) -> None:
+    sp = _load_tool()
+    base = tmp_path / sp.PROPOSAL_DIR / "nameless"
+    base.mkdir(parents=True)
+    (base / "proposal.json").write_text(
+        json.dumps({"slug": "", "created": "2020-01-01T00:00:00+00:00"}),
+        encoding="utf-8",
+    )
+    assert sp.expired(tmp_path) == []
+
+
+def test_parse_canary_string_variants(monkeypatch) -> None:
+    sp = _load_tool()
+    with pytest.raises(ValueError):
+        sp._parse_canary_string("   ")
+    assert sp._parse_canary_string("echo hi") == ["echo", "hi"]
+
+    monkeypatch.setattr(sp.os, "name", "posix")
+    assert sp._parse_canary_string("echo 'hi there'") == ["echo", "hi there"]
+    with pytest.raises(ValueError):
+        sp._parse_canary_string("'unterminated")
+
+    monkeypatch.setattr(sp.shlex, "split", lambda *_a, **_k: [])
+    with pytest.raises(ValueError):
+        sp._parse_canary_string("echo")
+
+
+def test_cli_main_in_process_commands(tmp_path: Path, capsys) -> None:
+    sp = _load_tool()
+
+    skill = tmp_path / "My Incoming Skill.md"
+    skill.write_text("# Skill\nBody.\n", encoding="utf-8")
+    script_text = "import sys; sys.exit(0)"
+
+    rc = sp.main(
+        [
+            "--root",
+            str(tmp_path),
+            "propose",
+            "--skill",
+            str(skill),
+            "--canary",
+            f'"{sys.executable}" -c "{script_text}"',
+            "--rationale",
+            "why",
+        ]
+    )
+    assert rc == 0
+    assert capsys.readouterr().out.strip() == "my-incoming-skill: proposed"
+
+    rc = sp.main(["--root", str(tmp_path), "list"])
+    assert rc == 0
+    assert "my-incoming-skill" in capsys.readouterr().out
+
+    rc = sp.main(["--root", str(tmp_path), "list", "--json"])
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)[0]["slug"] == "my-incoming-skill"
+
+    rc = sp.main(["--root", str(tmp_path), "check", "my-incoming-skill"])
+    assert rc == 0
+    assert "proposed" in capsys.readouterr().out
+
+    rc = sp.main(["--root", str(tmp_path), "check", "my-incoming-skill", "--json"])
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)["slug"] == "my-incoming-skill"
+
+    rc = sp.main(["--root", str(tmp_path), "promote", "my-incoming-skill"])
+    assert rc == 0
+    assert capsys.readouterr().out.strip().endswith("my-incoming-skill")
+
+    rc = sp.main(["--root", str(tmp_path), "expired"])
+    assert rc == 0
+    assert capsys.readouterr().out == ""
+
+    rc = sp.main(["--root", str(tmp_path), "expired", "--json"])
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out) == []
+
+    empty_root = tmp_path / "empty"
+    empty_root.mkdir()
+    rc = sp.main(["--root", str(empty_root), "list"])
+    assert rc == 0
+    assert capsys.readouterr().out.strip() == "(no proposals)"
+
+
+def test_cli_main_promote_json_and_error_paths(tmp_path: Path, capsys) -> None:
+    sp = _load_tool()
+
+    skill = tmp_path / "skill.md"
+    skill.write_text("# Skill\nBody.\n", encoding="utf-8")
+    rc = sp.main(
+        [
+            "--root",
+            str(tmp_path),
+            "propose",
+            "--slug",
+            "json-promote",
+            "--skill",
+            str(skill),
+            "--canary",
+            f'"{sys.executable}" -c "import sys; sys.exit(0)"',
+            "--rationale",
+            "why",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+
+    rc = sp.main(["--root", str(tmp_path), "promote", "json-promote", "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["slug"] == "json-promote"
+    assert payload["destination"].endswith("json-promote")
+
+    rc = sp.main(
+        [
+            "--root",
+            str(tmp_path),
+            "propose",
+            "--slug",
+            "missing-skill",
+            "--skill",
+            str(tmp_path / "does-not-exist.md"),
+            "--canary",
+            f'"{sys.executable}" -c "import sys; sys.exit(0)"',
+            "--rationale",
+            "why",
+        ]
+    )
+    assert rc == 1
+    assert "[FAIL]" in capsys.readouterr().err
+
+    rc = sp.main(["--root", str(tmp_path), "promote", "does-not-exist"])
+    assert rc == 1
+    assert "[FAIL]" in capsys.readouterr().err
+
+    rc = sp.main(["--root", str(tmp_path), "promote", "json-promote"])
+    assert rc == 2
+    assert "[REFUSED]" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as excinfo:
+        sp.main(["bogus-command"])
+    assert excinfo.value.code == 1

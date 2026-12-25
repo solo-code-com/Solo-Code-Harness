@@ -1954,3 +1954,1152 @@ def test_run_coverage_cleanup_removes_xdist_shards(tmp_path, monkeypatch):
     assert not shard_one.exists()
     assert not shard_two.exists()
     assert not (tmp_path / "coverage.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("payload", "match"),
+    [
+        ({"files": []}, "budget must contain 'files' dict"),
+        ({"platforms": []}, "budget must contain 'platforms' dict"),
+        ({"platforms": {"win32": []}}, "platform win32 must map"),
+        ({"platforms": {"win32": {"tools/a.py": 120}}}, "Invalid coverage"),
+        ({"platforms": {"win32": {"tools/a.py": -1}}}, "Invalid coverage"),
+        ({"platforms": {"win32": {"tools/a.py": "high"}}}, "Invalid coverage"),
+    ],
+)
+def test_load_budget_rejects_bad_shapes(tmp_path, payload, match):
+    bfile = tmp_path / "budget.json"
+    bfile.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        coverage_gate.load_budget(bfile)
+
+
+def test_load_min_total_rejects_non_mapping(tmp_path):
+    bfile = tmp_path / "budget.json"
+    bfile.write_text(json.dumps({"min_total": []}), encoding="utf-8")
+    with pytest.raises(ValueError, match="min_total must map"):
+        coverage_gate.load_min_total(bfile)
+
+
+def test_load_test_counts_missing_file_is_empty(tmp_path):
+    assert coverage_gate.load_test_counts(tmp_path / "missing.json") == {}
+
+
+@pytest.mark.parametrize(
+    ("payload", "match"),
+    [
+        ({"test_counts": []}, "budget must contain a 'test_counts' dict"),
+        ({"test_counts": {"win32": []}}, "test_counts for win32 must map"),
+        ({"test_counts": {"win32": {"tools/test_a.py": True}}}, "Invalid test count"),
+        ({"test_counts": {"win32": {"tools/test_a.py": -1}}}, "Invalid test count"),
+        ({"test_counts": {"win32": {"tools/test_a.py": "3"}}}, "Invalid test count"),
+    ],
+)
+def test_load_test_counts_rejects_bad_shapes(tmp_path, payload, match):
+    bfile = tmp_path / "budget.json"
+    bfile.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        coverage_gate.load_test_counts(bfile)
+
+
+def test_load_test_counts_malformed_json_raises(tmp_path):
+    bfile = tmp_path / "budget.json"
+    bfile.write_text("{ not json", encoding="utf-8")
+    with pytest.raises(ValueError, match="Malformed budget file"):
+        coverage_gate.load_test_counts(bfile)
+
+
+def test_cache_enabled_for_cli_respects_no_cache_and_ci(monkeypatch):
+    monkeypatch.setattr(coverage_gate.test_cache, "is_ci", lambda: False)
+    assert coverage_gate.cache_enabled_for_cli([]) is True
+    assert coverage_gate.cache_enabled_for_cli(["--no-cache"]) is False
+    monkeypatch.setattr(coverage_gate.test_cache, "is_ci", lambda: True)
+    assert coverage_gate.cache_enabled_for_cli([]) is False
+
+
+def test_invoke_run_coverage_falls_back_for_zero_arg_stubs_and_reraises(monkeypatch):
+    monkeypatch.setattr(coverage_gate, "run_coverage", lambda: {"a.py": 1.0})
+    assert coverage_gate._invoke_run_coverage(True) == {"a.py": 1.0}
+
+    def unrelated(use_cache=False):
+        raise TypeError("different problem")
+
+    monkeypatch.setattr(coverage_gate, "run_coverage", unrelated)
+    with pytest.raises(TypeError, match="different problem"):
+        coverage_gate._invoke_run_coverage(True)
+
+
+def test_to_posix_relative_handles_absolute_and_relative_paths(tmp_path):
+    inside = tmp_path / "tools" / "a.py"
+    inside.parent.mkdir()
+    inside.write_text("x = 1\n", encoding="utf-8")
+
+    assert coverage_gate._to_posix_relative(str(inside), tmp_path) == "tools/a.py"
+    outside = coverage_gate._to_posix_relative(
+        str(tmp_path.parent / "outside.py"), tmp_path
+    )
+    assert "\\" not in outside
+    assert outside.endswith("outside.py")
+    assert coverage_gate._to_posix_relative("././tools/a.py") == "tools/a.py"
+    assert coverage_gate._to_posix_relative("tools/a.py") == "tools/a.py"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("def test_ok():\n    pass\n", True),
+        ("async def test_ok():\n    pass\n", True),
+        ("class TestThing:\n    pass\n", True),
+        ("def helper():\n    pass\n", False),
+        ("x = 1\n", False),
+    ],
+)
+def test_contains_tests_detects_test_definitions(tmp_path, source, expected):
+    path = tmp_path / "test_mod.py"
+    path.write_text(source, encoding="utf-8")
+    assert coverage_gate._contains_tests(path) is expected
+
+
+def test_contains_tests_missing_or_unparseable_is_true(tmp_path):
+    assert coverage_gate._contains_tests(tmp_path / "missing.py") is True
+    bad = tmp_path / "bad.py"
+    bad.write_text("def broken(:\n", encoding="utf-8")
+    assert coverage_gate._contains_tests(bad) is True
+
+
+def test_enumerate_test_files_skips_helpers_cache_module_and_dirs(
+    tmp_path, monkeypatch
+):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "test_alpha.py").write_text("def test_a():\n    pass\n", encoding="utf-8")
+    (tools / "test_empty.py").write_text("x = 1\n", encoding="utf-8")
+    (tools / "test_cache.py").write_text("def test_c():\n    pass\n", encoding="utf-8")
+    (tools / "test_bad.py").write_text("def broken(:\n", encoding="utf-8")
+    (tools / "helper.py").write_text("def test_x():\n    pass\n", encoding="utf-8")
+    (tools / "test_dir.py").mkdir()
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+
+    names = [path.name for path in coverage_gate._enumerate_test_files()]
+
+    assert names == ["test_alpha.py", "test_bad.py"]
+
+
+def test_enumerate_test_files_returns_empty_on_glob_oserror(tmp_path, monkeypatch):
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+
+    def boom(self, pattern):
+        raise OSError("no tools dir")
+
+    monkeypatch.setattr(Path, "glob", boom)
+    assert coverage_gate._enumerate_test_files() == []
+
+
+def test_parse_coverage_report_reads_statements_and_lines():
+    payload = {
+        "files": {
+            1: {"summary": {"num_statements": 1}},
+            "tools/non_dict": "bad",
+            "tools/non_summary": {"summary": "bad"},
+            "tools/bool": {"summary": {"num_statements": True}},
+            "tools/non_int": {"summary": {"num_statements": "3"}},
+            "tools/negative": {"summary": {"num_statements": -1}},
+            "tools/missing_num": {"summary": {}},
+            "tools/ok.py": {
+                "summary": {"num_statements": 2},
+                "executed_lines": [1],
+                "missing_lines": [2],
+            },
+            "tools/min.py": {
+                "summary": {"num_statements": 1},
+                "executed_lines": [5],
+            },
+        }
+    }
+
+    result = coverage_gate._parse_coverage_report(payload)
+
+    assert result is not None
+    statements, statement_lines, executed_lines = result
+    assert statements == {"tools/ok.py": 2, "tools/min.py": 1}
+    assert statement_lines == {
+        "tools/ok.py": {1, 2},
+        "tools/min.py": {5},
+    }
+    assert executed_lines == {"tools/ok.py": {1}, "tools/min.py": {5}}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [],
+        {},
+        {"files": []},
+        {"files": {"tools/bad": {"summary": {"num_statements": True}}}},
+        {
+            "files": {
+                "tools/ok.py": {
+                    "summary": {"num_statements": 2},
+                    "executed_lines": "no",
+                }
+            }
+        },
+        {
+            "files": {
+                "tools/ok.py": {
+                    "summary": {"num_statements": 2},
+                    "executed_lines": [True],
+                }
+            }
+        },
+        {
+            "files": {
+                "tools/ok.py": {
+                    "summary": {"num_statements": 2},
+                    "missing_lines": ["x"],
+                }
+            }
+        },
+    ],
+)
+def test_parse_coverage_report_rejects_unusable_payloads(payload):
+    assert coverage_gate._parse_coverage_report(payload) is None
+
+
+def test_production_coverage_from_files_weights_statements_and_skips_tests():
+    files = {
+        "tools/a.py": {"summary": {"num_statements": 10, "covered_lines": 10}},
+        "tools/test_a.py": {"summary": {"num_statements": 100, "covered_lines": 0}},
+        "tools/b.py": {"summary": {"num_statements": 30, "covered_lines": 15}},
+        "tools/zero.py": {"summary": {"num_statements": 0, "covered_lines": 0}},
+        "tools/bad_bool.py": {"summary": {"num_statements": True, "covered_lines": 1}},
+        "tools/bad_cov.py": {"summary": {"num_statements": 2, "covered_lines": True}},
+        "other": "bad",
+    }
+
+    assert coverage_gate._production_coverage_from_files(files) == 62.5
+    assert coverage_gate._production_coverage_from_files([]) is None
+    assert (
+        coverage_gate._production_coverage_from_files(
+            {"tools/test_a.py": {"summary": {"num_statements": 10, "covered_lines": 5}}}
+        )
+        is None
+    )
+
+
+def test_production_coverage_from_fragments_merges_and_skips_tests():
+    fragments = [
+        {
+            "statements": {"tools/a.py": 4, "tools/test_a.py": 10},
+            "executed": {"tools/a.py": [1, 2], "tools/test_a.py": [1]},
+        },
+        "bad",
+        {
+            "statements": {"tools/a.py": 4},
+            "executed": {"tools/a.py": [3, True]},
+        },
+        {
+            "statements": {"tools/bad.py": "no"},
+            "executed": {"tools/a.py": "no"},
+        },
+        {
+            "statements": "bad",
+            "executed": {1: [1], "tools/b.py": [1, 2]},
+        },
+    ]
+
+    assert coverage_gate._production_coverage_from_fragments(fragments) == 75.0
+    assert (
+        coverage_gate._production_coverage_from_fragments(
+            fragments,
+            extra_executed={"tools/a.py": [4, True], 5: [1], "tools/x.py": "bad"},
+            extra_statements={
+                "tools/a.py": 4,
+                "tools/b.py": 0,
+                "tools/bad.py": -1,
+                "tools/bad2.py": True,
+                6: 2,
+            },
+        )
+        == 100.0
+    )
+    assert coverage_gate._production_coverage_from_fragments([]) is None
+
+
+class _CoverageProc:
+    def __init__(self, returncode=0, stdout="", stderr=""):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def _patch_cached_subprocess(
+    tmp_path,
+    monkeypatch,
+    *,
+    batch_payload=None,
+    counts_payload=None,
+    make_data=False,
+    returncode=0,
+    stdout="",
+    stderr="",
+):
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        if batch_payload is not None:
+            prefix = "--cov-report=json:"
+            batch_path = next(
+                (arg[len(prefix) :] for arg in cmd if arg.startswith(prefix)),
+                str(tmp_path / "coverage.json"),
+            )
+            text = (
+                batch_payload
+                if isinstance(batch_payload, str)
+                else json.dumps(batch_payload)
+            )
+            Path(batch_path).write_text(text, encoding="utf-8")
+        if counts_payload is not None:
+            counts_path = Path(kwargs["env"]["HARNESS_TEST_COUNTS_OUT"])
+            text = (
+                counts_payload
+                if isinstance(counts_payload, str)
+                else json.dumps(counts_payload)
+            )
+            counts_path.write_text(text, encoding="utf-8")
+        if make_data:
+            (tmp_path / ".coverage").write_text("", encoding="utf-8")
+        return _CoverageProc(returncode, stdout, stderr)
+
+    monkeypatch.setattr(coverage_gate.subprocess, "run", fake_run)
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    return calls
+
+
+def test_run_cached_whole_suite_all_hits_skips_pytest(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    files = [tmp_path / "tools" / "test_one.py", tmp_path / "tools" / "test_two.py"]
+    monkeypatch.setattr(coverage_gate, "_enumerate_test_files", lambda: files)
+    monkeypatch.setattr(coverage_gate.test_cache, "is_uncacheable", lambda path: False)
+    monkeypatch.setattr(
+        coverage_gate.test_cache, "key_for", lambda path, root=None: "key-" + path.name
+    )
+    by_rel = {
+        "tools/test_one.py": {
+            "statements": {"tools/a.py": 2},
+            "executed": {"tools/a.py": [1]},
+        },
+        "tools/test_two.py": {
+            "statements": {"tools/a.py": 2},
+            "executed": {"tools/a.py": [2]},
+        },
+    }
+
+    def lookup(rel, key):
+        return {"collected_count": 2}, by_rel[rel]
+
+    monkeypatch.setattr(coverage_gate.test_cache, "lookup", lookup)
+    merge_calls = []
+
+    def merge(fragments, collected_counts):
+        merge_calls.append((fragments, collected_counts))
+        return {"tools/a.py": 100.0}, 100.0, dict(collected_counts)
+
+    monkeypatch.setattr(coverage_gate.test_cache, "merge_fragments", merge)
+    monkeypatch.setattr(
+        coverage_gate.subprocess,
+        "run",
+        lambda *a, **k: pytest.fail("all hits must not run pytest"),
+    )
+
+    result = coverage_gate._run_cached_whole_suite()
+
+    assert result == {"tools/a.py": 100.0}
+    assert coverage_gate.LAST_TOTAL_COVERAGE == 100.0
+    assert coverage_gate.LAST_PRODUCTION_COVERAGE == 100.0
+    assert coverage_gate._COLLECTED_COUNTS_CACHE == (
+        None,
+        {"tools/test_one.py": 2, "tools/test_two.py": 2},
+    )
+    assert len(merge_calls) == 1
+    assert len(merge_calls[0][0]) == 2
+    assert capsys.readouterr().out == (
+        "[CACHE] 2/2 test files reused from cache, 0 executed\n"
+    )
+
+
+def test_run_cached_whole_suite_fast_path_merges_extra_coverage(
+    tmp_path, monkeypatch, capsys
+):
+    files = [
+        tmp_path / "tools" / "test_hit.py",
+        tmp_path / "tools" / "test_run.py",
+    ]
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(coverage_gate, "_enumerate_test_files", lambda: files)
+    monkeypatch.setattr(coverage_gate.test_cache, "is_uncacheable", lambda path: False)
+    monkeypatch.setattr(
+        coverage_gate.test_cache,
+        "key_for",
+        lambda path, root=None: "k-hit" if path.name == "test_hit.py" else None,
+    )
+    hit_fragment = {
+        "statements": {"tools/a.py": 2},
+        "executed": {"tools/a.py": [1]},
+    }
+    monkeypatch.setattr(
+        coverage_gate.test_cache,
+        "lookup",
+        lambda rel, key: ({"collected_count": 2}, hit_fragment)
+        if rel == "tools/test_hit.py"
+        else None,
+    )
+    batch_payload = {
+        "files": {
+            "tools/a.py": {
+                "summary": {"num_statements": 4},
+                "executed_lines": [1, 2],
+                "missing_lines": [3],
+            },
+            "tools/test_a.py": {
+                "summary": {"num_statements": 2},
+                "executed_lines": [1],
+                "missing_lines": [],
+            },
+        }
+    }
+    counts_payload = {
+        "tools/test_run.py": 2,
+        "tools/test_bool.py": True,
+        "tools/test_zero.py": 0,
+        "tools/test_str.py": "2",
+    }
+    calls = _patch_cached_subprocess(
+        tmp_path,
+        monkeypatch,
+        batch_payload=batch_payload,
+        counts_payload=counts_payload,
+    )
+    merge_kwargs = []
+
+    def merge(fragments, collected_counts, **kwargs):
+        merge_kwargs.append((fragments, collected_counts, kwargs))
+        return {"tools/a.py": 50.0}, 50.0, {"tools/test_run.py": 2}
+
+    monkeypatch.setattr(coverage_gate.test_cache, "merge_fragments", merge)
+
+    result = coverage_gate._run_cached_whole_suite()
+
+    assert result == {"tools/a.py": 50.0}
+    assert coverage_gate.LAST_TOTAL_COVERAGE == 50.0
+    assert coverage_gate.LAST_PRODUCTION_COVERAGE == 50.0
+    assert coverage_gate._COLLECTED_COUNTS_CACHE == (
+        None,
+        {"tools/test_run.py": 2},
+    )
+    assert len(merge_kwargs) == 1
+    assert merge_kwargs[0][1] == {"tools/test_hit.py": 2, "tools/test_run.py": 2}
+    assert merge_kwargs[0][2]["extra_statements"] == {
+        "tools/a.py": 4,
+        "tools/test_a.py": 2,
+    }
+    assert "--cov-context=test" not in calls[0][0]
+    assert calls[0][1]["env"]["COVERAGE_CORE"] == "sysmon"
+    assert "1 executed" in capsys.readouterr().out
+
+
+def test_run_cached_whole_suite_context_path_stores_fragments(
+    tmp_path, monkeypatch, capsys
+):
+    files = [
+        tmp_path / "tools" / "test_hit.py",
+        tmp_path / "tools" / "test_uncacheable.py",
+        tmp_path / "tools" / "test_run.py",
+        tmp_path / "tools" / "test_skipped.py",
+    ]
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(coverage_gate, "_enumerate_test_files", lambda: files)
+    monkeypatch.setattr(
+        coverage_gate.test_cache,
+        "is_uncacheable",
+        lambda path: path.name == "test_uncacheable.py",
+    )
+    keys = {
+        "test_hit.py": "k-hit",
+        "test_hit_bad.py": "k-hit-bad",
+        "test_run.py": "k-run",
+        "test_skipped.py": "k-skip",
+    }
+    monkeypatch.setattr(
+        coverage_gate.test_cache,
+        "key_for",
+        lambda path, root=None: keys.get(path.name),
+    )
+    hit_fragment = {
+        "statements": {"tools/a.py": 2},
+        "executed": {"tools/a.py": [1]},
+    }
+    hit_entries = {
+        "tools/test_hit.py": ({"collected_count": 2}, hit_fragment),
+        "tools/test_uncacheable.py": None,
+        "tools/test_run.py": None,
+        "tools/test_skipped.py": None,
+    }
+    monkeypatch.setattr(
+        coverage_gate.test_cache,
+        "lookup",
+        lambda rel, key: hit_entries.get(rel),
+    )
+    batch_payload = {
+        "files": {
+            "tools/a.py": {
+                "summary": {"num_statements": 4},
+                "executed_lines": [1, 2],
+                "missing_lines": [],
+            }
+        }
+    }
+    counts_payload = {
+        "tools/test_run.py": 3,
+        "tools/test_uncacheable.py": 1,
+    }
+    calls = _patch_cached_subprocess(
+        tmp_path,
+        monkeypatch,
+        batch_payload=batch_payload,
+        counts_payload=counts_payload,
+        make_data=True,
+    )
+    split = {
+        "tools/test_run.py": {
+            "statements": {"tools/a.py": 4},
+            "executed": {"tools/a.py": [1, 2]},
+        },
+        "tools/test_uncacheable.py": {
+            "statements": {"tools/a.py": 4},
+            "executed": {"tools/a.py": [1]},
+        },
+        "tools/extra.py": {
+            "statements": {"tools/extra.py": 1},
+            "executed": {"tools/extra.py": [1]},
+        },
+    }
+    split_calls = []
+
+    def fake_split(data_file, statements, root=None, statement_lines=None):
+        split_calls.append((data_file, statements, root, statement_lines))
+        return split
+
+    monkeypatch.setattr(coverage_gate.test_cache, "split_coverage_data", fake_split)
+    merged_args = []
+
+    def merge(fragments, collected_counts):
+        merged_args.append((fragments, collected_counts))
+        return {"tools/a.py": 50.0}, 50.0, {"tools/test_run.py": 3}
+
+    monkeypatch.setattr(coverage_gate.test_cache, "merge_fragments", merge)
+    stored = []
+    monkeypatch.setattr(
+        coverage_gate.test_cache,
+        "store",
+        lambda rel, key, fragment, count, duration_s=0.0: stored.append(
+            (rel, key, fragment, count, duration_s)
+        ),
+    )
+
+    result = coverage_gate._run_cached_whole_suite()
+
+    assert result == {"tools/a.py": 50.0}
+    assert coverage_gate.LAST_TOTAL_COVERAGE == 50.0
+    assert coverage_gate.LAST_PRODUCTION_COVERAGE == 60.0
+    assert coverage_gate._COLLECTED_COUNTS_CACHE == (
+        None,
+        {"tools/test_run.py": 3},
+    )
+    assert [entry[0] for entry in stored] == ["tools/test_run.py"]
+    assert stored[0][1] == "k-run"
+    # hit fragment + two active fragments + one extra split fragment.
+    assert len(merged_args[0][0]) == 4
+    assert "--cov-context=test" in calls[0][0]
+    assert calls[0][1]["env"]["COVERAGE_CORE"] == "ctrace"
+    assert "1/3 test files reused from cache, 2 executed" in capsys.readouterr().out
+
+
+def test_run_cached_whole_suite_uncacheable_and_key_none_are_scheduled(
+    tmp_path, monkeypatch, capsys
+):
+    files = [
+        tmp_path / "tools" / "test_uncacheable.py",
+        tmp_path / "tools" / "test_nokey.py",
+    ]
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(coverage_gate, "_enumerate_test_files", lambda: files)
+    monkeypatch.setattr(
+        coverage_gate.test_cache,
+        "is_uncacheable",
+        lambda path: path.name == "test_uncacheable.py",
+    )
+    monkeypatch.setattr(
+        coverage_gate.test_cache, "key_for", lambda path, root=None: None
+    )
+    batch_payload = {
+        "files": {
+            "tools/a.py": {
+                "summary": {"num_statements": 2},
+                "executed_lines": [1],
+                "missing_lines": [],
+            }
+        }
+    }
+    counts_payload = {
+        "tools/test_uncacheable.py": 1,
+        "tools/test_nokey.py": 1,
+    }
+    _patch_cached_subprocess(
+        tmp_path,
+        monkeypatch,
+        batch_payload=batch_payload,
+        counts_payload=counts_payload,
+    )
+    monkeypatch.setattr(
+        coverage_gate.test_cache,
+        "merge_fragments",
+        lambda fragments, collected_counts, **kwargs: (
+            {"tools/a.py": 50.0},
+            50.0,
+            {"tools/test_uncacheable.py": 1, "tools/test_nokey.py": 1},
+        ),
+    )
+
+    result = coverage_gate._run_cached_whole_suite()
+
+    assert result == {"tools/a.py": 50.0}
+    assert "[CACHE] 0/2 test files reused from cache, 2 executed" in (
+        capsys.readouterr().out
+    )
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr", "kind", "match", "count"),
+    [
+        (2, "", "No module named pytest", "runtime", "pytest not installed", None),
+        (5, "no tests ran in 0.01s\n", "", "failed", "no tests collected", 0),
+        (
+            1,
+            "FAILED tools/test_x.py::t - boom\n1 failed, 3 passed in 1.00s\n",
+            "",
+            "failed",
+            "FAILED",
+            1,
+        ),
+    ],
+)
+def test_run_cached_whole_suite_subprocess_failures(
+    tmp_path, monkeypatch, capsys, returncode, stdout, stderr, kind, match, count
+):
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    files = [tmp_path / "tools" / "test_run.py"]
+    monkeypatch.setattr(coverage_gate, "_enumerate_test_files", lambda: files)
+    monkeypatch.setattr(coverage_gate.test_cache, "is_uncacheable", lambda path: False)
+    monkeypatch.setattr(
+        coverage_gate.test_cache, "key_for", lambda path, root=None: None
+    )
+    _patch_cached_subprocess(
+        tmp_path,
+        monkeypatch,
+        returncode=returncode,
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+    if kind == "runtime":
+        with pytest.raises(RuntimeError, match=match):
+            coverage_gate._run_cached_whole_suite()
+    else:
+        with pytest.raises(coverage_gate.TestRunFailed) as excinfo:
+            coverage_gate._run_cached_whole_suite()
+        assert match in excinfo.value.summary
+        assert excinfo.value.count == count
+    assert capsys.readouterr().out == ""
+
+
+def _cached_one_keyless_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    files = [tmp_path / "tools" / "test_run.py"]
+    monkeypatch.setattr(coverage_gate, "_enumerate_test_files", lambda: files)
+    monkeypatch.setattr(coverage_gate.test_cache, "is_uncacheable", lambda path: False)
+    monkeypatch.setattr(
+        coverage_gate.test_cache, "key_for", lambda path, root=None: None
+    )
+
+
+@pytest.mark.parametrize(
+    ("batch_payload", "counts_payload"),
+    [
+        (None, None),
+        ("not json", None),
+        ({"files": []}, None),
+        (
+            {
+                "files": {
+                    "tools/a.py": {
+                        "summary": {"num_statements": 2},
+                        "executed_lines": [1],
+                        "missing_lines": [],
+                    }
+                }
+            },
+            None,
+        ),
+        (
+            {
+                "files": {
+                    "tools/a.py": {
+                        "summary": {"num_statements": 2},
+                        "executed_lines": [1],
+                        "missing_lines": [],
+                    }
+                }
+            },
+            "[]",
+        ),
+        (
+            {
+                "files": {
+                    "tools/a.py": {
+                        "summary": {"num_statements": 2},
+                        "executed_lines": [1],
+                        "missing_lines": [],
+                    }
+                }
+            },
+            {
+                "tools/test_run.py": 0,
+                "tools/test_bool.py": True,
+                "tools/test_str.py": "2",
+            },
+        ),
+    ],
+)
+def test_run_cached_whole_suite_returns_none_for_bad_outputs(
+    tmp_path, monkeypatch, batch_payload, counts_payload
+):
+    _cached_one_keyless_file(tmp_path, monkeypatch)
+    _patch_cached_subprocess(
+        tmp_path,
+        monkeypatch,
+        batch_payload=batch_payload,
+        counts_payload=counts_payload,
+    )
+
+    assert coverage_gate._run_cached_whole_suite() is None
+
+
+def _cached_one_keyed_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(coverage_gate, "ROOT", tmp_path)
+    files = [tmp_path / "tools" / "test_run.py"]
+    monkeypatch.setattr(coverage_gate, "_enumerate_test_files", lambda: files)
+    monkeypatch.setattr(coverage_gate.test_cache, "is_uncacheable", lambda path: False)
+    monkeypatch.setattr(
+        coverage_gate.test_cache, "key_for", lambda path, root=None: "k-run"
+    )
+    monkeypatch.setattr(coverage_gate.test_cache, "lookup", lambda rel, key: None)
+
+
+@pytest.mark.parametrize("split_result", [None, {}])
+def test_run_cached_whole_suite_returns_none_when_split_is_unusable(
+    tmp_path, monkeypatch, split_result
+):
+    _cached_one_keyed_file(tmp_path, monkeypatch)
+    batch_payload = {
+        "files": {
+            "tools/a.py": {
+                "summary": {"num_statements": 2},
+                "executed_lines": [1],
+                "missing_lines": [],
+            }
+        }
+    }
+    _patch_cached_subprocess(
+        tmp_path,
+        monkeypatch,
+        batch_payload=batch_payload,
+        counts_payload={"tools/test_run.py": 2},
+        make_data=True,
+    )
+    monkeypatch.setattr(
+        coverage_gate.test_cache,
+        "split_coverage_data",
+        lambda *a, **k: split_result,
+    )
+
+    assert coverage_gate._run_cached_whole_suite() is None
+
+
+def test_run_coverage_cache_is_disabled_under_ci(tmp_path, monkeypatch):
+    monkeypatch.setattr(coverage_gate.test_cache, "is_ci", lambda: True)
+    monkeypatch.setattr(
+        coverage_gate,
+        "_run_cached_whole_suite",
+        lambda: pytest.fail("CI must not use the cache"),
+    )
+    _patch_cached_subprocess(tmp_path, monkeypatch, batch_payload={"files": {}})
+    monkeypatch.setattr(coverage_gate, "COVERAGE_FILE", tmp_path / ".coverage")
+
+    assert coverage_gate.run_coverage(use_cache=True) == {}
+
+
+def test_run_coverage_returns_cached_result_when_available(tmp_path, monkeypatch):
+    monkeypatch.setattr(coverage_gate.test_cache, "is_ci", lambda: False)
+    monkeypatch.setattr(
+        coverage_gate, "_run_cached_whole_suite", lambda: {"tools/a.py": 80.0}
+    )
+    monkeypatch.setattr(
+        coverage_gate.subprocess,
+        "run",
+        lambda *a, **k: pytest.fail("cache hit must not run pytest"),
+    )
+
+    assert coverage_gate.run_coverage(use_cache=True) == {"tools/a.py": 80.0}
+
+
+def test_run_coverage_cache_propagates_test_run_failed(monkeypatch):
+    monkeypatch.setattr(coverage_gate.test_cache, "is_ci", lambda: False)
+
+    def boom():
+        raise coverage_gate.TestRunFailed("failed", 2)
+
+    monkeypatch.setattr(coverage_gate, "_run_cached_whole_suite", boom)
+
+    with pytest.raises(coverage_gate.TestRunFailed):
+        coverage_gate.run_coverage(use_cache=True)
+
+
+def test_run_coverage_cache_failure_falls_back_to_plain_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(coverage_gate.test_cache, "is_ci", lambda: False)
+    monkeypatch.setattr(coverage_gate, "LAST_TOTAL_COVERAGE", 99.0)
+    monkeypatch.setattr(coverage_gate, "LAST_PRODUCTION_COVERAGE", 88.0)
+
+    def boom():
+        raise ValueError("cache exploded")
+
+    monkeypatch.setattr(coverage_gate, "_run_cached_whole_suite", boom)
+    _patch_cached_subprocess(tmp_path, monkeypatch, batch_payload={"files": {}})
+    monkeypatch.setattr(coverage_gate, "COVERAGE_FILE", tmp_path / ".coverage")
+
+    assert coverage_gate.run_coverage(use_cache=True) == {}
+    assert coverage_gate.LAST_TOTAL_COVERAGE is None
+    assert coverage_gate.LAST_PRODUCTION_COVERAGE is None
+
+
+def test_run_coverage_records_total_and_production_coverage(tmp_path, monkeypatch):
+    payload = {
+        "totals": {"percent_covered": 85.0},
+        "files": {
+            "tools/a.py": {
+                "summary": {
+                    "num_statements": 10,
+                    "covered_lines": 9,
+                    "percent_covered": 90.0,
+                }
+            },
+            "tools/test_a.py": {
+                "summary": {
+                    "num_statements": 20,
+                    "covered_lines": 0,
+                    "percent_covered": 0.0,
+                }
+            },
+            "tools/b.py": {
+                "summary": {
+                    "num_statements": 10,
+                    "covered_lines": 8,
+                    "percent_covered": 80.0,
+                }
+            },
+        },
+    }
+    _patch_cached_subprocess(tmp_path, monkeypatch, batch_payload=payload)
+    monkeypatch.setattr(coverage_gate, "COVERAGE_FILE", tmp_path / ".coverage")
+
+    result = coverage_gate.run_coverage()
+
+    assert result == {
+        "tools/a.py": 90.0,
+        "tools/test_a.py": 0.0,
+        "tools/b.py": 80.0,
+    }
+    assert coverage_gate.LAST_TOTAL_COVERAGE == 85.0
+    assert coverage_gate.LAST_PRODUCTION_COVERAGE == 85.0
+
+
+@pytest.mark.parametrize(
+    ("stderr", "match"),
+    [
+        ("error: unrecognized arguments: --cov", "pytest-cov not installed"),
+        ("", "coverage.json not found"),
+    ],
+)
+def test_run_coverage_reports_missing_coverage_file(
+    tmp_path, monkeypatch, stderr, match
+):
+    _patch_cached_subprocess(tmp_path, monkeypatch, stderr=stderr)
+    monkeypatch.setattr(coverage_gate, "COVERAGE_FILE", tmp_path / ".coverage")
+
+    with pytest.raises(RuntimeError, match=match):
+        coverage_gate.run_coverage()
+
+
+def test_run_coverage_survives_shard_cleanup_oserror(tmp_path, monkeypatch):
+    _patch_cached_subprocess(tmp_path, monkeypatch, batch_payload={"files": {}})
+    monkeypatch.setattr(coverage_gate, "COVERAGE_FILE", tmp_path / ".coverage")
+    shard = tmp_path / ".coverage.host.999"
+    shard.write_text("", encoding="utf-8")
+    real_unlink = Path.unlink
+
+    def failing_unlink(self, *args, **kwargs):
+        if self.name.startswith(".coverage."):
+            raise OSError("shard locked")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+
+    assert coverage_gate.run_coverage() == {}
+    assert shard.exists()
+
+
+def test_full_ratchet_production_only_line_matches_overall(
+    tmp_path, monkeypatch, capsys
+):
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "test_gate.py").write_text("x = 1\n", encoding="utf-8")
+    payload = {
+        "totals": {"percent_covered": 85.0},
+        "files": {
+            "tools/a.py": {
+                "summary": {
+                    "num_statements": 10,
+                    "covered_lines": 9,
+                    "percent_covered": 90.0,
+                }
+            },
+            "tools/b.py": {
+                "summary": {
+                    "num_statements": 10,
+                    "covered_lines": 8,
+                    "percent_covered": 80.0,
+                }
+            },
+        },
+    }
+    _patch_cached_subprocess(tmp_path, monkeypatch, batch_payload=payload)
+    monkeypatch.setattr(coverage_gate, "COVERAGE_FILE", tmp_path / ".coverage")
+    monkeypatch.setattr(
+        coverage_gate,
+        "load_budget",
+        lambda: {sys.platform: {"tools/a.py": 80.0, "tools/b.py": 80.0}},
+    )
+    monkeypatch.setattr(coverage_gate, "load_test_counts", lambda: {})
+    monkeypatch.setattr(coverage_gate, "load_min_total", lambda: {})
+    monkeypatch.setattr(coverage_gate, "check_budget_paths", lambda *a, **k: (True, []))
+    monkeypatch.setattr(coverage_gate, "collect_test_counts", lambda *a, **k: {})
+    monkeypatch.setattr(coverage_gate, "cache_enabled_for_cli", lambda *a, **k: False)
+    monkeypatch.setattr(sys, "argv", ["coverage_gate.py"])
+
+    assert coverage_gate.main() == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    overall_index = next(
+        index for index, line in enumerate(lines) if line.startswith("Overall coverage")
+    )
+    assert "85.00%" in lines[overall_index]
+    assert lines[overall_index + 1] == "Production-only coverage: 85.00%"
+
+
+def test_report_prints_every_status_and_skips_exempt_files(monkeypatch, capsys):
+    monkeypatch.setattr(coverage_gate, "LAST_TOTAL_COVERAGE", 82.5)
+    monkeypatch.setattr(coverage_gate, "LAST_PRODUCTION_COVERAGE", 80.0)
+    monkeypatch.setattr(
+        coverage_gate,
+        "load_budget",
+        lambda: {
+            sys.platform: {
+                "tools/gone.py": 70.0,
+                "tools/down.py": 90.0,
+                "tools/up.py": 85.0,
+                "tools/same.py": 90.0,
+                "tools/test_e2e.py": 95.0,
+            }
+        },
+    )
+    monkeypatch.setattr(
+        coverage_gate,
+        "run_coverage",
+        lambda *a, **k: {
+            "tools/new.py": 60.0,
+            "tools/down.py": 85.0,
+            "tools/up.py": 90.0,
+            "tools/same.py": 90.0,
+            "tools/test_e2e.py": 10.0,
+        },
+    )
+    monkeypatch.setattr(coverage_gate, "cache_enabled_for_cli", lambda *a, **k: False)
+    monkeypatch.setattr(sys, "argv", ["coverage_gate.py", "--report"])
+
+    assert coverage_gate.main() == 0
+
+    out = capsys.readouterr().out
+    assert "File Coverage Report" in out
+    assert "=" * 70 in out
+    assert "Overall coverage    : 82.50%" in out
+    assert "Production-only coverage: 80.00%" in out
+    assert out.index("Overall coverage") < out.index("Production-only coverage")
+    assert "  [NEW]  tools/new.py: 60.0%" in out
+    assert "  [GONE] tools/gone.py: was 70.0%" in out
+    assert "  [DOWN] tools/down.py: 90.0% -> 85.0% (-5.0%)" in out
+    assert "  [UP]   tools/up.py: 85.0% -> 90.0% (+5.0%)" in out
+    assert "  [OK]   tools/same.py: 90.0%" in out
+    assert "tools/test_e2e.py" not in out
+
+
+@pytest.mark.parametrize(
+    ("exception", "match"),
+    [
+        (lambda: coverage_gate.TestRunFailed("boom", 2), "tests failed"),
+        (lambda: OSError("pytest vanished"), "coverage report: pytest vanished"),
+    ],
+)
+def test_report_failures_exit_one(monkeypatch, capsys, exception, match):
+    monkeypatch.setattr(coverage_gate, "load_budget", lambda: {})
+    monkeypatch.setattr(coverage_gate, "cache_enabled_for_cli", lambda *a, **k: False)
+
+    def boom(*args, **kwargs):
+        raise exception()
+
+    monkeypatch.setattr(coverage_gate, "run_coverage", boom)
+    monkeypatch.setattr(sys, "argv", ["coverage_gate.py", "--report"])
+
+    assert coverage_gate.main() == 1
+    assert match in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("exception", "match"),
+    [
+        (lambda: coverage_gate.TestRunFailed("boom", 2), "tests failed"),
+        (lambda: OSError("pytest vanished"), "coverage run: pytest vanished"),
+    ],
+)
+def test_update_failures_exit_one(monkeypatch, capsys, exception, match):
+    monkeypatch.setattr(coverage_gate, "load_budget", lambda: {})
+    monkeypatch.setattr(coverage_gate, "load_test_counts", lambda: {})
+    monkeypatch.setattr(coverage_gate, "cache_enabled_for_cli", lambda *a, **k: False)
+
+    def boom(*args, **kwargs):
+        raise exception()
+
+    monkeypatch.setattr(coverage_gate, "run_coverage", boom)
+    monkeypatch.setattr(sys, "argv", ["coverage_gate.py", "--update"])
+
+    assert coverage_gate.main() == 1
+    assert match in capsys.readouterr().out
+
+
+def test_update_reports_save_failure_and_empty_counts(monkeypatch, capsys):
+    monkeypatch.setattr(coverage_gate, "load_budget", lambda: {})
+    monkeypatch.setattr(coverage_gate, "load_test_counts", lambda: {})
+    monkeypatch.setattr(coverage_gate, "cache_enabled_for_cli", lambda *a, **k: False)
+    monkeypatch.setattr(
+        coverage_gate, "run_coverage", lambda *a, **k: {"tools/a.py": 90.0}
+    )
+    monkeypatch.setattr(coverage_gate, "collect_test_counts", lambda: {})
+
+    def failing_save(*args, **kwargs):
+        raise ValueError("disk full")
+
+    monkeypatch.setattr(coverage_gate, "save_budget", failing_save)
+    monkeypatch.setattr(sys, "argv", ["coverage_gate.py", "--update"])
+
+    assert coverage_gate.main() == 1
+    assert "[FAIL] saving budget: disk full" in capsys.readouterr().out
+
+    monkeypatch.setattr(coverage_gate, "save_budget", lambda *a, **k: None)
+    assert coverage_gate.main() == 0
+    out = capsys.readouterr().out
+    assert "[OK] Updated budget: 1 files tracked" in out
+    assert "Test counts NOT recorded: collection failed" in out
+
+
+def test_capture_reports_budget_load_failure(monkeypatch, capsys):
+    def boom(*args, **kwargs):
+        raise ValueError("bad budget")
+
+    monkeypatch.setattr(coverage_gate, "load_budget", boom)
+    monkeypatch.setattr(sys, "argv", ["coverage_gate.py", "--capture"])
+
+    assert coverage_gate.main() == 1
+    assert "[FAIL] coverage budget: bad budget" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("exception", "match"),
+    [
+        (lambda: coverage_gate.TestRunFailed("boom", 2), "tests failed"),
+        (lambda: OSError("pytest vanished"), "coverage run: pytest vanished"),
+    ],
+)
+def test_capture_failures_exit_one(monkeypatch, capsys, exception, match):
+    monkeypatch.setattr(coverage_gate, "load_budget", lambda: {})
+    monkeypatch.setattr(coverage_gate, "load_test_counts", lambda: {})
+    monkeypatch.setattr(coverage_gate, "cache_enabled_for_cli", lambda *a, **k: False)
+
+    def boom(*args, **kwargs):
+        raise exception()
+
+    monkeypatch.setattr(coverage_gate, "run_coverage", boom)
+    monkeypatch.setattr(sys, "argv", ["coverage_gate.py", "--capture"])
+
+    assert coverage_gate.main() == 1
+    assert match in capsys.readouterr().out
+
+
+def test_capture_emits_test_counts_when_coverage_baseline_exists(monkeypatch, capsys):
+    monkeypatch.setattr(
+        coverage_gate,
+        "load_budget",
+        lambda: {sys.platform: {"tools/a.py": 90.0}},
+    )
+    monkeypatch.setattr(coverage_gate, "load_test_counts", lambda: {})
+    monkeypatch.setattr(
+        coverage_gate,
+        "run_coverage",
+        lambda *a, **k: pytest.fail("existing coverage baseline must not re-run"),
+    )
+    monkeypatch.setattr(
+        coverage_gate, "collect_test_counts", lambda: {"tools/test_a.py": 2}
+    )
+    monkeypatch.setattr(sys, "argv", ["coverage_gate.py", "--capture"])
+
+    assert coverage_gate.main() == 0
+    assert capsys.readouterr().out.splitlines() == [
+        f'TEST_COUNTS {sys.platform} 1/1 {{"tools/test_a.py":2}}'
+    ]
+
+
+def test_full_ratchet_reports_bad_budget_and_empty_budget(monkeypatch, capsys):
+    monkeypatch.setattr(coverage_gate, "harness_tests_present", lambda root: True)
+
+    def boom(*args, **kwargs):
+        raise ValueError("bad budget")
+
+    monkeypatch.setattr(coverage_gate, "load_budget", boom)
+    monkeypatch.setattr(sys, "argv", ["coverage_gate.py"])
+    assert coverage_gate.main() == 1
+    assert "[FAIL] coverage budget: bad budget" in capsys.readouterr().out
+
+    monkeypatch.setattr(coverage_gate, "load_budget", lambda: {})
+    monkeypatch.setattr(coverage_gate, "load_test_counts", lambda: {})
+    monkeypatch.setattr(coverage_gate, "load_min_total", lambda: {})
+    assert coverage_gate.main() == 0
+    assert "[WARN] No coverage budget found" in capsys.readouterr().out

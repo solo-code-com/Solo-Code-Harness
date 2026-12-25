@@ -429,6 +429,12 @@ def _doc_paths_fixture(tmp_path):
             id="skips-runtime-generated",
         ),
         pytest.param(
+            {"AGENTS.md": "Session logs live in `.kilo/logs/session.json`.\n"},
+            (".kilo",),
+            None,
+            id="skips-runtime-prefix-inside-a-top-level-dir",
+        ),
+        pytest.param(
             {
                 "decisions-archive.md": "We removed `tools/gone.py`.\n",
                 "plans/old.md": "Touch `tools/gone.py`.\n",
@@ -735,6 +741,11 @@ def _skillref_fixture(tmp_path, body: str):
             "Install `express-rate-limit` and set disable-model-invocation.\n",
             None,
             id="ignores-npm-package",
+        ),
+        pytest.param(
+            "The `test-driven-development` skill was removed.\n",
+            None,
+            id="respects-negation-marker",
         ),
     ],
 )
@@ -1735,6 +1746,13 @@ def _write_skill_index(
             id="reports-wrong-schema",
         ),
         pytest.param(
+            ("alpha",),
+            "skills-not-list",
+            None,
+            ("does not parse into a skill index",),
+            id="reports-non-list-skills",
+        ),
+        pytest.param(
             ("alpha", "beta"),
             "missing-skill",
             ["missing skill: beta"],
@@ -1780,6 +1798,11 @@ def test_check_skill_index(
         _write(tmp_path / ".kilo" / "skill-index.json", "{not json")
     elif setup == "wrong-schema":
         _write_skill_index(tmp_path, skill_index.build(tmp_path)["skills"], schema=99)
+    elif setup == "skills-not-list":
+        _write(
+            tmp_path / ".kilo" / "skill-index.json",
+            json.dumps({"schema": skill_index.SCHEMA, "skills": "nope"}),
+        )
     elif setup == "missing-skill":
         entries = [
             e for e in skill_index.build(tmp_path)["skills"] if e["id"] != "beta"
@@ -1934,3 +1957,734 @@ def test_invariant_enforcement_must_be_blocking_or_advisory(tmp_path: Path) -> N
     )
     _write(valid / "README.md", "<!-- invariant:a -->\n<!-- invariant:b -->\n")
     assert garden.check_invariant_anchors(valid) == []
+
+
+# --- remaining branches: git helpers, doc iteration, parity checks --------
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param("oserror", id="subprocess-oserror"),
+        pytest.param("empty", id="git-returned-no-paths"),
+    ],
+)
+def test_doc_scan_skip_dirs_falls_back_when_git_output_unusable(
+    tmp_path, monkeypatch, failure
+):
+    if failure == "oserror":
+
+        def _boom(*_args, **_kwargs):
+            raise OSError("git unavailable")
+
+        monkeypatch.setattr(garden.subprocess, "run", _boom)
+    else:
+        monkeypatch.setattr(
+            garden.subprocess,
+            "run",
+            lambda *a, **k: subprocess.CompletedProcess([], 0, "", ""),
+        )
+    _write(tmp_path / "somedir" / "a.md", "x\n")
+
+    assert garden._doc_scan_skip_dirs(tmp_path) == garden._SCAN_SKIP_DIRS
+
+
+def test_staged_paths_reads_git_output(tmp_path, monkeypatch):
+    staged = tmp_path / "staged.md"
+    _write(staged, "x\n")
+    monkeypatch.setattr(
+        garden.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess([], 0, "staged.md\n\n", ""),
+    )
+
+    assert garden._staged_paths(tmp_path) == {staged.resolve()}
+
+
+@pytest.mark.parametrize("outcome", ["nonzero", "oserror"])
+def test_staged_paths_returns_none_when_git_cannot_answer(
+    tmp_path, monkeypatch, outcome
+):
+    if outcome == "nonzero":
+        monkeypatch.setattr(
+            garden.subprocess,
+            "run",
+            lambda *a, **k: subprocess.CompletedProcess([], 128, "", "fatal"),
+        )
+    else:
+
+        def _boom(*_args, **_kwargs):
+            raise OSError("git unavailable")
+
+        monkeypatch.setattr(garden.subprocess, "run", _boom)
+
+    assert garden._staged_paths(tmp_path) is None
+
+
+def test_restrict_index_to_staged_leaves_index_when_git_unavailable(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "repo"
+    _write(root / "a.md", "x\n")
+    index = garden.build_tree_index(root, skip_dirs=set())
+    monkeypatch.setattr(garden, "_staged_paths", lambda _root: None)
+
+    garden.restrict_index_to_staged(index, root)
+
+    assert [p.name for p in index.md_files] == ["a.md"]
+
+
+def test_iter_doc_texts_skips_unscannable_paths(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    _write(root / "skip" / "x.md", "content\n")
+    _write(root / "docs" / "guide.md", "guide\n")
+    _write(root / "docs" / "review-report.md", "report\n")
+    _write(root / "locked.md", "locked\n")
+    outside = tmp_path / "outside.md"
+    _write(outside, "outside\n")
+    index = garden.build_tree_index(root, skip_dirs=set())
+    index.md_files.append(outside)
+    locked = root / "locked.md"
+    real_read_text = Path.read_text
+
+    def _deny(self, *args, **kwargs):
+        if self == locked:
+            raise OSError("denied")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _deny)
+
+    got = list(
+        garden._iter_doc_texts(
+            root, index, {"skip"}, frozenset(), skip_report_docs=True
+        )
+    )
+    rels = [rel for _md, rel, _text in got]
+
+    assert "docs/guide.md" in rels
+    assert not any(
+        "review-report" in rel or rel == "locked.md" or rel.startswith("skip")
+        for rel in rels
+    )
+
+
+def test_load_skip_skills_returns_empty_when_file_absent(tmp_path, monkeypatch):
+    monkeypatch.setattr(garden, "SKIP_FILE", tmp_path / "missing.txt")
+
+    assert garden._load_skip_skills() == set()
+
+
+def test_check_agents_reports_missing_and_stale(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    _write(src / "agents" / "keep.md", "x\n")
+    _write(src / "agents" / "missing.md", "x\n")
+    _write(dst / "agents" / "keep.md", "x\n")
+    _write(dst / "agents" / "stale.md", "x\n")
+
+    issues = garden.check_agents(src, dst, ".opencode")
+
+    assert "Missing agents: .opencode/agents/missing.md" in issues
+    assert "Stale agents (no source): .opencode/agents/stale.md" in issues
+
+
+def test_permission_block_without_frontmatter_is_empty(tmp_path):
+    path = tmp_path / "a.md"
+    _write(path, "no frontmatter\n")
+    empty = tmp_path / "empty.md"
+    empty.write_text("", encoding="utf-8")
+
+    assert garden._permission_block(path) == ""
+    assert garden._permission_block(empty) == ""
+
+
+def test_check_instructions_reports_missing_files(tmp_path):
+    src = tmp_path / "src"
+    _write(src / "instruction" / "rules.md", "x\n")
+
+    issues = garden.check_instructions(src, tmp_path / "dst", ".copilot")
+
+    assert issues == ["Missing instruction: .copilot/instruction/rules.md"]
+
+
+def test_check_skill_content_skips_when_only_one_skill_md_exists(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    _write(src / "skill" / "alpha" / "SKILL.md", "body\n")
+    _write(dst / "alpha" / "notes.txt", "extra\n")
+
+    assert garden.check_skill_content(src, dst, ".copilot") == []
+
+
+def test_check_skill_content_skips_unreadable_shared_file(tmp_path, monkeypatch):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    _write(src / "skill" / "alpha" / "SKILL.md", "body\n")
+    _write(dst / "alpha" / "SKILL.md", "body\n")
+    _write(src / "skill" / "alpha" / "shared" / "data.txt", "same\n")
+    _write(dst / "alpha" / "shared" / "data.txt", "same\n")
+    target = src / "skill" / "alpha" / "shared" / "data.txt"
+    real_read_bytes = Path.read_bytes
+
+    def _deny(self):
+        if self == target:
+            raise OSError("denied")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _deny)
+
+    assert garden.check_skill_content(src, dst, ".copilot") == []
+
+
+@pytest.mark.parametrize(
+    ("src_files", "dst_files", "expected"),
+    [
+        pytest.param(None, None, [], id="missing-source-dir-is-silent"),
+        pytest.param(
+            ["one.md"],
+            [],
+            ["Missing command: .opencode/command/one.md"],
+            id="reports-missing-command",
+        ),
+        pytest.param(
+            ["one.md"],
+            ["one.md", "ghost.md"],
+            ["Stale command (no source): .opencode/command/ghost.md"],
+            id="reports-stale-command",
+        ),
+    ],
+)
+def test_check_commands_reports_parity(tmp_path, src_files, dst_files, expected):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    if src_files is not None:
+        for name in src_files:
+            _write(src / "command" / name, "body\n")
+    for name in dst_files or []:
+        _write(dst / "command" / name, "body\n")
+
+    assert garden.check_commands(src, dst, ".opencode") == expected
+
+
+def test_check_shared_state_clean_and_corrupt(tmp_path, monkeypatch):
+    monkeypatch.setattr(garden, "ROOT", tmp_path)
+    assert garden.check_shared_state() == []
+
+    from tools import shared_state
+    from tools.shared_state import SharedState
+
+    db_path = tmp_path / ".solocode" / "shared-state.db"
+    db_path.parent.mkdir(parents=True)
+    with SharedState(db_path):
+        pass
+    assert garden.check_shared_state() == []
+
+    class _CorruptState:
+        def __init__(self, _path):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def integrity_check(self):
+            return ["corrupted"]
+
+    monkeypatch.setattr(shared_state, "SharedState", _CorruptState)
+
+    issues = garden.check_shared_state()
+
+    assert len(issues) == 1, issues
+    assert "Corrupt DB: .solocode/shared-state.db" in issues[0]
+
+
+def test_check_gemini_skills_parity(tmp_path, monkeypatch):
+    monkeypatch.setattr(garden, "ROOT", tmp_path)
+    src, dst = tmp_path / ".kilo", tmp_path / ".gemini" / "antigravity"
+    (src / "skill" / "alpha").mkdir(parents=True)
+    (src / "skill" / "beta").mkdir()
+    (src / "skill" / "gamma").mkdir()
+    (dst / "skills" / "alpha").mkdir(parents=True)
+    (dst / "skills" / "ghost").mkdir(parents=True)
+    _write(dst / "skills" / "ghost" / "SKILL.md", "body\n")
+
+    issues = garden.check_gemini(src, dst, skip_set={"beta"})
+
+    assert any(
+        "Skill missing SKILL.md: .gemini/antigravity/skills/alpha" in i for i in issues
+    )
+    assert any(
+        "Stale skill (no source): .gemini/antigravity/skills/ghost/" in i
+        for i in issues
+    )
+    assert any("Missing skill: .gemini/antigravity/skills/gamma/" in i for i in issues)
+    assert not any("beta" in i for i in issues)
+
+
+def test_check_gemini_reports_missing_command_directories(tmp_path, monkeypatch):
+    monkeypatch.setattr(garden, "ROOT", tmp_path)
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+
+    issues = garden.check_gemini(src, dst)
+    assert any("Missing command source" in i for i in issues), issues
+
+    _write(src / "command" / "one.md", "body\n")
+    issues = garden.check_gemini(src, dst)
+    assert any("Missing command mirror" in i for i in issues), issues
+
+
+def test_check_gemini_agents_skills_states(tmp_path, monkeypatch):
+    monkeypatch.setattr(garden, "ROOT", tmp_path)
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    agents_skills = tmp_path / ".agents" / "skills"
+    _write(agents_skills, "not a dir\n")
+
+    issues = garden.check_gemini(src, dst)
+    assert any("not a directory or junction" in i for i in issues), issues
+
+    agents_skills.unlink()
+    agents_skills.mkdir(parents=True)
+    issues = garden.check_gemini(src, dst)
+    assert any("contains no valid skills" in i for i in issues), issues
+
+    _write(agents_skills / "alpha" / "SKILL.md", "body\n")
+    _write(tmp_path / ".kilo" / "skill" / "alpha" / "SKILL.md", "body\n")
+    issues = garden.check_gemini(src, dst)
+    assert not any(".agents/skills" in i for i in issues), issues
+
+
+def test_check_gemini_reports_broken_agents_skills(tmp_path, monkeypatch):
+    monkeypatch.setattr(garden, "ROOT", tmp_path)
+    agents_skills = tmp_path / ".agents" / "skills"
+    agents_skills.mkdir(parents=True)
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    real_iterdir = Path.iterdir
+
+    def _iterdir(self):
+        if self == agents_skills:
+            raise PermissionError(13, "denied", str(self))
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", _iterdir)
+
+    issues = garden.check_gemini(src, dst)
+
+    assert any(".agents/skills is broken" in i for i in issues), issues
+
+
+def test_check_opencode_reports_all_drift(tmp_path, monkeypatch):
+    monkeypatch.setattr(garden, "ROOT", tmp_path)
+    src = tmp_path / ".kilo"
+    dst = tmp_path / ".opencode"
+    _write(src / "agents" / "a.md", "body\n")
+    (src / "skill" / "alpha").mkdir(parents=True)
+    (dst / "skills" / "alpha").mkdir(parents=True)
+    (dst / "skills" / "other").mkdir()
+    (tmp_path / ".agents" / "skills").mkdir(parents=True)
+    _write(src / "command" / "one.md", "body\n")
+    _write(dst / "commands" / "ghost.md", "body\n")
+    (dst / "instruction").mkdir(parents=True)
+    _write(src / "instruction" / "console.md", "rules\n")
+    _write(tmp_path / "AGENTS.md", "opencode-v2-inline-instructions\n")
+
+    issues = garden.check_opencode(src, dst)
+
+    assert any("Missing agents: .opencode/agents/a.md" in i for i in issues)
+    assert any("Duplicate skill: .opencode/skills/alpha" in i for i in issues)
+    assert any("Missing command: .opencode/commands/one.md" in i for i in issues)
+    assert any(
+        "Stale command (no source): .opencode/commands/ghost.md" in i for i in issues
+    )
+    assert any("Stale mirror: .opencode/instruction exists" in i for i in issues)
+    assert any(
+        "Missing instruction skill: .opencode/skills/console/SKILL.md" in i
+        for i in issues
+    )
+    assert any("Legacy embedded instructions" in i for i in issues)
+    assert any("Missing config: opencode.json" in i for i in issues)
+
+
+def test_check_opencode_reports_missing_agents_skills_source(tmp_path, monkeypatch):
+    monkeypatch.setattr(garden, "ROOT", tmp_path)
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+
+    issues = garden.check_opencode(src, dst)
+
+    assert any("Missing skills source: .agents/skills" in i for i in issues)
+    assert any("Missing config: opencode.json" in i for i in issues)
+
+
+def test_check_opencode_handles_unreadable_agents_md(tmp_path, monkeypatch):
+    monkeypatch.setattr(garden, "ROOT", tmp_path)
+    (tmp_path / ".agents" / "skills").mkdir(parents=True)
+    agents_md = tmp_path / "AGENTS.md"
+    _write(agents_md, "x\n")
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    real_read_text = Path.read_text
+
+    def _deny(self, *args, **kwargs):
+        if self == agents_md:
+            raise OSError("denied")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _deny)
+
+    issues = garden.check_opencode(src, dst)
+
+    assert not any("Legacy embedded" in i for i in issues), issues
+
+
+def test_check_manifest_reports_missing_and_stale_entries(tmp_path):
+    _write(tmp_path / ".kilo" / "skill" / "alpha" / "SKILL.md", "x\n")
+    _write(tmp_path / ".kilo" / "agents" / "agent-a.md", "x\n")
+    _write(
+        tmp_path / "agent.yaml",
+        'version: "1.0.0"\n'
+        "skills:\n"
+        "  - ghost\n"
+        "\n"
+        "agents:\n"
+        "  - ghost-agent\n"
+        "other: value\n",
+    )
+    _write(tmp_path / ".harness.lock", '[harness]\nversion = "2.0.0"\n')
+
+    issues = garden.check_manifest(tmp_path)
+
+    assert "agent.yaml missing skill: alpha (exists in .kilo/skill/)" in issues
+    assert "agent.yaml stale skill: ghost (no .kilo/skill/ghost/)" in issues
+    assert "agent.yaml missing agent: agent-a (exists in .kilo/agents/)" in issues
+    assert (
+        "agent.yaml stale agent: ghost-agent (no .kilo/agents/ghost-agent.md)" in issues
+    )
+    assert "agent.yaml version 1.0.0 != .harness.lock version 2.0.0" in issues
+
+
+def test_check_manifest_absent_and_matching(tmp_path):
+    assert garden.check_manifest(tmp_path) == []
+
+    _write(tmp_path / ".kilo" / "skill" / "alpha" / "SKILL.md", "x\n")
+    _write(
+        tmp_path / "agent.yaml",
+        'version: "2.0.0"\nskills:\n  - alpha\n',
+    )
+    _write(tmp_path / ".harness.lock", '[harness]\nversion = "2.0.0"\n')
+
+    assert garden.check_manifest(tmp_path) == []
+
+
+def test_invariant_anchors_requires_a_list_and_ignores_unreadable_docs(
+    tmp_path, monkeypatch
+):
+    _write(
+        tmp_path / "contracts" / "invariants.json",
+        json.dumps({"invariants": "nope"}),
+    )
+    issues = garden.check_invariant_anchors(tmp_path)
+    assert issues == ["contracts/invariants.json has no invariants list"]
+
+    valid = tmp_path / "valid"
+    _write(
+        valid / "contracts" / "invariants.json",
+        json.dumps({"invariants": []}),
+    )
+    readme = valid / "README.md"
+    _write(readme, "<!-- invariant:a -->\n")
+    real_read_text = Path.read_text
+
+    def _deny(self, *args, **kwargs):
+        if self == readme:
+            raise OSError("denied")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _deny)
+
+    assert garden.check_invariant_anchors(valid) == []
+
+
+def test_check_harness_fingerprint_missing_lock(tmp_path):
+    issues = garden.check_harness_fingerprint(tmp_path)
+
+    assert len(issues) == 1, issues
+    assert "is missing" in issues[0]
+
+
+def test_check_harness_fingerprint_target_missing_declared_warns(tmp_path, capsys):
+    _write(
+        tmp_path / ".harness.lock",
+        "[harness]\n"
+        'mode = "target"\n'
+        'content_fingerprint = "sha256:abc"\n'
+        "\n"
+        "[shared_files]\n"
+        "paths = [\n"
+        '    "tools/gone.py",\n'
+        "]\n",
+    )
+
+    issues = garden.check_harness_fingerprint(tmp_path)
+
+    assert issues == []
+    out = capsys.readouterr().out
+    assert "WARN" in out
+    assert "advisory" in out
+
+
+def test_check_harness_fingerprint_reports_unreadable_declared_file(
+    tmp_path, monkeypatch
+):
+    repo = _fingerprint_repo(tmp_path)
+    _write_fingerprint_lock(repo, ["tools/a.py", "tools/b.py"])
+
+    def _boom(_paths, _root):
+        raise OSError("denied")
+
+    monkeypatch.setattr(garden, "content_fingerprint", _boom)
+
+    issues = garden.check_harness_fingerprint(repo)
+
+    assert len(issues) == 1, issues
+    assert "cannot read a declared harness file" in issues[0]
+
+
+@pytest.mark.parametrize(
+    ("script_body", "doc"),
+    [
+        pytest.param(
+            _ARGPARSE_CLI,
+            "Run `python tools/cli.py --bogus` no longer.\n",
+            id="respects-negation-marker",
+        ),
+        pytest.param(
+            _ARGPARSE_CLI,
+            "Run `python tools/cli.py`.\n",
+            id="command-without-flags",
+        ),
+        pytest.param(
+            "",
+            "Run `python tools/cli.py --bogus`.\n",
+            id="empty-script-surface",
+        ),
+    ],
+)
+def test_check_doc_flags_skips_unchecked_lines(tmp_path, script_body, doc):
+    root = _flag_fixture(tmp_path, script_body)
+    _write(root / "AGENTS.md", doc)
+
+    assert garden.check_doc_flags(root=root) == []
+
+
+def test_script_flag_surface_missing_script_returns_empty(tmp_path):
+    assert garden._script_flag_surface(tmp_path, "tools/nope.py") == ""
+
+
+def test_script_flag_surface_syntax_error_returns_source(tmp_path):
+    root = _flag_fixture(tmp_path, "def broken(:\n")
+
+    assert garden._script_flag_surface(root, "tools/cli.py") == "def broken(:\n"
+
+
+def test_script_flag_surface_collects_keyword_string_literals(tmp_path):
+    body = _ARGPARSE_CLI.replace(
+        "p.add_argument('--real')",
+        "p.add_argument('--real', help='--described')",
+    )
+    root = _flag_fixture(tmp_path, body)
+
+    assert "--described" in garden._script_flag_surface(root, "tools/cli.py")
+
+
+def test_enforcement_claims_skips_non_files_outside_root_and_skipped_dirs(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "repo"
+    _write(
+        root / "AGENTS.md",
+        "`tools/dir.py` will block the commit.\n"
+        "`tools/out.py` will block the commit.\n"
+        "`tools/skip.py` will block the commit.\n",
+    )
+    (root / "tools" / "dir.py").mkdir(parents=True)
+    _write(root / ".solocode" / "skip.py", "import sys\nsys.exit(2)\n")
+    outside = tmp_path / "outside.py"
+    _write(outside, "import sys\nsys.exit(2)\n")
+    index = garden._TreeIndex(root, set())
+    index.md_files = [root / "AGENTS.md"]
+    index.by_name = {
+        "dir.py": [root / "tools" / "dir.py"],
+        "out.py": [outside],
+        "skip.py": [root / ".solocode" / "skip.py"],
+    }
+    monkeypatch.setattr(garden, "_doc_scan_skip_dirs", lambda _root: {".solocode"})
+
+    assert garden.check_enforcement_claims(root, index=index) == []
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param('X = set(["a", "b", "c"])\n', 3, id="set-of-list"),
+        pytest.param('X = frozenset({"a", "b"})\n', 2, id="frozenset-of-set"),
+        pytest.param("X = 5\n", None, id="non-literal-value"),
+    ],
+)
+def test_count_pattern_list_handles_set_calls(tmp_path, source, expected):
+    path = tmp_path / "mod.py"
+    _write(path, source)
+
+    assert garden._count_pattern_list(path, "X") == expected
+
+
+def test_check_pattern_counts_skips_unreadable_doc(tmp_path, monkeypatch):
+    root = _pattern_fixture(tmp_path, "3 destructive patterns\n")
+    readme = root / "README.md"
+    real_read_text = Path.read_text
+
+    def _deny(self, *args, **kwargs):
+        if self == readme:
+            raise OSError("denied")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _deny)
+
+    assert garden.check_pattern_counts(root) == []
+
+
+def test_check_instruction_caps_unreadable_memory_md(tmp_path, monkeypatch):
+    memory = tmp_path / ".kilo" / "memory" / "MEMORY.md"
+    _write(memory, "ok\n")
+    real_read_text = Path.read_text
+
+    def _deny(self, *args, **kwargs):
+        if self == memory:
+            raise OSError("denied")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _deny)
+
+    issues = garden.check_instruction_caps(tmp_path)
+
+    assert len(issues) == 1, issues
+    assert "MEMORY.md" in issues[0]
+
+
+def test_check_launcher_defaults_unreadable_and_guarded(tmp_path, monkeypatch):
+    _write(tmp_path / "guarded.ps1", "if ($x) { & claude --bare }\n")
+    assert garden.check_launcher_defaults(tmp_path) == []
+
+    locked = tmp_path / "locked.sh"
+    _write(locked, "& claude --bare\n")
+    real_read_text = Path.read_text
+
+    def _deny(self, *args, **kwargs):
+        if self == locked:
+            raise OSError("denied")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _deny)
+
+    assert garden.check_launcher_defaults(tmp_path) == []
+
+
+def test_check_skill_refs_skips_when_not_a_harness(tmp_path):
+    assert garden.check_skill_refs(tmp_path) == []
+
+
+def test_check_skill_refs_handles_unreadable_skill_md(tmp_path, monkeypatch):
+    root = _skillref_fixture(tmp_path, "See `testing-patterns` skill.\n")
+    md = root / ".kilo" / "skill" / "plan" / "SKILL.md"
+    real_read_text = Path.read_text
+
+    def _deny(self, *args, **kwargs):
+        if self == md:
+            raise OSError("denied")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _deny)
+
+    assert garden.check_skill_refs(root) == []
+
+
+def test_check_no_symlinks_reports_top_level_symlink_with_unreadable_target(
+    tmp_path, monkeypatch
+):
+    root = _symlink_fixture(tmp_path)
+    top = root / ".kilo"
+    real_is_symlink = Path.is_symlink
+    monkeypatch.setattr(
+        Path, "is_symlink", lambda self: self == top or real_is_symlink(self)
+    )
+
+    def _deny_readlink(self):
+        raise OSError("denied")
+
+    monkeypatch.setattr(Path, "readlink", _deny_readlink)
+
+    issues = garden.check_no_symlinks(root)
+
+    assert any(
+        i.startswith("Symlink in harness tree: .kilo -> unreadable target")
+        for i in issues
+    ), issues
+
+
+_MAIN_CHECK_NAMES = (
+    "check_no_symlinks",
+    "check_gemini",
+    "check_opencode",
+    "check_skill_proposals",
+    "check_shared_state",
+    "check_manifest",
+    "check_invariant_anchors",
+    "check_harness_fingerprint",
+    "check_script_syntax",
+    "check_hook_references",
+    "check_doc_counts",
+    "check_doc_paths",
+    "check_doc_flags",
+    "check_instruction_caps",
+    "check_enforcement_claims",
+    "check_pattern_counts",
+    "check_launcher_defaults",
+    "check_skill_index",
+    "check_skill_refs",
+)
+
+
+@pytest.mark.parametrize(
+    ("results", "expected_rc"),
+    [
+        pytest.param(["issue"], 1, id="every-check-reports-drift"),
+        pytest.param([], 0, id="every-check-is-clean"),
+    ],
+)
+def test_main_reports_every_check_branch(
+    tmp_path, monkeypatch, capsys, results, expected_rc
+):
+    monkeypatch.setattr(garden, "ROOT", tmp_path)
+    for name in _MAIN_CHECK_NAMES:
+        monkeypatch.setattr(garden, name, lambda *a, _r=results, **k: list(_r))
+
+    rc = garden.main(["--staged"])
+
+    out = capsys.readouterr().out
+    assert rc == expected_rc
+    assert "Total drift issues:" in out
+
+
+def test_garden_script_entrypoint(monkeypatch):
+    import runpy
+
+    monkeypatch.setattr(sys, "argv", ["garden.py", "--staged"])
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(garden.__file__), run_name="__main__")
+
+    assert exc.value.code in (0, 1)

@@ -460,3 +460,146 @@ def test_failure_rows_separates_total_failures_from_same_error_count(
     assert rows[0]["failures"] == 5
     assert rows[0]["same_error_count"] == 3
     assert rows[0]["error_text"] == "rate limit exceeded"
+
+
+# --- CLI and helper coverage -------------------------------------------------
+
+
+class _NoReconfigure:
+    pass
+
+
+class _BadReconfigure:
+    def reconfigure(self, **kwargs):
+        raise OSError("no reconfigure")
+
+
+class _GoodReconfigure:
+    def __init__(self):
+        self.calls = []
+
+    def reconfigure(self, **kwargs):
+        self.calls.append(kwargs)
+
+
+def test_make_streams_encoding_safe_handles_each_stream_shape(monkeypatch):
+    good = _GoodReconfigure()
+    monkeypatch.setattr(portfolio.sys, "stdout", good)
+    monkeypatch.setattr(portfolio.sys, "stderr", _BadReconfigure())
+    portfolio._make_streams_encoding_safe()
+    assert good.calls == [{"errors": "replace"}]
+
+    monkeypatch.setattr(portfolio.sys, "stdout", _NoReconfigure())
+    monkeypatch.setattr(portfolio.sys, "stderr", _NoReconfigure())
+    portfolio._make_streams_encoding_safe()
+
+
+def test_read_lock_and_parse_usage_handle_missing_and_malformed(tmp_path):
+    assert portfolio.read_lock(tmp_path / "missing.lock") == {}
+    assert portfolio.parse_usage(tmp_path / "missing.jsonl") == []
+
+    bad = tmp_path / "bad.lock"
+    bad.write_text("[harness]\n# comment only\n[boundaries]\n", encoding="utf-8")
+    assert portfolio.read_lock(bad) == {}
+
+    usage = tmp_path / "usage.jsonl"
+    usage.write_text(
+        '\n{bad json\n[1, 2]\n{"run_id": "ok"}\n',
+        encoding="utf-8",
+    )
+    assert portfolio.parse_usage(usage) == [{"run_id": "ok"}]
+
+
+def test_tokens_and_drift_edge_cases():
+    assert portfolio._tokens("not-a-dict") == (0, 0, 0)
+    assert portfolio._compute_drift(None, None, "1", "fp") == "missing"
+    assert portfolio._compute_drift("1", "fp", None, "fp") == "missing"
+    assert portfolio._compute_drift("1", "fp", "2", "fp") == "differs"
+
+
+def test_cli_sync_status_failures_usage(tmp_path, capsys):
+    scan_root = tmp_path / "portfolio"
+    alpha = scan_root / "alpha"
+    _write_lock(
+        alpha,
+        version="4.3.1",
+        generated_at="2026-11-25T00:00:00+00:00",
+        fingerprint="sha256:aaa",
+    )
+    _write_jsonl(
+        alpha / ".solocode" / "opencode-usage.jsonl",
+        [
+            {
+                "ts": "2026-11-25T01:00:00+00:00",
+                "model": "gpt-5",
+                "prompt_chars": 250,
+                "elapsed_s": 1.0,
+                "usage": {"input": 120, "output": 45},
+                "cost": 0.012,
+                "error": "boom",
+                "phase": "finish",
+                "run_id": "run-1",
+            },
+            {
+                "ts": "2026-11-25T01:01:00+00:00",
+                "model": "gpt-5",
+                "prompt_chars": 10,
+                "phase": "start",
+            },
+        ],
+    )
+    db = tmp_path / "p.db"
+
+    assert (
+        portfolio.main(
+            [
+                "sync",
+                "--root",
+                str(scan_root),
+                "--db",
+                str(db),
+                "--keep-missing",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "Scanned 1 project(s)" in out
+    assert "skipped 1 usage line(s)" in out
+
+    assert portfolio.main(["status", "--db", str(db), "--strict"]) == 1
+    out = capsys.readouterr().out
+    assert "Project" in out
+    assert "alpha" in out
+
+    assert portfolio.main(["failures", "--db", str(db)]) == 0
+    out = capsys.readouterr().out
+    assert "ErrorText" in out
+    assert "boom" in out
+
+    assert portfolio.main(["usage", "--db", str(db)]) == 0
+    out = capsys.readouterr().out
+    assert "PromptChars" in out
+    assert "gpt-5" in out
+
+    empty_root = tmp_path / "empty_root"
+    empty_root.mkdir()
+    empty_db = tmp_path / "empty.db"
+    assert (
+        portfolio.main(
+            ["sync", "--root", str(empty_root), "--db", str(empty_db), "--rebuild"]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert portfolio.main(["status", "--db", str(empty_db)]) == 0
+    assert "No projects recorded." in capsys.readouterr().out
+    assert portfolio.main(["failures", "--db", str(empty_db)]) == 0
+    assert "No runs recorded." in capsys.readouterr().out
+    assert portfolio.main(["usage", "--db", str(empty_db)]) == 0
+    assert "No usage recorded." in capsys.readouterr().out
+
+    missing_db = tmp_path / "missing.db"
+    for command in ("status", "failures", "usage"):
+        assert portfolio.main([command, "--db", str(missing_db)]) == 1
+        assert "Database not found" in capsys.readouterr().out

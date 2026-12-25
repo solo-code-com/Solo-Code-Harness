@@ -1142,3 +1142,221 @@ def test_the_direct_pytest_command_omits_the_flags_without_xdist(
     assert command[:4] == [sys.executable, "-m", "pytest", str(tmp_path / "tools")]
     assert "-n" not in command
     assert "--dist" not in command
+
+
+# ── ascii fallback and error branches ───────────────────────────────────────
+
+
+def test_ascii_stdout_falls_back_to_word_symbols(monkeypatch) -> None:
+    class _AsciiStdout:
+        encoding = "ascii"
+
+    monkeypatch.setattr(sys, "stdout", _AsciiStdout())
+    module = _load_checklist()
+    assert module.SYM_OK == "PASS"
+    assert module.SYM_BAD == "FAIL"
+    assert module.SYM_WARN == "SKIP"
+
+
+def test_runtime_contract_passes_without_advisory_marker(tmp_path, monkeypatch):
+    module = _load_checklist()
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "runtime_probe.py").write_text("", encoding="utf-8")
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "contracts" / "feature-map.json").write_text("{}", encoding="utf-8")
+    passed = {
+        "name": "Runtime Contract",
+        "passed": True,
+        "output": "ok",
+        "stderr": "",
+        "skipped": False,
+    }
+    monkeypatch.setattr(module, "run_check", lambda *a, **k: passed)
+    assert module.runtime_contract_check(tmp_path) is passed
+
+
+def test_run_check_handles_timeout(monkeypatch):
+    module = _load_checklist()
+
+    def timeout(*_a, **_k):
+        raise module.subprocess.TimeoutExpired(cmd=["x"], timeout=1)
+
+    monkeypatch.setattr(module.subprocess, "run", timeout)
+    result = module.run_check("Slow", ["x"])
+    assert result["passed"] is False
+    assert result["name"] == "Slow"
+
+
+def test_print_summary_returns_true_when_everything_passes(capsys):
+    module = _load_checklist()
+    assert module.print_summary([{"name": "ok", "passed": True, "skipped": False}])
+    assert "All checks PASSED" in capsys.readouterr().out
+
+
+def test_stdlib_only_check_runs_the_shipped_script(tmp_path, monkeypatch):
+    module = _load_checklist()
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "check_stdlib_only.py").write_text("", encoding="utf-8")
+    seen: list[list[str]] = []
+    monkeypatch.setattr(
+        module, "run_check", lambda name, cmd, timeout=120: seen.append(cmd) or {}
+    )
+    module.stdlib_only_check(tmp_path)
+    assert seen == [
+        [sys.executable, str(tools / "check_stdlib_only.py"), str(tmp_path)]
+    ]
+
+
+def test_text_hygiene_and_bypass_claims_checks(tmp_path, monkeypatch):
+    module = _load_checklist()
+    assert module.text_hygiene_check(tmp_path)["skipped"] is True
+    assert module.bypass_claims_check(tmp_path)["skipped"] is True
+
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "check_text_hygiene.py").write_text("", encoding="utf-8")
+    (tools / "check_bypass_claims.py").write_text("", encoding="utf-8")
+    result = {"name": "x", "passed": True, "output": "", "skipped": False}
+    monkeypatch.setattr(module, "run_check", lambda *a, **k: result)
+    assert module.text_hygiene_check(tmp_path) is result
+    assert module.bypass_claims_check(tmp_path) is result
+
+
+def _patch_main_helpers(module, monkeypatch, *, coverage, runtime):
+    def fake_run_check(name, command, timeout=120, required=True):
+        return {
+            "name": name,
+            "passed": True,
+            "output": "",
+            "stderr": "",
+            "skipped": False,
+        }
+
+    run_results = []
+
+    def fake_batch(tasks, sequential=False):
+        results = []
+        for _name, fn in tasks:
+            value = fn()
+            if value is not None:
+                results.append(value)
+        run_results.extend(results)
+        return results
+
+    for helper, name in (
+        ("ruff_step", "Ruff Linter"),
+        ("harness_fingerprint_check", "Harness Fingerprint"),
+        ("boundary_audit_check", "Boundary Audit"),
+        ("stdlib_only_check", "Stdlib Only"),
+        ("model_catalog_check", "Model Catalog"),
+        ("text_hygiene_check", "Text Hygiene"),
+        ("bypass_claims_check", "Bypass Claims"),
+        ("schema_validation_check", "Validate Schemas"),
+        ("guard_hook_syntax_check", "Guard Hook Syntax"),
+        ("no_skips_check", "No-Skips Policy"),
+    ):
+        monkeypatch.setattr(
+            module,
+            helper,
+            lambda *a, _name=name, **k: {
+                "name": _name,
+                "passed": True,
+                "output": "",
+                "stderr": "",
+                "skipped": False,
+            },
+        )
+    monkeypatch.setattr(module, "ensure_mirrors", lambda path: None)
+    monkeypatch.setattr(module, "run_check", fake_run_check)
+    monkeypatch.setattr(module, "run_check_batch", fake_batch)
+    monkeypatch.setattr(module, "coverage_ratchet_check", coverage)
+    monkeypatch.setattr(module, "runtime_contract_check", runtime)
+    monkeypatch.setattr(module, "print_summary", lambda results: True)
+    return run_results
+
+
+def test_main_dry_project_covers_all_gates(tmp_path, monkeypatch, capsys):
+    module = _load_checklist()
+    _patch_main_helpers(
+        module,
+        monkeypatch,
+        coverage=lambda *a, **k: {
+            "name": "Coverage Ratchet",
+            "passed": True,
+            "skipped": False,
+        },
+        runtime=lambda path: {
+            "name": "Runtime Contract",
+            "passed": True,
+            "skipped": False,
+        },
+    )
+    monkeypatch.setattr(sys, "argv", ["checklist.py", str(tmp_path)])
+    with pytest.raises(SystemExit) as exc:
+        module.main()
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "security_scan.py not found" in out
+    assert "No tools/ test suite found" in out
+    assert "No package.json found" in out
+
+
+def test_main_project_with_all_scripts_and_npm(tmp_path, monkeypatch, capsys):
+    module = _load_checklist()
+    scripts = tmp_path / ".github" / "scripts"
+    scripts.mkdir(parents=True)
+    (scripts / "security_scan.py").write_text("", encoding="utf-8")
+    (scripts / "eval_harness.py").write_text("", encoding="utf-8")
+    (tmp_path / "package.json").write_text("{}", encoding="utf-8")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "test_x.py").write_text("", encoding="utf-8")
+    (tools / "config").mkdir()
+    (tools / "coverage_gate.py").write_text("", encoding="utf-8")
+    (tools / "config" / "coverage-budget.json").write_text("{}", encoding="utf-8")
+
+    _patch_main_helpers(
+        module,
+        monkeypatch,
+        coverage=lambda *a, **k: {
+            "name": "Coverage Ratchet",
+            "passed": True,
+            "skipped": False,
+        },
+        runtime=lambda path: {
+            "name": "Runtime Contract",
+            "passed": True,
+            "skipped": False,
+        },
+    )
+    monkeypatch.setattr(sys, "argv", ["checklist.py", str(tmp_path)])
+    with pytest.raises(SystemExit) as exc:
+        module.main()
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "not repeated here" in out
+
+
+def test_main_affected_flags_and_missing_project(tmp_path, monkeypatch, capsys):
+    module = _load_checklist()
+    monkeypatch.setattr(sys, "argv", ["checklist.py", ".", "--affected", "--full"])
+    with pytest.raises(SystemExit) as exc:
+        module.main()
+    assert exc.value.code == 2
+    assert "mutually exclusive" in capsys.readouterr().out
+
+    monkeypatch.setenv("CI", "true")
+    monkeypatch.setattr(sys, "argv", ["checklist.py", ".", "--affected"])
+    with pytest.raises(SystemExit) as exc:
+        module.main()
+    assert exc.value.code == 2
+    assert "CI=true" in capsys.readouterr().out
+    monkeypatch.delenv("CI")
+
+    missing = tmp_path / "does-not-exist"
+    monkeypatch.setattr(sys, "argv", ["checklist.py", str(missing)])
+    with pytest.raises(SystemExit) as exc:
+        module.main()
+    assert exc.value.code == 1
+    assert "does not exist" in capsys.readouterr().out

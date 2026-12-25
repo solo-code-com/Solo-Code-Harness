@@ -41,7 +41,6 @@ ROOT_DIR = TOOLS_DIR.parent
 SKIP_FILE = (
     TOOLS_DIR / "opencode-skip-skills.txt"
 )  # legacy name, still the skill skip-list
-KILO_DIR = ROOT_DIR / ".kilo"
 MIRROR_ENGINES = ("opencode", "gemini", "agents")
 
 

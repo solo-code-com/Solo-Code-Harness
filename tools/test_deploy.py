@@ -1510,3 +1510,707 @@ def test_every_module_a_shipped_file_imports_is_also_shipped():
                     missing.append(f"{rel}:{node.lineno}: {name}")
 
     assert missing == [], f"shipped files import modules that do not ship: {missing}"
+
+
+# ─── legacy leftovers, memory templates, copy helpers ───────────────────────
+
+
+def test_legacy_leftovers_names_spec_and_docs(tmp_path):
+    target = tmp_path / "target"
+    _write(target / "SPEC.md", "# Solo-Code-Harness - Specification\n")
+    for name in sorted(deploy.LEGACY_HARNESS_DOCS)[:4]:
+        _write(target / "docs" / name, "old\n")
+
+    leftovers = deploy._legacy_harness_leftovers(target)
+
+    assert any("SPEC.md" in item for item in leftovers), leftovers
+    docs = [item for item in leftovers if item.startswith("docs/")]
+    assert docs and "and 1 more" in docs[0], leftovers
+
+
+def test_legacy_leftovers_ignores_project_spec_and_docs(tmp_path):
+    target = tmp_path / "target"
+    _write(target / "SPEC.md", "# Acme Platform - Specification v1\n")
+    _write(target / "docs" / "architecture.md", "# Architecture\n")
+
+    assert deploy._legacy_harness_leftovers(target) == []
+
+
+def test_legacy_leftovers_unreadable_spec_is_ignored(tmp_path, monkeypatch):
+    target = tmp_path / "target"
+    spec = target / "SPEC.md"
+    _write(spec, "# Solo-Code-Harness\n")
+    real_read_text = Path.read_text
+
+    def _deny(self, *args, **kwargs):
+        if self == spec:
+            raise OSError("denied")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _deny)
+
+    assert deploy._legacy_harness_leftovers(target) == []
+
+
+def test_write_blank_memory_templates_skips_undeployed_engine(tmp_path):
+    written = deploy._write_blank_memory_templates(
+        tmp_path, [".agents/skills"], dry_run=False
+    )
+
+    assert written == 0
+    assert not (tmp_path / ".kilo" / "memory").exists()
+
+
+def test_shared_harness_paths_skips_dirs_outside_shared_or_absent(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(deploy, "ROOT", tmp_path)
+
+    assert deploy._shared_harness_paths(["not-shared", ".github"]) == []
+
+
+def test_root_shared_paths_raises_when_git_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        deploy.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess([], 128, "", "fatal"),
+    )
+
+    try:
+        deploy._root_shared_paths(tmp_path)
+    except RuntimeError as exc:
+        assert "git ls-files failed" in str(exc)
+    else:
+        raise AssertionError("git failure must raise RuntimeError")
+
+
+def test_should_copy_skips_handoff_plan_and_report_files(tmp_path):
+    plan = tmp_path / "inbox" / "task-plan.md"
+    report = tmp_path / "outbox" / "task-report.md"
+    readme = tmp_path / "inbox" / "README.md"
+    notes = tmp_path / "outbox" / "notes.md"
+    for path in (plan, report, readme, notes):
+        _write(path, "x\n")
+
+    assert not deploy.should_copy(plan)
+    assert not deploy.should_copy(report)
+    assert deploy.should_copy(readme)
+    assert deploy.should_copy(notes)
+
+
+def test_merge_list_file_copies_non_gitignore_when_absent(tmp_path):
+    src = tmp_path / "src.txt"
+    _write(src, "hello\n")
+    dst = tmp_path / "target" / "copy.txt"
+
+    status = deploy._merge_list_file(src, dst, dry_run=False, base=tmp_path / "target")
+
+    assert "[NEW]" in status
+    assert dst.read_text(encoding="utf-8") == "hello\n"
+
+
+def test_write_if_absent_reports_keep_on_read_error(tmp_path, monkeypatch):
+    src = tmp_path / "src.txt"
+    _write(src, "harness\n")
+    target = tmp_path / "target"
+    dst = target / "copy.txt"
+    _write(dst, "project\n")
+    real_read_bytes = Path.read_bytes
+
+    def _deny(self):
+        if self == dst:
+            raise OSError("denied")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _deny)
+
+    status = deploy._write_if_absent(src, dst, dry_run=False, base=target)
+
+    assert "[KEEP]" in status, status
+
+
+def test_copy_tree_missing_source_reports_skipped(tmp_path):
+    new, updated, skipped = deploy.copy_tree(
+        tmp_path / "missing", tmp_path / "dst", dry_run=False
+    )
+
+    assert (new, updated) == (0, 0)
+    assert len(skipped) == 1
+    assert "not found" in skipped[0]
+
+
+def test_copy_root_files_reports_missing_sources(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(deploy, "ROOT", tmp_path / "empty")
+
+    new, updated, skipped = deploy._copy_root_files(tmp_path / "target", dry_run=True)
+
+    assert (new, updated) == (0, 0)
+    assert skipped == len(deploy.ROOT_FILES)
+    assert "[SKIP]" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("behavior", "expected", "needle"),
+    [
+        pytest.param("dry", True, "[DRY]", id="dry-run"),
+        pytest.param("ok", True, "[GIT] OK", id="success"),
+        pytest.param("fail", False, "FAILED (exit 2)", id="failure"),
+        pytest.param("timeout", False, "FAILED (timeout", id="timeout"),
+    ],
+)
+def test_run_command_outcomes(
+    tmp_path, monkeypatch, capsys, behavior, expected, needle
+):
+    if behavior == "dry":
+
+        def _boom(*_args, **_kwargs):
+            raise AssertionError("dry run must not spawn")
+
+        monkeypatch.setattr(deploy.subprocess, "run", _boom)
+        dry_run = True
+    elif behavior == "ok":
+        monkeypatch.setattr(
+            deploy.subprocess,
+            "run",
+            lambda *a, **k: subprocess.CompletedProcess(
+                [], 0, "line one\nline two\n", ""
+            ),
+        )
+        dry_run = False
+    elif behavior == "fail":
+        monkeypatch.setattr(
+            deploy.subprocess,
+            "run",
+            lambda *a, **k: subprocess.CompletedProcess(
+                [], 2, "", "err one\nerr two\n"
+            ),
+        )
+        dry_run = False
+    else:
+
+        def _timeout(*_args, **_kwargs):
+            raise subprocess.TimeoutExpired(["git"], 1800)
+
+        monkeypatch.setattr(deploy.subprocess, "run", _timeout)
+        dry_run = False
+
+    ok = deploy._run_command(["git", "status"], tmp_path, "GIT", dry_run)
+
+    assert ok is expected
+    assert needle in capsys.readouterr().out
+
+
+# ─── scaffold / deploy modes on a small fake source tree ────────────────────
+
+
+@pytest.fixture
+def fake_harness_root(tmp_path, monkeypatch):
+    root = tmp_path / "harness"
+    _write(root / "AGENTS.md", "# agents\n")
+    _write(root / ".env.template", "KEY=\n")
+    _write(root / "pyproject.toml", 'fallback-version = "9.9.9"\n')
+    _write(root / ".kilo" / "agents" / "a.md", "body\n")
+    _write(root / ".solocode" / "executor-config.json", "{}\n")
+    _write(root / ".solocode" / "executor-mode", "on\n")
+    _write(root / "tools" / "x.py", "x = 1\n")
+    _write(root / ".github" / "workflows" / "ci.yml", "name: ci\n")
+    monkeypatch.setattr(deploy, "ROOT", root)
+    return root
+
+
+def test_scaffold_dry_run_writes_nothing(fake_harness_root, tmp_path, capsys):
+    target = tmp_path / "new-project"
+
+    rc = deploy.scaffold(str(target), engine="all", dry_run=True)
+
+    assert rc == 0
+    assert not target.exists()
+    out = capsys.readouterr().out
+    assert "DRY RUN" in out
+    assert "Would generate: README.md" in out
+
+
+def test_scaffold_live_creates_project(fake_harness_root, tmp_path, capsys):
+    target = tmp_path / "new-project"
+
+    rc = deploy.scaffold(str(target), engine="kilo", dry_run=False)
+
+    assert rc == 0
+    assert (target / "AGENTS.md").is_file()
+    assert (target / ".kilo" / "memory" / "MEMORY.md").is_file()
+    assert (target / ".kilo" / "state").is_dir()
+    assert (target / ".solocode" / "executor-mode").is_file()
+    assert (target / ".harness.lock").is_file()
+    assert (target / "README.md").is_file()
+    out = capsys.readouterr().out
+    assert "Scaffolded:" in out
+    assert "POST-SCAFFOLD SETUP" in out
+
+
+def test_scaffold_survives_git_status_timeout(fake_harness_root, tmp_path, monkeypatch):
+    real_run = deploy.subprocess.run
+
+    def _run(cmd, *args, **kwargs):
+        if cmd == ["git", "status", "--porcelain"]:
+            raise subprocess.TimeoutExpired(cmd, 60)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(deploy.subprocess, "run", _run)
+
+    target = tmp_path / "timeout-project"
+    assert deploy.scaffold(str(target), engine="kilo") == 0
+    assert (target / ".harness.lock").is_file()
+
+
+def test_scaffold_rejects_a_file_target(tmp_path, capsys):
+    target = tmp_path / "not-a-dir"
+    _write(target, "x\n")
+
+    rc = deploy.scaffold(str(target))
+
+    assert rc == 1
+    assert "not a directory" in capsys.readouterr().out
+
+
+def test_scaffold_refuses_when_mirrors_fail(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(deploy, "_ensure_mirrors", lambda: 1)
+    target = tmp_path / "new-project"
+
+    rc = deploy.scaffold(str(target))
+
+    assert rc == 1
+    assert not target.exists()
+    capsys.readouterr()
+
+
+def test_deploy_rejects_missing_target(tmp_path, capsys):
+    rc = deploy.deploy(str(tmp_path / "missing"))
+
+    assert rc == 1
+    assert "does not exist" in capsys.readouterr().out
+
+
+def test_deploy_rejects_a_file_target(tmp_path, capsys):
+    target = tmp_path / "afile"
+    _write(target, "x\n")
+
+    rc = deploy.deploy(str(target))
+
+    assert rc == 1
+    assert "not a directory" in capsys.readouterr().out
+
+
+def test_deploy_prints_legacy_note_for_old_harness_docs(
+    fake_harness_root, tmp_path, capsys
+):
+    target = tmp_path / "old-target"
+    target.mkdir()
+    _write(target / "SPEC.md", "# Solo-Code-Harness - Specification\n")
+
+    rc = deploy.deploy(str(target), engine="kilo", assume_yes=True)
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "from an earlier harness" in out
+    assert "SPEC.md" in out
+
+
+def test_deploy_governance_only_live_and_dry(tmp_path, monkeypatch, capsys):
+    target = tmp_path / "governed"
+    target.mkdir()
+
+    rc = deploy.deploy(
+        str(target), dry_run=False, assume_yes=True, profile="governance-only"
+    )
+
+    assert rc == 0
+    for rel in deploy.GOVERNANCE_PROFILE_FILES:
+        assert (target / rel).is_file(), rel
+    lock = (target / ".harness.lock").read_text(encoding="utf-8")
+    assert "governance-only" in lock
+    out = capsys.readouterr().out
+    assert "Deployed:" in out
+    assert "hook_runner.py" in out
+
+    dry = tmp_path / "governed-dry"
+    dry.mkdir()
+    monkeypatch.setattr(deploy, "_unsatisfied_local_hooks", lambda _shipped: [])
+    rc = deploy.deploy(str(dry), dry_run=True, profile="governance-only")
+    assert rc == 0
+    assert not any(dry.iterdir())
+    out = capsys.readouterr().out
+    assert "DRY RUN" in out
+    assert "would write" in out
+
+
+def test_governance_only_reports_missing_sources(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(
+        deploy, "GOVERNANCE_PROFILE_FILES", ("tools/does-not-exist.py",)
+    )
+
+    rc = deploy.deploy_governance_only(tmp_path, dry_run=True)
+
+    assert rc == 1
+    assert "[MISSING] tools/does-not-exist.py" in capsys.readouterr().out
+
+
+def test_unsatisfied_local_hooks_returns_empty_without_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(deploy, "ROOT", tmp_path)
+
+    assert deploy._unsatisfied_local_hooks(("tools/a.py",)) == []
+
+
+# ─── cleanup branches ───────────────────────────────────────────────────────
+
+
+def test_cleanup_dry_run_covers_shared_excluded_and_root_cases(tmp_path, capsys):
+    proj = tmp_path / "proj"
+    for rel in sorted(deploy.RETIRED_SHARED_FILES):
+        _write(proj / rel, "old shared\n")
+    _write(proj / ".kilo" / "MEMORY.md", "excluded by name\n")
+    _write(proj / ".github" / "agents" / "x.agent.md", "generated\n")
+    _write(proj / "opencode.ps1", "retired root\n")
+
+    removed = deploy._cleanup_stale_files(proj, deploy.DIRS_ALL, dry_run=True)
+
+    assert removed == len(deploy.RETIRED_SHARED_FILES) + 1
+    for rel in deploy.RETIRED_SHARED_FILES:
+        assert (proj / rel).exists()
+    assert (proj / ".kilo" / "MEMORY.md").exists()
+    assert (proj / ".github" / "agents" / "x.agent.md").exists()
+    assert (proj / "opencode.ps1").exists()
+    out = capsys.readouterr().out
+    assert "Would remove:" in out
+    assert "Would remove root file: opencode.ps1" in out
+
+
+def test_cleanup_skips_generated_github_agents_dir(tmp_path):
+    proj = tmp_path / "proj"
+    _write(proj / ".github" / "agents" / "ghost.agent.md", "generated\n")
+
+    removed = deploy._cleanup_stale_files(proj, [".github/agents"], dry_run=False)
+
+    assert removed == 0
+    assert (proj / ".github" / "agents" / "ghost.agent.md").exists()
+
+
+# ─── git safety helpers ─────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("failure", ["oserror", "nonzero"])
+def test_uncommitted_changes_returns_none_on_git_failure(
+    tmp_path, monkeypatch, failure
+):
+    target = tmp_path / "repo"
+    (target / ".git").mkdir(parents=True)
+    if failure == "oserror":
+
+        def _boom(*_args, **_kwargs):
+            raise OSError("no git")
+
+        monkeypatch.setattr(deploy.subprocess, "run", _boom)
+    else:
+        monkeypatch.setattr(
+            deploy.subprocess,
+            "run",
+            lambda *a, **k: subprocess.CompletedProcess([], 1, "", "fatal"),
+        )
+
+    assert deploy._uncommitted_changes(target) is None
+
+
+def test_confirm_unsafe_deploy_reports_many_dirty_files(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(
+        deploy, "_uncommitted_changes", lambda _target: [f" M f{i}" for i in range(11)]
+    )
+
+    assert deploy._confirm_unsafe_deploy(tmp_path, assume_yes=True) is True
+
+    out = capsys.readouterr().out
+    assert "and 1 more" in out
+    assert "Proceeding anyway (--yes)" in out
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        pytest.param("yes", True, id="confirms-yes"),
+        pytest.param("n", False, id="declines-no"),
+        pytest.param("traceback", False, id="cancels-on-eof"),
+        pytest.param("interrupt", False, id="cancels-on-interrupt"),
+    ],
+)
+def test_ask_yes_no_tty_answers(monkeypatch, capsys, answer, expected):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(deploy.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+
+    def _input(_prompt):
+        if answer == "traceback":
+            raise EOFError
+        if answer == "interrupt":
+            raise KeyboardInterrupt
+        return answer
+
+    monkeypatch.setattr("builtins.input", _input)
+
+    assert deploy._ask_yes_no("Proceed?") is expected
+    if expected is False and answer in ("traceback", "interrupt"):
+        assert "Cancelled" in capsys.readouterr().out
+
+
+# ─── audit-only branches ────────────────────────────────────────────────────
+
+
+def test_audit_reports_an_empty_shared_file_list(tmp_path, capsys):
+    target = tmp_path / "target"
+    _write(
+        target / ".harness.lock",
+        "[harness]\n"
+        'mode = "target"\n'
+        'content_fingerprint = "sha256:0"\n'
+        "\n"
+        "[shared_files]\n"
+        "paths = []\n",
+    )
+
+    assert deploy.audit_target(target, deploy.DIRS_ALL) == 1
+    out = capsys.readouterr().out
+    assert "LOCK_DRIFT" in out
+    assert "declares no harness file" in out
+
+
+def test_audit_skips_declared_paths_absent_from_the_harness_root(tmp_path, monkeypatch):
+    _root, target = _audit_fixture(tmp_path, monkeypatch)
+    _write(target / ".kilo" / "custom" / "extra.md", "target only\n")
+    _write_lock(target, [".kilo/agents/a.md", ".kilo/custom/extra.md"])
+
+    assert deploy.audit_target(target, deploy.DIRS_ALL) == 0
+
+
+def test_audit_marks_a_file_diverged_on_read_error(tmp_path, monkeypatch, capsys):
+    _root, target = _audit_fixture(tmp_path, monkeypatch)
+    _write_lock(target, [".kilo/agents/a.md"])
+
+    def _boom(_path):
+        raise OSError("denied")
+
+    monkeypatch.setattr(deploy, "canonical_bytes", _boom)
+
+    assert deploy.audit_target(target, deploy.DIRS_ALL) == 1
+    assert "DIVERGED" in capsys.readouterr().out
+
+
+def test_audit_reports_a_retired_gitignore_rule(tmp_path, monkeypatch, capsys):
+    _root, target = _audit_fixture(tmp_path, monkeypatch)
+    _write_lock(target, [".kilo/agents/a.md"])
+    _write(target / ".gitignore", "/.agents/skills/\n")
+
+    assert deploy.audit_target(target, deploy.DIRS_ALL) == 1
+    out = capsys.readouterr().out
+    assert "RETIRED" in out
+    assert ".gitignore rule: /.agents/skills/" in out
+
+
+# ─── interactive mode and CLI dispatch ──────────────────────────────────────
+
+
+def _scripted_inputs(answers):
+    remaining = list(answers)
+
+    def _input(_prompt=""):
+        if not remaining:
+            raise AssertionError("input() called more times than expected")
+        return remaining.pop(0)
+
+    return _input
+
+
+@pytest.mark.parametrize(
+    ("mode", "answers", "expected_mode"),
+    [
+        pytest.param(
+            "scaffold",
+            ["nope", "scaffold", "", "target", "bogus", "all", "y", "My Proj", "Desc"],
+            "scaffold",
+            id="scaffold-validates-and-collects-options",
+        ),
+        pytest.param(
+            "deploy",
+            ["wait", "deploy", "target", "", "n"],
+            "deploy",
+            id="deploy-defaults-engine-and-non-dry",
+        ),
+    ],
+)
+def test_interactive_dialog(monkeypatch, mode, answers, expected_mode):
+    import builtins
+
+    calls: dict = {}
+
+    def _scaffold(target, **kwargs):
+        calls["scaffold"] = (target, kwargs)
+        return 0
+
+    def _deploy(target, **kwargs):
+        calls["deploy"] = (target, kwargs)
+        return 0
+
+    monkeypatch.setattr(deploy, "scaffold", _scaffold)
+    monkeypatch.setattr(deploy, "deploy", _deploy)
+    monkeypatch.setattr(builtins, "input", _scripted_inputs(answers))
+
+    assert deploy.interactive() == 0
+    assert expected_mode in calls
+    if expected_mode == "scaffold":
+        target, kwargs = calls["scaffold"]
+        assert target == "target"
+        assert kwargs == {
+            "engine": "all",
+            "dry_run": True,
+            "project_name": "My Proj",
+            "description": "Desc",
+        }
+    else:
+        target, kwargs = calls["deploy"]
+        assert target == "target"
+        assert kwargs == {"engine": "all", "dry_run": False}
+
+
+def test_main_audit_only_requires_a_target(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["deploy.py", "--audit-only"])
+
+    assert deploy.main() == 2
+    assert "--audit-only needs a target path" in capsys.readouterr().out
+
+
+def test_main_audit_only_calls_audit_target(tmp_path, monkeypatch, capsys):
+    target = tmp_path / "target"
+    target.mkdir()
+    seen = {}
+    monkeypatch.setattr(
+        deploy,
+        "audit_target",
+        lambda path, dirs: seen.update(path=path, dirs=dirs) or 0,
+    )
+    monkeypatch.setattr(sys, "argv", ["deploy.py", "--audit-only", str(target)])
+
+    assert deploy.main() == 0
+    assert seen == {"path": target.resolve(), "dirs": deploy.DIRS_ALL}
+    assert "audit" not in capsys.readouterr().out.lower()
+
+
+def test_main_with_no_args_runs_interactive(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["deploy.py"])
+    monkeypatch.setattr(deploy, "interactive", lambda: 7)
+
+    assert deploy.main() == 7
+
+
+@pytest.mark.parametrize(
+    ("exists", "expected_call"),
+    [
+        pytest.param(True, "deploy", id="existing-target-deploys"),
+        pytest.param(False, "scaffold", id="missing-target-scaffolds"),
+    ],
+)
+def test_main_auto_detects_mode_from_target(
+    tmp_path, monkeypatch, capsys, exists, expected_call
+):
+    target = tmp_path / "project"
+    if exists:
+        target.mkdir()
+    calls: dict = {}
+
+    def _deploy(value, **kwargs):
+        calls["deploy"] = (value, kwargs)
+        return 0
+
+    def _scaffold(value, **kwargs):
+        calls["scaffold"] = (value, kwargs)
+        return 0
+
+    monkeypatch.setattr(deploy, "deploy", _deploy)
+    monkeypatch.setattr(deploy, "scaffold", _scaffold)
+    monkeypatch.setattr(sys, "argv", ["deploy.py", str(target)])
+
+    assert deploy.main() == 0
+    assert expected_call in calls
+    assert "[AUTO]" in capsys.readouterr().out
+
+
+def test_main_rejects_profile_for_scaffold(tmp_path, monkeypatch, capsys):
+    target = tmp_path / "project"
+    target.mkdir()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["deploy.py", "scaffold", str(target), "--profile", "governance-only"],
+    )
+
+    assert deploy.main() == 2
+    assert "--profile applies to deploy mode, not scaffold" in capsys.readouterr().out
+
+
+def test_main_requires_target_when_only_mode_given(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["deploy.py", "deploy"])
+
+    assert deploy.main() == 1
+    assert "Target path is required" in capsys.readouterr().out
+
+
+def test_main_passes_deploy_options_and_warns_on_extra_argument(
+    tmp_path, monkeypatch, capsys
+):
+    target = tmp_path / "project"
+    target.mkdir()
+    calls: dict = {}
+
+    def _deploy(value, **kwargs):
+        calls["deploy"] = (value, kwargs)
+        return 0
+
+    monkeypatch.setattr(deploy, "deploy", _deploy)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "deploy.py",
+            "deploy",
+            str(target),
+            "extra",
+            "--engine",
+            "kilo",
+            "--dry-run",
+            "--yes",
+        ],
+    )
+
+    assert deploy.main() == 0
+    assert calls["deploy"] == (
+        str(target),
+        {
+            "engine": "kilo",
+            "dry_run": True,
+            "assume_yes": True,
+            "profile": None,
+        },
+    )
+    assert "Extra argument ignored: extra" in capsys.readouterr().out
+
+
+def test_deploy_script_entrypoint_and_sys_path_guard(monkeypatch):
+    import runpy
+
+    monkeypatch.setattr(
+        sys,
+        "path",
+        [entry for entry in sys.path if entry != str(deploy.ROOT)],
+    )
+    monkeypatch.setattr(sys, "argv", ["deploy.py", "--root-lock", "--dry-run"])
+
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(deploy.__file__), run_name="__main__")
+
+    assert exc.value.code == 0
+    assert str(deploy.ROOT) in sys.path

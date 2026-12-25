@@ -47,6 +47,10 @@ BUDGET_FILE = ROOT / "tools" / "config" / "coverage-budget.json"
 #: read from coverage.json's `totals` block. None until a real run sets it, so a
 #: caller that monkeypatched `run_coverage` leaves nothing stale behind.
 LAST_TOTAL_COVERAGE: float | None = None
+#: Production-only percentage from the most recent `run_coverage()` call:
+#: 100 * sum(covered_lines) / sum(num_statements) over measured files whose
+#: basename does not start with `test_`. None until a real run sets it.
+LAST_PRODUCTION_COVERAGE: float | None = None
 #: Collected-test counts from the most recent successful `run_coverage()` call,
 #: stored together with the test paths that run selected (None = whole suite).
 #: Cleared at the start of every run so a failed run never serves stale counts.
@@ -382,9 +386,99 @@ def _parse_coverage_report(
     return statements, statement_lines, executed_lines
 
 
+def _production_coverage_from_files(files: object) -> float | None:
+    """Production-only coverage from coverage.json's per-file summaries."""
+    if not isinstance(files, dict):
+        return None
+    covered = 0
+    statements = 0
+    for raw_path, info in files.items():
+        if not isinstance(raw_path, str) or not isinstance(info, dict):
+            continue
+        if is_test_file(raw_path):
+            continue
+        summary = info.get("summary")
+        if not isinstance(summary, dict):
+            continue
+        file_statements = summary.get("num_statements")
+        file_covered = summary.get("covered_lines")
+        if (
+            isinstance(file_statements, bool)
+            or not isinstance(file_statements, int)
+            or file_statements <= 0
+        ):
+            continue
+        if isinstance(file_covered, bool) or not isinstance(file_covered, int):
+            continue
+        statements += file_statements
+        covered += file_covered
+    if not statements:
+        return None
+    return round(100.0 * covered / statements, 2)
+
+
+def _production_coverage_from_fragments(
+    fragments: list[dict],
+    extra_executed: dict[str, list[int]] | None = None,
+    extra_statements: dict[str, int] | None = None,
+) -> float | None:
+    """Production-only coverage from cached per-test coverage fragments."""
+    statements: dict[str, int] = {}
+    executed: dict[str, set[int]] = {}
+    for fragment in fragments:
+        if not isinstance(fragment, dict):
+            continue
+        fragment_statements = fragment.get("statements") or {}
+        fragment_executed = fragment.get("executed") or {}
+        if isinstance(fragment_statements, dict):
+            for path, count in fragment_statements.items():
+                if (
+                    isinstance(path, str)
+                    and isinstance(count, int)
+                    and not isinstance(count, bool)
+                    and count > 0
+                ):
+                    statements[path] = count
+        if isinstance(fragment_executed, dict):
+            for path, lines in fragment_executed.items():
+                if not isinstance(path, str) or not isinstance(lines, list):
+                    continue
+                bucket = executed.setdefault(path, set())
+                for line in lines:
+                    if isinstance(line, int) and not isinstance(line, bool):
+                        bucket.add(line)
+    if isinstance(extra_executed, dict):
+        for path, lines in extra_executed.items():
+            if not isinstance(path, str) or not isinstance(lines, list | set | tuple):
+                continue
+            bucket = executed.setdefault(path, set())
+            for line in lines:
+                if isinstance(line, int) and not isinstance(line, bool):
+                    bucket.add(line)
+    if isinstance(extra_statements, dict):
+        for path, count in extra_statements.items():
+            if (
+                isinstance(path, str)
+                and isinstance(count, int)
+                and not isinstance(count, bool)
+                and count >= 0
+            ):
+                statements[path] = count
+    covered = 0
+    total = 0
+    for path, count in statements.items():
+        if is_test_file(path):
+            continue
+        total += count
+        covered += min(len(executed.get(path, set())), count)
+    if not total:
+        return None
+    return round(100.0 * covered / total, 2)
+
+
 def _run_cached_whole_suite() -> dict[str, float] | None:
     """Cached whole-suite path; None means fall back to the plain run."""
-    global LAST_TOTAL_COVERAGE, _COLLECTED_COUNTS_CACHE
+    global LAST_TOTAL_COVERAGE, LAST_PRODUCTION_COVERAGE, _COLLECTED_COUNTS_CACHE
     test_files = _enumerate_test_files()
     if not test_files:
         return None
@@ -411,11 +505,13 @@ def _run_cached_whole_suite() -> dict[str, float] | None:
 
     total = len(test_files)
     if not to_run:
+        fragments = [fragment for _, _, fragment in hits]
         files_coverage, overall, merged_counts = test_cache.merge_fragments(
-            [fragment for _, _, fragment in hits],
+            fragments,
             {rel: entry["collected_count"] for rel, entry, _ in hits},
         )
         LAST_TOTAL_COVERAGE = overall
+        LAST_PRODUCTION_COVERAGE = _production_coverage_from_fragments(fragments)
         _COLLECTED_COUNTS_CACHE = (None, merged_counts)
         print(f"[CACHE] {len(hits)}/{total} test files reused from cache, 0 executed")
         return files_coverage
@@ -429,9 +525,8 @@ def _run_cached_whole_suite() -> dict[str, float] | None:
     work_dir = Path(tempfile.mkdtemp(prefix="harness-test-cache-"))
     try:
         batch_json = work_dir / "coverage-batch.json"
-        # Same default the plain path uses: pytest-cov writes ROOT/.coverage.
-        # Setting COVERAGE_FILE in the child env leaks into tests that spawn
-        # their own coverage/pytest subprocesses and corrupts that sqlite file.
+        # The gate reads and cleans this exact path; pin the child env so an
+        # inherited caller COVERAGE_FILE cannot redirect the batch data.
         data_file = ROOT / ".coverage"
         selected = list(to_run)
         ignores = ["--ignore=deepseek-harness-master"]
@@ -451,6 +546,7 @@ def _run_cached_whole_suite() -> dict[str, float] | None:
         ]
         env = _coverage_env()
         env["HARNESS_TEST_COUNTS_OUT"] = str(counts_file)
+        env["COVERAGE_FILE"] = str(data_file)
         # coverage 7.15 has no dynamic-context support under sysmon; the
         # context batch needs --cov-context=test, so force the working core.
         env["COVERAGE_CORE"] = "sysmon" if fast_path else "ctrace"
@@ -518,13 +614,19 @@ def _run_cached_whole_suite() -> dict[str, float] | None:
             combined_counts[rel] = fresh_counts[rel]
 
         if fast_path:
+            fragments = [fragment for _, _, fragment in hits]
             files_coverage, overall, merged_counts = test_cache.merge_fragments(
-                [fragment for _, _, fragment in hits],
+                fragments,
                 combined_counts,
                 extra_executed=executed_lines,
                 extra_statements=statements,
             )
             LAST_TOTAL_COVERAGE = overall
+            LAST_PRODUCTION_COVERAGE = _production_coverage_from_fragments(
+                fragments,
+                extra_executed=executed_lines,
+                extra_statements=statements,
+            )
             _COLLECTED_COUNTS_CACHE = (None, merged_counts)
             suite_total = len(hits) + len(active_to_run)
             print(
@@ -549,8 +651,9 @@ def _run_cached_whole_suite() -> dict[str, float] | None:
             if extra_rel not in to_run_set:
                 fresh_fragments.append(fragment)
 
+        merged_fragments = [fragment for _, _, fragment in hits] + fresh_fragments
         files_coverage, overall, merged_counts = test_cache.merge_fragments(
-            [fragment for _, _, fragment in hits] + fresh_fragments,
+            merged_fragments,
             combined_counts,
         )
         for rel in active_to_run:
@@ -560,6 +663,7 @@ def _run_cached_whole_suite() -> dict[str, float] | None:
             test_cache.store(rel, keys[rel], split[rel], count, duration_s=duration)
 
         LAST_TOTAL_COVERAGE = overall
+        LAST_PRODUCTION_COVERAGE = _production_coverage_from_fragments(merged_fragments)
         _COLLECTED_COUNTS_CACHE = (None, merged_counts)
         suite_total = len(hits) + len(active_to_run)
         print(
@@ -593,8 +697,9 @@ def run_coverage(
     `HARNESS_TEST_COUNTS_OUT` and stores overall coverage in LAST_TOTAL_COVERAGE.
     Cache applies only to the whole-suite run and is never used under CI.
     """
-    global LAST_TOTAL_COVERAGE, _COLLECTED_COUNTS_CACHE
+    global LAST_TOTAL_COVERAGE, LAST_PRODUCTION_COVERAGE, _COLLECTED_COUNTS_CACHE
     LAST_TOTAL_COVERAGE = None
+    LAST_PRODUCTION_COVERAGE = None
     _COLLECTED_COUNTS_CACHE = None
 
     if use_cache and test_paths is None and cov_targets is None:
@@ -610,6 +715,7 @@ def run_coverage(
             if cached is not None:
                 return cached
             LAST_TOTAL_COVERAGE = None
+            LAST_PRODUCTION_COVERAGE = None
             _COLLECTED_COUNTS_CACHE = None
 
     selected = ["tools/"] if test_paths is None else list(test_paths)
@@ -695,6 +801,9 @@ def run_coverage(
             totals = data.get("totals")
             if isinstance(totals, dict) and "percent_covered" in totals:
                 LAST_TOTAL_COVERAGE = round(float(totals["percent_covered"]), 2)
+            LAST_PRODUCTION_COVERAGE = _production_coverage_from_files(
+                data.get("files", {})
+            )
         finally:
             # Clean up coverage files
             coverage_json.unlink(missing_ok=True)
@@ -1208,6 +1317,10 @@ def main() -> int:
 
         print("File Coverage Report")
         print("=" * 70)
+        if LAST_TOTAL_COVERAGE is not None:
+            print(f"Overall coverage    : {LAST_TOTAL_COVERAGE:.2f}%")
+        if LAST_PRODUCTION_COVERAGE is not None:
+            print(f"Production-only coverage: {LAST_PRODUCTION_COVERAGE:.2f}%")
 
         all_files = sorted(set(budget.keys()) | set(current.keys()))
 
@@ -1393,6 +1506,8 @@ def _full_ratchet() -> int:
     if LAST_TOTAL_COVERAGE is not None:
         floor_label = f" (floor {floor:.1f}%)" if floor is not None else ""
         print(f"Overall coverage    : {LAST_TOTAL_COVERAGE:.2f}%{floor_label}")
+    if LAST_PRODUCTION_COVERAGE is not None:
+        print(f"Production-only coverage: {LAST_PRODUCTION_COVERAGE:.2f}%")
     if recorded_test_counts is not None:
         print(f"Test files tracked  : {len(recorded_test_counts)}")
 

@@ -16,21 +16,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# Frontmatter keys each file type may use (reference list, not an allowlist gate)
-AGENT_KEYS = {
-    "model",
-    "variant",
-    "mode",
-    "color",
-    "steps",
-    "hidden",
-    "disabled",
-    "permissions",
-    "description",
-    "system",
-}
-SKILL_KEYS = {"name", "description", "slash"}
-
 # SPEC.md §7.1: every .kilo/agents/*.md must declare these.
 AGENT_REQUIRED_KEYS = {"description", "mode"}
 # SPEC.md §7.1 accepts either spelling for the permission block.

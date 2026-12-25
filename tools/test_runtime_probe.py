@@ -532,3 +532,279 @@ def test_plain_run_without_gate_still_exits_one_on_failure(tmp_path, monkeypatch
     )
 
     assert runtime_probe.main(["--root", str(tmp_path)]) == 1
+
+
+def test_current_index_tree_reports_launch_and_exit_failures(tmp_path, monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise OSError("git missing")
+
+    monkeypatch.setattr(runtime_probe.subprocess, "run", boom)
+    with pytest.raises(RuntimeError, match="could not run git write-tree"):
+        runtime_probe.current_index_tree(tmp_path)
+
+    monkeypatch.setattr(
+        runtime_probe.subprocess,
+        "run",
+        lambda *a, **k: __import__("types").SimpleNamespace(
+            returncode=1, stdout="", stderr="fatal: not a git repo\n"
+        ),
+    )
+    with pytest.raises(RuntimeError, match="git write-tree failed"):
+        runtime_probe.current_index_tree(tmp_path)
+
+    monkeypatch.setattr(
+        runtime_probe.subprocess,
+        "run",
+        lambda *a, **k: __import__("types").SimpleNamespace(
+            returncode=128, stdout="", stderr=""
+        ),
+    )
+    with pytest.raises(RuntimeError, match="exit code 128"):
+        runtime_probe.current_index_tree(tmp_path)
+
+
+def test_load_feature_map_validation_errors(tmp_path):
+    contracts = tmp_path / "contracts"
+    contracts.mkdir()
+    (contracts / "feature-map.json").mkdir()
+    with pytest.raises(runtime_probe.ProbeConfigError):
+        runtime_probe.load_feature_map(tmp_path)
+    (contracts / "feature-map.json").rmdir()
+
+    path = contracts / "feature-map.json"
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(runtime_probe.ProbeConfigError):
+        runtime_probe.load_feature_map(tmp_path)
+
+    bad_payloads = [
+        [],
+        {"schema": 1, "features": []},
+        {"schema": 1, "features": {"f": "not-an-object"}},
+        {"schema": 1, "features": {"f": {"risk": "low", "probes": [_probe("a", "")]}}},
+        {
+            "schema": 1,
+            "features": {
+                "f": {"module": "m", "risk": "extreme", "probes": [_probe("a", "")]}
+            },
+        },
+        {
+            "schema": 1,
+            "features": {"f": {"module": "m", "risk": "low", "probes": []}},
+        },
+        {
+            "schema": 1,
+            "features": {"f": {"module": "m", "risk": "low", "probes": ["nope"]}},
+        },
+        {
+            "schema": 1,
+            "features": {
+                "f": {
+                    "module": "m",
+                    "risk": "low",
+                    "probes": [{"command": ["@python", "-c", "pass"]}],
+                }
+            },
+        },
+        {
+            "schema": 1,
+            "features": {
+                "f": {
+                    "module": "m",
+                    "risk": "low",
+                    "probes": [{"id": "a", "command": ["@python", 1]}],
+                }
+            },
+        },
+    ]
+    for payload in bad_payloads:
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(runtime_probe.ProbeConfigError):
+            runtime_probe.load_feature_map(tmp_path)
+
+
+def test_run_probes_handles_bad_features_entries(tmp_path):
+    assert runtime_probe.run_probes(
+        {"features": "nope"}, root=tmp_path, index_tree="t"
+    )["summary"] == {"total": 0, "pass": 0, "fail": 0, "ok": False}
+
+    report = runtime_probe.run_probes(
+        {
+            "features": {
+                "bad": "not-a-dict",
+                "empty": {"module": "m", "risk": "low", "probes": []},
+            }
+        },
+        root=tmp_path,
+        index_tree="t",
+    )
+    assert report["features"]["empty"]["status"] == "pass"
+    assert report["summary"]["total"] == 0
+
+
+def test_run_probes_records_launch_failure(tmp_path):
+    feature_map = {
+        "features": {
+            "f": {
+                "module": "m",
+                "risk": "low",
+                "probes": [{"id": "p", "command": ["no-such-executable-xyz"]}],
+            }
+        }
+    }
+    report = runtime_probe.run_probes(feature_map, root=tmp_path, index_tree="t")
+    probe = report["features"]["f"]["probes"][0]
+    assert probe["status"] == "fail"
+    assert probe["reason"] == "launch"
+
+
+def test_tail_returns_empty_for_non_strings():
+    assert runtime_probe._tail(None) == ""
+    assert runtime_probe._tail(b"bytes") == ""
+
+
+def test_mtime_and_prune_edge_cases(tmp_path, monkeypatch):
+    assert runtime_probe._mtime(tmp_path / "missing") == 0.0
+    assert runtime_probe.prune_reports(tmp_path, keep=2) == 0
+
+    directory = tmp_path / ".solocode" / "runtime"
+    directory.mkdir(parents=True)
+    (directory / "a.json").write_text("{}", encoding="utf-8")
+
+    def boom(_self):
+        raise OSError("locked")
+
+    monkeypatch.setattr(runtime_probe.Path, "unlink", boom)
+    assert runtime_probe.prune_reports(tmp_path, keep=0) == 0
+
+
+def test_read_report_rejects_mismatched_tree(tmp_path):
+    directory = tmp_path / ".solocode" / "runtime"
+    directory.mkdir(parents=True)
+    (directory / "t1.json").write_text(
+        json.dumps({"index_tree": "other"}), encoding="utf-8"
+    )
+    assert runtime_probe.read_report(tmp_path, "t1") is None
+
+
+def test_resolve_gate_mode_unreadable_config_warns(tmp_path, capsys):
+    path = tmp_path / "tools" / "config" / "runtime-gate.json"
+    path.mkdir(parents=True)
+    assert runtime_probe.resolve_gate_mode(tmp_path) == "per-invariant"
+    assert "cannot read" in capsys.readouterr().err
+
+
+def test_load_invariants_validation_errors(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        runtime_probe.load_invariants(tmp_path)
+
+    contracts = tmp_path / "contracts"
+    contracts.mkdir()
+    path = contracts / "invariants.json"
+    path.mkdir()
+    with pytest.raises(runtime_probe.ProbeConfigError):
+        runtime_probe.load_invariants(tmp_path)
+    path.rmdir()
+
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(runtime_probe.ProbeConfigError):
+        runtime_probe.load_invariants(tmp_path)
+
+    for payload in (
+        [],
+        {"schema": 2, "invariants": {}},
+        {"schema": 3, "invariants": []},
+        {"schema": 2, "invariants": ["nope"]},
+        {"schema": 2, "invariants": [{"probe": "p"}]},
+        {"schema": 2, "invariants": [{"id": "a"}]},
+    ):
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(runtime_probe.ProbeConfigError):
+            runtime_probe.load_invariants(tmp_path)
+
+
+def test_failing_probe_ids_and_evaluate_edge_entries():
+    assert runtime_probe._failing_probe_ids({"features": "nope"}) == []
+    assert runtime_probe._failing_probe_ids(
+        {"features": {"f": "nope", "g": {"probes": [{"id": "p", "status": "fail"}]}}}
+    ) == ["p"]
+    invariants = [
+        {"id": "a", "probe": "p", "enforcement": "blocking"},
+        {"id": "b", "probe": "p", "enforcement": "advisory"},
+        {"id": "c", "probe": "", "enforcement": "blocking"},
+    ]
+    should_block, detail = runtime_probe.evaluate(_report(("p", "fail")), invariants)
+    assert should_block is True
+    assert detail["blocking"] == ["p"]
+
+
+def test_print_summary_handles_malformed_reports(capsys):
+    runtime_probe._print_summary({"summary": "nope"})
+    assert "0 probe(s)" in capsys.readouterr().out
+    runtime_probe._print_summary({"summary": {}, "features": "nope"})
+    assert "0 probe(s)" in capsys.readouterr().out
+    runtime_probe._print_summary(
+        {
+            "summary": {},
+            "features": {
+                "bad": "nope",
+                "f": {
+                    "probes": [{"id": "p", "status": "fail", "exit": 1, "reason": "r"}]
+                },
+            },
+        }
+    )
+    assert "FAIL f/p" in capsys.readouterr().out
+
+
+def test_main_error_paths(tmp_path, monkeypatch, capsys):
+    def boom(*_a, **_k):
+        raise RuntimeError("no git here")
+
+    monkeypatch.setattr(runtime_probe, "current_index_tree", boom)
+    assert runtime_probe.main(["--root", str(tmp_path)]) == 2
+    assert "no git here" in capsys.readouterr().err
+
+    monkeypatch.setattr(
+        runtime_probe, "current_index_tree", lambda *a, **k: "fixed1234"
+    )
+    _write_map(tmp_path, {"tier-gate": _feature(_probe("ok", "raise SystemExit(0)"))})
+    contracts = tmp_path / "contracts" / "feature-map.json"
+    contracts.write_text("{not json", encoding="utf-8")
+    assert runtime_probe.main(["--root", str(tmp_path)]) == 2
+    assert "not valid JSON" in capsys.readouterr().err
+
+
+def test_main_json_and_write_failure_paths(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(
+        runtime_probe, "current_index_tree", lambda *a, **k: "fixed1234"
+    )
+    _write_map(tmp_path, {"tier-gate": _feature(_probe("ok", "raise SystemExit(0)"))})
+    assert runtime_probe.main(["--root", str(tmp_path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["summary"]["ok"] is True
+
+    def boom(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(runtime_probe, "write_report", boom)
+    assert runtime_probe.main(["--root", str(tmp_path)]) == 2
+    assert "cannot write report" in capsys.readouterr().err
+
+
+def test_main_check_json_and_gate_missing_or_bad_invariants(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(
+        runtime_probe, "current_index_tree", lambda *a, **k: "fixed1234"
+    )
+    assert runtime_probe.main(["--check", "--json", "--root", str(tmp_path)]) == 1
+    capsys.readouterr()
+
+    _write_map(tmp_path, {"tier-gate": _feature(_probe("ok", "raise SystemExit(0)"))})
+    assert runtime_probe.main(["--root", str(tmp_path), "--gate"]) == 0
+    capsys.readouterr()
+
+    contracts = tmp_path / "contracts"
+    (contracts / "invariants.json").write_text("{not json", encoding="utf-8")
+    assert runtime_probe.main(["--root", str(tmp_path), "--gate"]) == 2
+    assert "not valid JSON" in capsys.readouterr().err

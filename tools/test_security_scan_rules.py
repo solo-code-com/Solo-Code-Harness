@@ -711,3 +711,221 @@ def test_cli_refuses_a_flag_without_a_value():
 
     assert result.returncode != 0
     assert "needs a path" in result.stderr
+
+
+def test_mcp_helpers_handle_non_dict_payload_and_missing_server_name(gate):
+    assert gate._mcp_servers("[1, 2]") is None
+    assert gate._server_line("nothing here\n", "ghost") == 1
+    assert gate._server_line('"demo": {}\n', "demo") == 1
+
+
+def test_env_placeholders_and_non_token_keys_are_not_plaintext_tokens(gate, tmp_path):
+    path = _mcp(
+        tmp_path,
+        {
+            "demo": {
+                "command": "node",
+                "args": ["s.js"],
+                "env": {
+                    "API_KEY": "${PLACEHOLDER_LONG_ENOUGH_VALUE}",
+                    "OTHER_VALUE": "long-enough-value-without-token-word",
+                    "TOKEN": "short",
+                },
+            }
+        },
+    )
+
+    assert gate.scan_agent_file(path) == []
+
+
+def test_unreadable_agent_and_source_files_return_no_findings(gate, tmp_path):
+    assert gate.scan_agent_file(tmp_path / "missing.json") == []
+    assert gate.scan_file(tmp_path / "missing.py", strict=False) == []
+    assert gate.scan_file(tmp_path / "missing.py", strict=True) == []
+
+
+def test_untracked_top_level_dirs_returns_dirs_missing_from_git(
+    gate, tmp_path, monkeypatch
+):
+    (tmp_path / "tracked").mkdir()
+    (tmp_path / "tracked" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "untracked").mkdir()
+    (tmp_path / "plain.txt").write_text("x\n", encoding="utf-8")
+    seen = []
+
+    class _Proc:
+        returncode = 0
+        stdout = "tracked/a.py\nplain.txt\n"
+        stderr = ""
+
+    def fake_run(argv, **kwargs):
+        seen.append(argv)
+        return _Proc()
+
+    monkeypatch.setattr(gate.subprocess, "run", fake_run)
+
+    assert gate.untracked_top_level_dirs(tmp_path) == {"untracked"}
+    assert seen == [["git", "-C", str(tmp_path), "ls-files"]]
+
+
+def test_untracked_top_level_dirs_returns_empty_when_git_fails(
+    gate, tmp_path, monkeypatch
+):
+    class _Failed:
+        returncode = 128
+        stdout = ""
+        stderr = "fatal: not a git repository"
+
+    monkeypatch.setattr(gate.subprocess, "run", lambda *a, **k: _Failed())
+    assert gate.untracked_top_level_dirs(tmp_path) == set()
+
+    def boom(*args, **kwargs):
+        raise OSError("git missing")
+
+    monkeypatch.setattr(gate.subprocess, "run", boom)
+    assert gate.untracked_top_level_dirs(tmp_path) == set()
+
+
+@pytest.mark.parametrize(
+    ("relative", "expected"),
+    [
+        ("eval_harness.py", True),
+        (".env", True),
+        ("node_modules/x.js", True),
+        (".coverage.host.1", True),
+        ("src/app.py", False),
+        ("image.png", True),
+    ],
+)
+def test_should_skip_covers_names_dirs_and_extensions(
+    gate, tmp_path, relative, expected
+):
+    assert gate.should_skip(tmp_path / relative) is expected
+
+
+def _run_main_in_process(gate, monkeypatch, argv):
+    monkeypatch.setattr(sys, "argv", ["security_scan.py", *argv])
+    with pytest.raises(SystemExit) as excinfo:
+        gate.main()
+    return excinfo.value.code
+
+
+def test_main_reports_missing_path(gate, monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(gate, "untracked_top_level_dirs", lambda root: set())
+
+    code = _run_main_in_process(gate, monkeypatch, [str(tmp_path / "missing")])
+
+    assert code == 1
+    assert "Path not found:" in capsys.readouterr().out
+
+
+def test_main_clean_scan_skips_reference_dirs(gate, monkeypatch, capsys, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "ok.txt").write_text("hello\n", encoding="utf-8")
+    monkeypatch.setattr(gate, "untracked_top_level_dirs", lambda r: {"refs"})
+
+    code = _run_main_in_process(gate, monkeypatch, [str(root)])
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "Mode: SECRETS ONLY" in out
+    assert "Skipping untracked reference dirs: refs" in out
+    assert "Files scanned: 1" in out
+    assert "No issues found." in out
+
+
+def test_main_strict_reports_findings_and_severity_summary(
+    gate, monkeypatch, capsys, tmp_path
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "leak.py").write_text(
+        "aws = AKIA" + "A" * 16 + "\neval(payload)\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(gate, "untracked_top_level_dirs", lambda r: set())
+
+    code = _run_main_in_process(gate, monkeypatch, [str(root), "--strict"])
+
+    assert code == 1
+    out = capsys.readouterr().out
+    assert "Mode: STRICT" in out
+    assert "Findings: 2" in out
+    assert "high: 1  medium: 1" in out
+    assert "[secret.aws-access-key]" in out
+    assert "[code.eval]" in out
+    assert "2 issue(s) found." in out
+
+
+def test_main_baseline_matched_new_and_stale(gate, monkeypatch, capsys, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    line_a = "aws = AKIA" + "A" * 16
+    line_b = "aws = AKIA" + "B" * 16
+    (root / "a.py").write_text(line_a + "\n", encoding="utf-8")
+    (root / "b.py").write_text(line_b + "\n", encoding="utf-8")
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "findings": [
+                    {
+                        "rule": "secret.aws-access-key",
+                        "path": "a.py",
+                        "line_hash": gate._line_hash(line_a),
+                        "count": 2,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(gate, "untracked_top_level_dirs", lambda r: set())
+
+    code = _run_main_in_process(
+        gate, monkeypatch, [str(root), "--baseline", str(baseline)]
+    )
+
+    assert code == 1
+    out = capsys.readouterr().out
+    assert "Baseline: 1 known, 1 new, 1 stale" in out
+    assert "1 issue(s) found." in out
+
+
+def test_main_write_baseline_exits_zero_even_with_findings(
+    gate, monkeypatch, capsys, tmp_path
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "leak.py").write_text("aws = AKIA" + "A" * 16 + "\n", encoding="utf-8")
+    baseline = tmp_path / "out" / "baseline.json"
+    monkeypatch.setattr(gate, "untracked_top_level_dirs", lambda r: set())
+
+    code = _run_main_in_process(
+        gate, monkeypatch, [str(root), "--write-baseline", str(baseline)]
+    )
+
+    assert code == 0
+    assert baseline.is_file()
+    out = capsys.readouterr().out
+    assert "Baseline written:" in out
+    assert "No issues found." not in out
+
+
+def test_main_sarif_output_and_findings_exit(gate, monkeypatch, capsys, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "leak.py").write_text("aws = AKIA" + "A" * 16 + "\n", encoding="utf-8")
+    sarif = tmp_path / "reports" / "scan.sarif"
+    monkeypatch.setattr(gate, "untracked_top_level_dirs", lambda r: set())
+
+    code = _run_main_in_process(gate, monkeypatch, [str(root), "--sarif", str(sarif)])
+
+    assert code == 1
+    assert sarif.is_file()
+    document = json.loads(sarif.read_text(encoding="utf-8"))
+    assert document["version"] == "2.1.0"
+    out = capsys.readouterr().out
+    assert "SARIF written:" in out
+    assert "1 issue(s) found." in out

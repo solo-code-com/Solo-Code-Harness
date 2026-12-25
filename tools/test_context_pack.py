@@ -832,3 +832,252 @@ def test_cli_rejects_a_negative_decision_cap(capsys):
     assert context_pack.main(["--render", "--decisions", "-1"]) == 1
     assert "--decisions must be >= 0" in capsys.readouterr().err
     assert context_pack.main(["--render", "--decisions", "5"]) == 0
+
+
+# ── edge branches ─────────────────────────────────────────────────────────────
+
+
+def test_load_guard_modules_returns_none_when_import_fails(monkeypatch, tmp_path):
+    def boom(*_args, **_kwargs):
+        raise ImportError("no sibling")
+
+    monkeypatch.setattr(context_pack._common, "load_sibling", boom)
+    assert context_pack._load_guard_modules() == (None, None)
+    assert context_pack._default_locked_paths() == []
+
+    monkeypatch.setattr(context_pack, "ROOT", tmp_path)
+    packed = context_pack.pack(
+        branch="main",
+        sha="deadbee",
+        targets=[{"path": "tools/a.py"}],
+        decisions=[],
+        verify=["cmd"],
+        at=AT,
+    )
+    assert packed["guards"]["tier"] == "client"
+    assert packed["guards"]["locked_paths"] == []
+
+
+def test_parse_entries_joins_continuation_and_entry_date():
+    lines = ["- first bullet", "  continued text", "- second bullet"]
+    assert context_pack._parse_entries(lines) == [
+        "first bullet continued text",
+        "second bullet",
+    ]
+    assert context_pack._entry_date("2026-05-01 decided") == "2026-05-01"
+    assert context_pack._entry_date("undated") is None
+
+
+def test_apply_supersedes_dated_and_undated():
+    dated = [
+        "2026-02-01 newer supersedes older",
+        "2026-01-01 older decision",
+    ]
+    assert context_pack._apply_supersedes(dated) == [dated[0]]
+
+    undated = ["keep me", "newest supersedes older", "older"]
+    assert context_pack._apply_supersedes(undated) == [
+        "newest supersedes older",
+        "older",
+    ]
+    assert context_pack._apply_supersedes(["plain one", "plain two"]) == [
+        "plain one",
+        "plain two",
+    ]
+
+
+def test_select_decisions_returns_empty_on_missing_or_unmatched(tmp_path):
+    targets = [{"path": "tools/context_pack.py"}]
+    assert context_pack._select_decisions(tmp_path, targets) == []
+
+    memory = tmp_path / ".kilo" / "memory" / "MEMORY.md"
+    memory.parent.mkdir(parents=True)
+    memory.write_text("## Decisions\n", encoding="utf-8")
+    assert context_pack._select_decisions(tmp_path, targets) == []
+
+    memory.write_text(
+        "## Decisions\n- unrelated note about widgets\n", encoding="utf-8"
+    )
+    assert context_pack._select_decisions(tmp_path, targets) == []
+
+    memory.write_text("## Decisions\n- context_pack decision\n", encoding="utf-8")
+    assert context_pack._select_decisions(tmp_path, [{"path": ""}]) == []
+
+
+def test_affected_tests_and_default_verify_edge_paths(monkeypatch):
+    assert context_pack._affected_tests([{}]) == [
+        "python .github/scripts/checklist.py . --affected"
+    ]
+    assert context_pack._default_verify([]) == []
+
+    def boom(*_args, **_kwargs):
+        raise ImportError("no affected_tests")
+
+    monkeypatch.setattr(context_pack._common, "load_sibling", boom)
+    assert context_pack._affected_tests([{"path": "tools/a.py"}]) == [
+        "python .github/scripts/checklist.py . --affected"
+    ]
+
+
+def test_trim_sets_trim_note_for_oversized_guards_and_targets():
+    huge_guards = {
+        "schema": 2,
+        "targets": [{"path": "a.py", "intent": "x" * 50}],
+        "guards": {"tier": "client", "notes": "g" * 400},
+    }
+    trimmed = context_pack.trim(huge_guards, max_chars=50)
+    assert trimmed["trim_note"] == "guards alone exceed cap"
+
+    huge_target = {
+        "schema": 2,
+        "targets": [{"path": "a.py", "intent": "t" * 400}],
+        "guards": {"tier": "client"},
+    }
+    trimmed = context_pack.trim(huge_target, max_chars=100)
+    assert trimmed["trim_note"] == "still exceeds cap after trimming"
+
+
+def test_read_ref_falls_back_to_packed_refs_and_errors(tmp_path):
+    git = tmp_path / ".git"
+    (git / "refs" / "heads").mkdir(parents=True)
+    (git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (git / "packed-refs").write_text(
+        "# pack-refs with: peeled fully-peeled\n"
+        "^peeled\n"
+        "9f9f9f9" + "0" * 33 + " refs/heads/main\n",
+        encoding="utf-8",
+    )
+    assert context_pack._git_state(tmp_path) == ("main", "9f9f9f9")
+
+    # A loose ref that cannot be read and a packed-refs that cannot be read.
+    (git / "refs" / "heads" / "main").mkdir()
+    (git / "packed-refs").unlink()
+    assert context_pack._read_ref(git, "refs/heads/main") is None
+
+
+def test_git_state_handles_bad_gitdir_pointer(tmp_path):
+    git_file = tmp_path / ".git"
+    git_file.write_text("not a pointer\n", encoding="utf-8")
+    assert context_pack._git_state(tmp_path) == (None, None)
+
+    git_file.write_bytes(b"\xff\xfe\x00")
+    assert context_pack._git_state(tmp_path) == (None, None)
+
+
+def test_git_state_handles_unreadable_head(tmp_path):
+    git = tmp_path / ".git"
+    (git / "HEAD").mkdir(parents=True)
+    assert context_pack._git_state(tmp_path) == (None, None)
+
+
+def test_git_state_non_head_ref_and_detached_head(tmp_path):
+    git = tmp_path / ".git"
+    git.mkdir()
+    (git / "HEAD").write_text("ref: refs/tags/v1\n", encoding="utf-8")
+    (git / "refs" / "tags").mkdir(parents=True)
+    (git / "refs" / "tags" / "v1").write_text("c" * 40 + "\n", encoding="utf-8")
+    assert context_pack._git_state(tmp_path) == ("v1", "ccccccc")
+
+    (git / "HEAD").write_text("d" * 40 + "\n", encoding="utf-8")
+    assert context_pack._git_state(tmp_path) == (None, "ddddddd")
+
+
+def test_to_db_row_summary_without_intent():
+    row = context_pack.to_db_row({"schema": 2, "targets": [{"path": "a.py"}]})
+    assert row["summary"] == "a.py"
+
+
+def test_handoff_prefix_swallows_an_unexpected_error(monkeypatch, tmp_path):
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("disk exploded")
+
+    monkeypatch.setattr(context_pack, "read_path", boom)
+    assert context_pack.handoff_prefix(None, root=tmp_path) == ""
+
+
+def test_renderable_rejects_incomplete_pack(tmp_path):
+    assert context_pack._renderable({}, tmp_path) is False
+    assert (
+        context_pack._renderable({"schema": 2, "targets": [{"path": "a"}]}, tmp_path)
+        is False
+    )
+    assert (
+        context_pack._renderable(
+            {"schema": 2, "branch": "main", "targets": [{"path": "a"}]}, tmp_path
+        )
+        is False
+    )
+
+
+def test_changed_paths_skips_a_failing_git_call(monkeypatch, tmp_path):
+    def boom(*_args, **_kwargs):
+        raise OSError("git missing")
+
+    monkeypatch.setattr(context_pack._common, "git_run", boom)
+    assert context_pack._changed_paths(tmp_path) == []
+
+
+def test_cli_stamp_reports_a_write_error(tmp_path, capsys, monkeypatch):
+    _fake_git(tmp_path)
+
+    def boom(*_args, **_kwargs):
+        raise ValueError("bad pack")
+
+    monkeypatch.setattr(context_pack, "pack", boom)
+    code = context_pack.main(
+        ["--stamp", "--targets", "tools/a.py", "--root", str(tmp_path)]
+    )
+    assert code == 1
+    assert "cannot write pack" in capsys.readouterr().err
+
+
+def test_cli_rejects_zero_max_chars(capsys):
+    assert context_pack.main(["--render", "--max-chars", "0"]) == 1
+    assert "--max-chars must be >= 1" in capsys.readouterr().err
+
+
+def test_cli_render_swallows_render_errors(tmp_path, capsys, monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(context_pack, "read_path", boom)
+    assert context_pack.main(["--render", "--root", str(tmp_path)]) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_cli_read_prints_empty_json_for_missing_file(tmp_path, capsys):
+    assert context_pack.main(["--read", "--root", str(tmp_path)]) == 0
+    assert json.loads(capsys.readouterr().out) == {}
+
+
+def test_cli_write_validates_spec(capsys, tmp_path, monkeypatch):
+    assert context_pack.main(["--write", "--root", str(tmp_path)]) == 1
+    assert "--write needs --spec FILE" in capsys.readouterr().err
+
+    missing = tmp_path / "missing.json"
+    assert (
+        context_pack.main(["--write", "--spec", str(missing), "--root", str(tmp_path)])
+        == 1
+    )
+    assert "cannot read spec" in capsys.readouterr().err
+
+    not_obj = tmp_path / "not_obj.json"
+    not_obj.write_text("[]", encoding="utf-8")
+    assert (
+        context_pack.main(["--write", "--spec", str(not_obj), "--root", str(tmp_path)])
+        == 1
+    )
+    assert "must be a JSON object" in capsys.readouterr().err
+
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps({"targets": [{"path": "tools/a.py"}]}), encoding="utf-8")
+
+    def boom(*_args, **_kwargs):
+        raise OSError("cannot write")
+
+    monkeypatch.setattr(context_pack, "_write_file", boom)
+    assert (
+        context_pack.main(["--write", "--spec", str(spec), "--root", str(tmp_path)])
+        == 1
+    )
+    assert "cannot write pack" in capsys.readouterr().err

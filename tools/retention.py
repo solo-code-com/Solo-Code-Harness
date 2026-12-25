@@ -129,10 +129,6 @@ def _blob_digest(name: str) -> str | None:
     return None
 
 
-def _is_blob_name(name: str) -> bool:
-    return _blob_digest(name) is not None
-
-
 def _blob_files(root_path: Path) -> list[Path]:
     """Every content-addressed blob file under .solocode/restore/blobs."""
     blobs_dir = root_path / BLOBS_DIR

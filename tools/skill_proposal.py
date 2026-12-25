@@ -46,8 +46,6 @@ OUTPUT_TAIL_CHARS = 2000
 RETENTION_DAYS = 90
 RETENTION_DELTA = timedelta(days=RETENTION_DAYS)
 
-VALID_STATES = frozenset({"proposed", "rejected", "promoted"})
-
 
 class ProposalError(Exception):
     """Base error for skill proposal operations."""

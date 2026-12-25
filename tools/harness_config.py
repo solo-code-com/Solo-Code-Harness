@@ -72,22 +72,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "auto_verify_before_push": True,
 }
 
-# Directories excluded from project-root discovery
-_EXCLUDED_DIRS = frozenset(
-    {
-        ".git",
-        "node_modules",
-        "__pycache__",
-        ".venv",
-        "venv",
-        ".pytest_cache",
-        ".ruff_cache",
-        "dist",
-        "build",
-        ".mypy_cache",
-    }
-)
-
 
 # ═══════════════════════════════════════════════════════════════════
 # Config file loading

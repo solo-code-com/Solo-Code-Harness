@@ -832,10 +832,6 @@ _SILK_MODELS: dict[str, dict[str, Any]] = {
 # The orchestrator agent fallback brain when model-roles.json does not map it.
 # It runs on the free DeepSeek V4.1 Flash, the same model a fresh session takes.
 _ORCHESTRATOR_AGENT_MODEL = "opencode-go/deepseek-v4.1-flash"
-# Operator rule (2026-10-15): when the Jev model cannot be loaded, the agent runs
-# on a reasoning model. Kept for callers that name it explicitly; the routing path
-# in `_build_agent_models` reads the declared `routing_brains` chain instead.
-_ORCHESTRATOR_AGENT_FALLBACK = "opencode-go/deepseek-v4.1-flash"
 
 
 # The per-agent model assignment lives in one place: tools/config/model-roles.json
@@ -932,16 +928,6 @@ def _write_if_changed(path: Path, content: str, owned: set[Path] | None = None) 
             if path.read_text(encoding="utf-8") == content:
                 return
     path.write_text(content, encoding="utf-8", newline="")
-
-
-def _copy_if_changed(src: Path, dst: Path) -> None:
-    """Copy `src` over `dst` only when the bytes actually differ."""
-    data = src.read_bytes()
-    if dst.exists():
-        with contextlib.suppress(OSError):
-            if dst.read_bytes() == data:
-                return
-    dst.write_bytes(data)
 
 
 def _frontmatter_block(text: str) -> str | None:

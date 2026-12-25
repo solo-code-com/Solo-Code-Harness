@@ -776,3 +776,207 @@ def test_stream_task_reports_a_launch_failure():
     failures = [data for event, data in events if event == "error"]
     assert len(failures) == 1
     assert isinstance(failures[0]["error"], str)
+
+
+# ── remaining branches ───────────────────────────────────────────────────────
+
+
+def test_module_load_inserts_paths(monkeypatch):
+    tools = str(ROOT / "tools")
+    root = str(ROOT)
+    monkeypatch.setattr(sys, "path", [p for p in sys.path if p not in (tools, root)])
+    mod = _load()
+    assert tools in sys.path
+    assert root in sys.path
+    assert mod.DOC.exists()
+
+
+def test_build_argv_opencode_with_model():
+    mod = _load()
+    assert mod.build_argv("opencode", "b", "m", {}) == [
+        sys.executable,
+        "tools/opencode_delegate.py",
+        "b",
+        "--model",
+        "m",
+    ]
+
+
+def test_change_summary_returns_empty_when_git_fails(monkeypatch):
+    mod = _load()
+
+    def boom(*_a, **_k):
+        raise OSError("git missing")
+
+    monkeypatch.setattr(mod.subprocess, "run", boom)
+    assert mod.change_summary() == {"status": "", "diffstat": ""}
+
+
+def test_list_worktrees_handles_bare_and_pathless_blocks(monkeypatch):
+    mod = _load()
+    porcelain = "worktree /a\nHEAD 1\nbare\n\nHEAD 2\n"
+    monkeypatch.setattr(
+        mod.subprocess,
+        "run",
+        lambda *_a, **_k: types.SimpleNamespace(stdout=porcelain, returncode=0),
+    )
+    found = mod.list_worktrees()
+    assert len(found) == 1
+    assert found[0]["bare"] is True
+
+
+def test_stream_task_timeout_and_empty_queue_branches(monkeypatch):
+    mod = _load()
+
+    class FakeProc:
+        pid = 99
+        stdout = []
+
+        def __init__(self, poll_value=0):
+            self._poll_value = poll_value
+
+        def poll(self):
+            return self._poll_value
+
+        def wait(self, timeout=None):
+            return 7
+
+    killed: list[int] = []
+    monkeypatch.setattr(
+        mod.session_control, "kill_tree", lambda pid: killed.append(pid)
+    )
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda *a, **k: FakeProc())
+    monkeypatch.setattr(mod.time, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(mod, "change_summary", lambda: {"status": "", "diffstat": ""})
+
+    events = list(mod.stream_task(["x"], 0))
+    assert events[-1][1]["stop"] == "timeout"
+    assert events[-1][1]["exit"] is None
+    assert killed == [99]
+
+    class _Queue:
+        def __init__(self, limit=1):
+            self.calls = 0
+            self.limit = limit
+
+        def put(self, _item):
+            return None
+
+        def get(self, timeout=None):
+            self.calls += 1
+            if self.calls <= self.limit:
+                raise mod.queue.Empty()
+            return None
+
+        def empty(self):
+            return True
+
+    # Child still running on queue.Empty: continue and wait for output.
+    monkeypatch.setattr(mod.queue, "Queue", lambda: _Queue(limit=1))
+    monkeypatch.setattr(
+        mod.subprocess, "Popen", lambda *a, **k: FakeProc(poll_value=None)
+    )
+    monkeypatch.setattr(mod.time, "monotonic", lambda: 0.0)
+    events = list(mod.stream_task(["x"], 10))
+    assert events[-1][1]["exit"] == 7
+
+    # Child already exited with an empty queue: stop waiting.
+    monkeypatch.setattr(mod.queue, "Queue", lambda: _Queue(limit=99))
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda *a, **k: FakeProc(poll_value=0))
+    events = list(mod.stream_task(["x"], 10))
+    assert events[-1][1]["exit"] == 7
+
+
+def test_stream_swallows_broken_pipe(monkeypatch):
+    mod = _load()
+
+    class _Writer:
+        def write(self, _data):
+            raise BrokenPipeError("gone")
+
+        def flush(self):
+            pass
+
+    class _FakeHandler:
+        wfile = _Writer()
+
+        def send_response(self, *_a):
+            pass
+
+        def send_header(self, *_a):
+            pass
+
+        def end_headers(self):
+            pass
+
+    monkeypatch.setattr(mod, "_stream_argv", lambda *a: ["x"])
+    monkeypatch.setattr(mod, "stream_task", lambda *a, **k: [("start", {})])
+    mod.Handler._stream(_FakeHandler(), "opencode", "b", None, {}, 10)
+
+
+def test_unknown_routes_and_bad_body(server, capsys):
+    _, port = server
+    assert _call(port, "/nope")[0] == 404
+    assert _call(port, "/api/nope", method="POST")[0] == 404
+    status, body = _call(port, "/api/stop", token="tok123", method="POST")  # noqa: S106 - test-only literal token for the local server
+    assert status == 400
+    assert "bad body size" in body
+
+    headers = {"X-Token": "tok123", "Content-Type": "application/json"}
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/stop",
+        data=b"not json",
+        headers=headers,
+        method="POST",
+    )
+    try:
+        urllib.request.urlopen(req, timeout=5)  # noqa: S310 — fixed 127.0.0.1 URL
+        status = 200
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        body = exc.read().decode()
+    assert status == 400
+    assert "invalid JSON" in body
+
+
+def test_stop_all_endpoint(server):
+    _, port = server
+    status, body = _call(
+        port,
+        "/api/stop",
+        token="tok123",  # noqa: S106 - test-only literal token for the local server
+        method="POST",
+        payload={"all": True},
+    )
+    assert status == 200
+    assert "stopped" in json.loads(body)
+
+
+def test_main_print_token_and_serving(monkeypatch, capsys):
+    mod = _load()
+    assert mod.main(["--print-token"]) == 0
+    assert capsys.readouterr().out.strip()
+
+    closed: list[bool] = []
+
+    class _FakeServer:
+        server_address = ("127.0.0.1", 9999)
+
+        def serve_forever(self):
+            raise KeyboardInterrupt
+
+        def server_close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(mod, "build_server", lambda *a, **k: _FakeServer())
+    opened: list[str] = []
+    monkeypatch.setitem(
+        sys.modules, "webbrowser", types.SimpleNamespace(open=opened.append)
+    )
+
+    assert mod.main(["--host", "127.0.0.1", "--port", "0", "--open"]) == 0
+    out = capsys.readouterr().out
+    assert "JEV worker console:" in out
+    assert "stopped" in out
+    assert opened
+    assert closed == [True]

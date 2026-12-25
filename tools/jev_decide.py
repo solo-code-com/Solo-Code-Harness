@@ -48,7 +48,6 @@ import env_file  # noqa: E402
 ROOT = TOOLS_DIR.parent
 ENDPOINT_PATH = "/systemone"
 DEFAULT_MODEL = "typesafe/jev"
-PINNED_MODEL = "typesafe/jev-1.14.0"
 QUESTION_TYPES = ("noul", "choice", "score")
 MAX_QUESTIONS = 100
 #: Append-only ledger, one line per call. The state text and the key never land here.

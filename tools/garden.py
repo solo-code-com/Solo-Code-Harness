@@ -248,26 +248,6 @@ def _check_parity_dir(src: Path, dst: Path, dst_label: str, subdir: str) -> list
     return issues
 
 
-def _check_parity_dir_glob(
-    src: Path, dst: Path, dst_label: str, subdir: str
-) -> list[str]:
-    """Parity check for directories (skills): subdirs must exist in both."""
-    issues: list[str] = []
-    src_dir = src / subdir
-    dst_dir = dst / subdir
-    if not src_dir.is_dir():
-        return issues
-    src_dirs = {d.name for d in src_dir.iterdir() if d.is_dir()}
-    dst_dirs = {d.name for d in dst_dir.iterdir()} if dst_dir.is_dir() else set()
-    missing = src_dirs - dst_dirs
-    for name in sorted(missing):
-        issues.append(f"Missing {subdir}: {dst_label}/{subdir}/{name}/")
-    stale = dst_dirs - src_dirs
-    for name in sorted(stale):
-        issues.append(f"Stale {subdir} (no source): {dst_label}/{subdir}/{name}/")
-    return issues
-
-
 def check_agents(src: Path, dst: Path, dst_label: str) -> list[str]:
     """Check that all src/agents/ files have a dst/ copy."""
     return _check_parity_dir(src, dst, dst_label, "agents")
@@ -424,27 +404,6 @@ def check_skill_content(src: Path, dst_skill_dir: Path, dst_label: str) -> list[
     return issues
 
 
-def check_instructions_opencode(src: Path, dst: Path, dst_label: str) -> list[str]:
-    """Check that all src/instruction/ files have dst/ copy with .instructions.md suffix."""
-    issues: list[str] = []
-    src_dir = src / "instruction"
-    dst_dir = dst / "instruction"
-    if not src_dir.is_dir():
-        return issues
-    src_names = {f.stem for f in src_dir.iterdir() if f.is_file()}
-    dst_names = (
-        {f.stem.replace(".instructions", "") for f in dst_dir.iterdir()}
-        if dst_dir.is_dir()
-        else set()
-    )
-    missing = src_names - dst_names
-    for name in sorted(missing):
-        issues.append(
-            f"Missing instruction: {dst_label}/instruction/{name}.instructions.md"
-        )
-    return issues
-
-
 def _command_body(path: Path) -> str:
     """Return a command's text after its YAML frontmatter, line endings normalised.
 
@@ -494,30 +453,6 @@ def check_commands(
                     f".kilo/command/{name} (out of sync - resync body from source of truth, "
                     f"keep dst frontmatter)"
                 )
-    return issues
-
-
-def check_skills(dst: Path, dst_label: str) -> list[str]:
-    """Check each skill directory has a valid SKILL.md."""
-    issues: list[str] = []
-    skill_dir = dst / "skill"
-    if not skill_dir.is_dir():
-        return issues
-    for entry in sorted(skill_dir.iterdir()):
-        if entry.is_dir():
-            skill_md = entry / "SKILL.md"
-            if not skill_md.exists():
-                issues.append(f"Skill missing SKILL.md: {dst_label}/skill/{entry.name}")
-    return issues
-
-
-def check_skill_parity(
-    src: Path, dst: Path, dst_label: str, *, skip_set: set[str] | None = None
-) -> list[str]:
-    """Check that all src/skill/ dirs exist in dst/skill/, respecting skip list."""
-    issues = _check_parity_dir_glob(src, dst, dst_label, "skill")
-    if skip_set:
-        issues = [i for i in issues if not _issue_matches_skip(i, skip_set)]
     return issues
 
 
@@ -1579,22 +1514,6 @@ def check_launcher_defaults(root: Path = ROOT) -> list[str]:
                         f"disables the harness (hooks/CLAUDE.md) by default"
                     )
     return issues
-
-
-def _key_from_env_file(env_file: Path) -> str:
-    """Read ANTHROPIC_API_KEY out of a `.env` file, or "" if absent."""
-    try:
-        text = env_file.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        name, _, value = line.partition("=")
-        if name.strip() == "ANTHROPIC_API_KEY":
-            return value.strip().strip('"').strip("'")
-    return ""
 
 
 def check_skill_index(root: Path = ROOT) -> list[str]:

@@ -14,9 +14,11 @@ import importlib.util
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import types
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -745,3 +747,868 @@ def test_revert_in_process_reports_an_extra_root(tmp_path, capsys):
     assert mod._revert(None, None, [str(state)]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report[str(state)]["removed"] is True
+
+
+# ── branch coverage for Win32 failure paths (fakes, no host mutation) ────────
+
+
+@contextmanager
+def _no_lock(path):
+    yield
+
+
+def test_win32_error_carries_api_code_and_detail():
+    mod = _load()
+    err = mod.Win32Error("LocalAlloc", 5, "detail")
+    assert (err.api, err.code, err.detail) == ("LocalAlloc", 5, "detail")
+    assert str(err) == "LocalAlloc failed (Win32 5): detail"
+
+
+def test_quote_arg_handles_backslashes_and_quotes():
+    mod = _load()
+    assert mod._quote_arg("a\\ b") == '"a\\ b"'
+    assert mod._quote_arg("a \\") == '"a \\\\"'
+    assert mod._quote_arg('a\\"b') == '"a\\\\\\"b"'
+
+
+def test_parse_runner_argv_missing_value_after_flag():
+    mod = _load()
+    with pytest.raises(ValueError, match="missing value after --workspace"):
+        mod.parse_runner_argv(["--workspace"])
+
+
+def test_bindings_reject_non_windows(monkeypatch):
+    mod = _load()
+    monkeypatch.setattr(mod.sys, "platform", "linux")
+    with pytest.raises(mod.RunnerFailure):
+        mod._bindings()
+
+
+def test_last_error_k32_returns_win32_error():
+    mod = _load()
+    err = mod._last_error_k32("SomeApi", "detail")
+    assert isinstance(err, mod.Win32Error)
+    assert err.api == "SomeApi"
+
+
+def test_read_current_dacl_raises_on_nonzero_status():
+    mod = _load()
+    adv = types.SimpleNamespace(GetNamedSecurityInfoW=lambda *args: 5)
+    with pytest.raises(mod.Win32Error) as excinfo:
+        mod._read_current_dacl(types.SimpleNamespace(), adv, "C:/x")
+    assert excinfo.value.api == "GetNamedSecurityInfoW"
+
+
+def _sid_address(revision=1, count=0, authority=b"\0\0\0\0\0\x01", subs=()):
+    raw = (
+        bytes([revision, count])
+        + authority
+        + b"".join(sub.to_bytes(4, "little") for sub in subs)
+    )
+    buffer = ctypes.create_string_buffer(raw, len(raw))
+    return ctypes.addressof(buffer), buffer
+
+
+def test_sid_equals_rejects_malformed_headers():
+    mod = _load()
+    left, _keep_left = _sid_address(count=0)
+    right, _keep_right = _sid_address(revision=2, count=0)
+    assert mod._sid_equals(left, right) is False
+
+    other_count, _keep_count = _sid_address(count=1, subs=(7,))
+    empty, _keep_empty = _sid_address(count=0)
+    assert mod._sid_equals(other_count, empty) is False
+
+    too_many = b"\x01\x10" + b"\0\0\0\0\0\x01" + b"\0" * (16 * 4)
+    many_left = ctypes.create_string_buffer(too_many, len(too_many))
+    many_right = ctypes.create_string_buffer(too_many, len(too_many))
+    assert (
+        mod._sid_equals(ctypes.addressof(many_left), ctypes.addressof(many_right))
+        is False
+    )
+
+    authority_a, _keep_a = _sid_address(authority=b"\0\0\0\0\0\x01")
+    authority_b, _keep_b = _sid_address(authority=b"\0\0\0\0\0\x02")
+    assert mod._sid_equals(authority_a, authority_b) is False
+    assert mod._sid_equals(*_sid_address(count=0)) is True
+
+
+def _acl_buffer(raw):
+    buffer = ctypes.create_string_buffer(raw, len(raw))
+    return buffer, ctypes.addressof(buffer)
+
+
+def test_has_exact_grant_rejects_bad_acl_and_ace_sizes():
+    mod = _load()
+    raw = bytearray(16)
+    raw[2:4] = (4).to_bytes(2, "little")
+    _buf, address = _acl_buffer(bytes(raw))
+    assert mod._has_exact_grant(address, 0) is False
+
+    raw = bytearray(16)
+    raw[2:4] = (16).to_bytes(2, "little")
+    raw[4:6] = (1).to_bytes(2, "little")
+    raw[10:12] = (4).to_bytes(2, "little")
+    _buf, address = _acl_buffer(bytes(raw))
+    assert mod._has_exact_grant(address, 0) is False
+
+
+class _FakeK32:
+    def __init__(self, freed=None, closed=None):
+        self.freed = freed if freed is not None else []
+        self.closed = closed if closed is not None else []
+
+    def LocalFree(self, ptr):  # noqa: N802 - Win32 API name
+        self.freed.append(getattr(ptr, "value", ptr))
+
+    def CloseHandle(self, ptr):  # noqa: N802 - Win32 API name
+        self.closed.append(getattr(ptr, "value", ptr))
+
+
+def _entry(mod):
+    return mod._build_explicit_access(1, mod.GRANT_ACCESS, mod.GRANT_MASK)
+
+
+def test_merge_and_apply_error_paths():
+    mod = _load()
+    k32 = _FakeK32()
+    failed_adv = types.SimpleNamespace(
+        SetEntriesInAclW=lambda *args: 5,
+        SetNamedSecurityInfoW=lambda *args: 0,
+    )
+    with pytest.raises(mod.Win32Error) as excinfo:
+        mod._merge_and_apply(k32, failed_adv, "C:/p", _entry(mod), 1, 99, "grantWrite")
+    assert excinfo.value.api == "SetEntriesInAclW"
+    assert k32.freed == [99]
+
+    null_adv = types.SimpleNamespace(
+        SetEntriesInAclW=lambda *args: 0,
+        SetNamedSecurityInfoW=lambda *args: 0,
+    )
+    with pytest.raises(mod.Win32Error, match="null new ACL"):
+        mod._merge_and_apply(k32, null_adv, "C:/p", _entry(mod), 1, 77, "grantWrite")
+    assert k32.freed == [99, 77]
+
+    def set_entries(count, entry_ptr, old, out_ptr):
+        out_ptr._obj.value = 1234
+        return 0
+
+    set_failed_adv = types.SimpleNamespace(
+        SetEntriesInAclW=set_entries,
+        SetNamedSecurityInfoW=lambda *args: 5,
+    )
+    with pytest.raises(mod.Win32Error) as excinfo:
+        mod._merge_and_apply(
+            k32, set_failed_adv, "C:/p", _entry(mod), 1, None, "grantWrite"
+        )
+    assert excinfo.value.api == "SetNamedSecurityInfoW"
+    assert k32.freed == [99, 77, 1234]
+
+
+def test_parse_sid_error_paths():
+    mod = _load()
+    with pytest.raises(mod.Win32Error) as excinfo:
+        mod._parse_sid(
+            types.SimpleNamespace(ConvertStringSidToSidW=lambda *args: 0), "bad"
+        )
+    assert excinfo.value.api == "ConvertStringSidToSidW"
+
+    with pytest.raises(mod.Win32Error, match="null SID"):
+        mod._parse_sid(
+            types.SimpleNamespace(ConvertStringSidToSidW=lambda *args: 1), "bad"
+        )
+
+
+def test_local_alloc_failure_raises():
+    mod = _load()
+    k32 = types.SimpleNamespace(LocalAlloc=lambda *args: 0)
+    with pytest.raises(mod.Win32Error) as excinfo:
+        mod._local_alloc(k32, 16)
+    assert excinfo.value.api == "LocalAlloc"
+
+
+def test_revoke_write_without_a_dacl_returns_false(monkeypatch):
+    mod = _load()
+    freed = []
+    k32 = _FakeK32(freed=freed)
+    monkeypatch.setattr(mod, "_path_lock", _no_lock)
+    monkeypatch.setattr(mod, "_api", lambda: (k32, types.SimpleNamespace()))
+    monkeypatch.setattr(mod, "_read_current_dacl", lambda k32, adv, path: (None, 321))
+
+    assert mod.revoke_write("C:/p", 5) is False
+    assert freed == [321]
+
+
+def test_open_current_token_error_paths():
+    mod = _load()
+    k32 = types.SimpleNamespace(GetCurrentProcess=lambda: 111)
+    with pytest.raises(mod.Win32Error) as excinfo:
+        mod._open_current_token(
+            k32, types.SimpleNamespace(OpenProcessToken=lambda *args: 0)
+        )
+    assert excinfo.value.api == "OpenProcessToken"
+
+    def open_without_handle(process, rights, out_ptr):
+        out_ptr._obj.value = 0
+        return 1
+
+    adv = types.SimpleNamespace(OpenProcessToken=open_without_handle)
+    with pytest.raises(mod.Win32Error, match="null token handle"):
+        mod._open_current_token(k32, adv)
+
+
+def _token_adv(
+    size,
+    *,
+    raw=None,
+    second_rc=1,
+    length=0,
+    copy_rc=0,
+):
+    def get_token(token, info_class, buf, buf_size, needed_ptr):
+        if buf_size == 0:
+            needed_ptr._obj.value = size
+            return 0
+        if raw is not None and buf is not None and second_rc != 0:
+            ctypes.memmove(buf.value, raw, len(raw))
+        return second_rc
+
+    return types.SimpleNamespace(
+        GetTokenInformation=get_token,
+        GetLengthSid=lambda sid: length,
+        CopySid=lambda length, dest, src: copy_rc,
+    )
+
+
+def test_find_logon_sid_error_paths():
+    mod = _load()
+    k32 = types.SimpleNamespace(LocalAlloc=lambda a, b: 555, LocalFree=lambda ptr: None)
+
+    with pytest.raises(mod.Win32Error) as excinfo:
+        mod._find_logon_sid(k32, _token_adv(4), 1)
+    assert excinfo.value.api == "GetTokenInformation"
+
+    with pytest.raises(mod.Win32Error) as excinfo:
+        mod._find_logon_sid(k32, _token_adv(24, second_rc=0), 1)
+    assert excinfo.value.api == "GetTokenInformation"
+
+    logon_raw = struct.pack("<I4xQI4x", 1, 0x1234, mod.SE_GROUP_LOGON_ID)
+    with pytest.raises(mod.Win32Error) as excinfo:
+        mod._find_logon_sid(k32, _token_adv(24, raw=logon_raw, length=0), 1)
+    assert excinfo.value.api == "GetLengthSid"
+
+    with pytest.raises(mod.Win32Error) as excinfo:
+        mod._find_logon_sid(k32, _token_adv(24, raw=logon_raw, length=12, copy_rc=0), 1)
+    assert excinfo.value.api == "CopySid"
+
+    no_groups = struct.pack("<I20x", 0)
+    with pytest.raises(mod.RunnerFailure, match="no logon SID"):
+        mod._find_logon_sid(k32, _token_adv(24, raw=no_groups), 1)
+
+
+def test_make_well_known_sid_error_paths():
+    mod = _load()
+    freed = []
+    k32 = types.SimpleNamespace(
+        LocalAlloc=lambda a, b: 777,
+        LocalFree=lambda ptr: freed.append(getattr(ptr, "value", ptr)),
+    )
+    failed_create = types.SimpleNamespace(
+        CreateWellKnownSid=lambda *args: 0, IsValidSid=lambda sid: 1
+    )
+    with pytest.raises(mod.Win32Error) as excinfo:
+        mod._make_well_known_sid(k32, failed_create, mod.WIN_WORLD_SID)
+    assert excinfo.value.api == "CreateWellKnownSid"
+    assert freed == [777]
+
+    invalid_sid = types.SimpleNamespace(
+        CreateWellKnownSid=lambda *args: 1, IsValidSid=lambda sid: 0
+    )
+    with pytest.raises(mod.Win32Error) as excinfo:
+        mod._make_well_known_sid(k32, invalid_sid, mod.WIN_WORLD_SID)
+    assert excinfo.value.api == "IsValidSid"
+    assert freed == [777, 777]
+
+
+def test_create_restricted_token_error_paths():
+    mod = _load()
+    k32 = types.SimpleNamespace()
+    with pytest.raises(mod.Win32Error) as excinfo:
+        mod._create_restricted_token(
+            k32,
+            types.SimpleNamespace(CreateRestrictedToken=lambda *args: 0),
+            1,
+            2,
+            3,
+            [4],
+            "workspace-write",
+        )
+    assert excinfo.value.api == "CreateRestrictedToken"
+
+    with pytest.raises(mod.Win32Error, match="null token handle"):
+        mod._create_restricted_token(
+            k32,
+            types.SimpleNamespace(CreateRestrictedToken=lambda *args: 1),
+            1,
+            2,
+            3,
+            [4],
+            "workspace-write",
+        )
+
+
+def _dacl_adv(*, size, second_rc=1, pointer=0, set_entries_rc=0, new_acl=0):
+    def get_token(token, info_class, buf, buf_size, needed_ptr):
+        if buf_size == 0:
+            needed_ptr._obj.value = size
+            return 0
+        if second_rc != 0 and pointer and buf is not None:
+            ctypes.memmove(buf.value, struct.pack("<Q", pointer), 8)
+        return second_rc
+
+    def set_entries(count, entry_ptr, old, out_ptr):
+        if new_acl:
+            out_ptr._obj.value = new_acl
+        return set_entries_rc
+
+    return types.SimpleNamespace(
+        GetTokenInformation=get_token, SetEntriesInAclW=set_entries
+    )
+
+
+def test_set_default_dacl_grant_error_paths():
+    mod = _load()
+    k32 = _FakeK32()
+    with pytest.raises(mod.Win32Error) as excinfo:
+        mod._set_default_dacl_grant(k32, _dacl_adv(size=0, second_rc=0), 1, 2)
+    assert excinfo.value.api == "GetTokenInformation"
+
+    with pytest.raises(mod.Win32Error) as excinfo:
+        mod._set_default_dacl_grant(k32, _dacl_adv(size=24, second_rc=0), 1, 2)
+    assert excinfo.value.api == "GetTokenInformation"
+
+    with pytest.raises(mod.RunnerFailure, match="no default DACL"):
+        mod._set_default_dacl_grant(
+            k32, _dacl_adv(size=8, second_rc=1, pointer=0), 1, 2
+        )
+
+    with pytest.raises(mod.Win32Error) as excinfo:
+        mod._set_default_dacl_grant(
+            k32,
+            _dacl_adv(size=8, second_rc=1, pointer=4096, set_entries_rc=5),
+            1,
+            2,
+        )
+    assert excinfo.value.api == "SetEntriesInAclW"
+
+    with pytest.raises(mod.Win32Error, match="null merged default DACL"):
+        mod._set_default_dacl_grant(
+            k32,
+            _dacl_adv(size=8, second_rc=1, pointer=4096, set_entries_rc=0, new_acl=0),
+            1,
+            2,
+        )
+
+    missing_setter = _dacl_adv(
+        size=8, second_rc=1, pointer=4096, set_entries_rc=0, new_acl=888
+    )
+    missing_setter.SetTokenInformation = lambda *args: 0
+    with pytest.raises(mod.Win32Error) as excinfo:
+        mod._set_default_dacl_grant(k32, missing_setter, 1, 2)
+    assert excinfo.value.api == "SetTokenInformation"
+    assert 888 in k32.freed
+
+
+def test_win_sandbox_rejects_missing_temp_dir(tmp_path):
+    mod = _load()
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    with pytest.raises(ValueError, match="temp does not exist"):
+        mod.WinSandbox(
+            mode="workspace-write",
+            workspace_root=str(ws),
+            temp_dir=str(tmp_path / "absent"),
+        )
+
+
+def test_init_failure_closes_current_token(tmp_path, monkeypatch):
+    mod = _load()
+    closed = []
+    k32 = _FakeK32(closed=closed)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(mod, "_api", lambda: (k32, types.SimpleNamespace()))
+    monkeypatch.setattr(mod, "_open_current_token", lambda k32, adv: 1234)
+
+    def no_logon(k32, adv, token):
+        raise RuntimeError("no logon")
+
+    monkeypatch.setattr(mod, "_find_logon_sid", no_logon)
+    sandbox = mod.WinSandbox(mode="read-only", workspace_root=str(ws))
+
+    with pytest.raises(RuntimeError, match="no logon"):
+        sandbox.init()
+
+    assert closed == [1234]
+    assert sandbox._token is None
+
+
+def test_init_failure_closes_restricted_token(tmp_path, monkeypatch):
+    mod = _load()
+    closed = []
+    k32 = _FakeK32(closed=closed)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(mod, "_api", lambda: (k32, types.SimpleNamespace()))
+    monkeypatch.setattr(mod, "_open_current_token", lambda k32, adv: 1234)
+    monkeypatch.setattr(mod, "_find_logon_sid", lambda k32, adv, token: 11)
+    monkeypatch.setattr(mod, "_make_well_known_sid", lambda k32, adv, kind: 12)
+    monkeypatch.setattr(mod, "_create_restricted_token", lambda *args: 33)
+
+    def fail_default_dacl(*args):
+        raise RuntimeError("default dacl failed")
+
+    monkeypatch.setattr(mod, "_set_default_dacl_grant", fail_default_dacl)
+    sandbox = mod.WinSandbox(mode="read-only", workspace_root=str(ws))
+
+    with pytest.raises(RuntimeError, match="default dacl failed"):
+        sandbox.init()
+
+    assert closed == [1234, 33]
+    assert sandbox._token is None
+
+
+def _spawn_ready(tmp_path, mod, k32, adv):
+    ws = tmp_path / "ws"
+    ws.mkdir(exist_ok=True)
+    sandbox = mod.WinSandbox(mode="read-only", workspace_root=str(ws))
+    sandbox._k32 = k32
+    sandbox._adv = adv
+    sandbox._token = 1
+    return sandbox, ws
+
+
+def _create_process_ok(info_ptr):
+    info = info_ptr._obj
+    info.hProcess = 101
+    info.hThread = 102
+    info.dwProcessId = 7
+
+
+def test_spawn_create_process_failure(tmp_path):
+    mod = _load()
+    k32 = types.SimpleNamespace(GetStdHandle=lambda which: 0)
+    adv = types.SimpleNamespace(CreateProcessAsUserW=lambda *args: 0)
+    sandbox, ws = _spawn_ready(tmp_path, mod, k32, adv)
+
+    with pytest.raises(mod.Win32Error) as excinfo:
+        sandbox.spawn(["cmd"], cwd=str(ws))
+
+    assert excinfo.value.api == "CreateProcessAsUserW"
+
+
+def test_spawn_create_job_failure_cleans_up(tmp_path):
+    mod = _load()
+    closed = []
+    terminated = []
+    k32 = types.SimpleNamespace(
+        GetStdHandle=lambda which: 0,
+        CreateJobObjectW=lambda *args: 0,
+        TerminateProcess=lambda handle, code: terminated.append(code),
+        CloseHandle=lambda handle: closed.append(handle),
+    )
+
+    def create_ok(*args):
+        _create_process_ok(args[-1])
+        return 1
+
+    adv = types.SimpleNamespace(CreateProcessAsUserW=create_ok)
+    sandbox, ws = _spawn_ready(tmp_path, mod, k32, adv)
+
+    with pytest.raises(mod.Win32Error) as excinfo:
+        sandbox.spawn(["cmd"], cwd=str(ws))
+
+    assert excinfo.value.api == "CreateJobObjectW"
+    assert terminated == [1]
+    assert len(closed) == 2
+
+
+def test_spawn_assign_job_and_resume_failures_clean_up(tmp_path):
+    mod = _load()
+    for failing in ("AssignProcessToJobObject", "ResumeThread"):
+        closed = []
+        k32 = types.SimpleNamespace(
+            GetStdHandle=lambda which: 0,
+            CreateJobObjectW=lambda *args: 55,
+            SetInformationJobObject=lambda *args: 1,
+            AssignProcessToJobObject=lambda *args, _failing=failing: 0
+            if _failing == "AssignProcessToJobObject"
+            else 1,
+            ResumeThread=lambda *args, _failing=failing: mod.INFINITE
+            if _failing == "ResumeThread"
+            else 0,
+            TerminateProcess=lambda handle, code: None,
+            CloseHandle=lambda handle, _closed=closed: _closed.append(handle),
+        )
+
+        def create_ok(*args):
+            _create_process_ok(args[-1])
+            return 1
+
+        adv = types.SimpleNamespace(CreateProcessAsUserW=create_ok)
+        sandbox, ws = _spawn_ready(tmp_path, mod, k32, adv)
+
+        with pytest.raises(mod.Win32Error) as excinfo:
+            sandbox.spawn(["cmd"], cwd=str(ws))
+
+        assert excinfo.value.api == failing
+        # job, hThread and hProcess are each closed on the error path.
+        assert len(closed) == 3
+
+
+def test_create_job_set_information_failure():
+    mod = _load()
+    closed = []
+    k32 = types.SimpleNamespace(
+        CreateJobObjectW=lambda *args: 55,
+        SetInformationJobObject=lambda *args: 0,
+        CloseHandle=lambda handle: closed.append(handle),
+    )
+    job, error = mod.WinSandbox._create_job(k32, types.SimpleNamespace(dwProcessId=7))
+    assert job == 0
+    assert error is not None
+    assert error.api == "SetInformationJobObject"
+    assert closed == [55]
+
+
+def test_wait_failure_paths():
+    mod = _load()
+    failed_wait = types.SimpleNamespace(
+        WaitForSingleObject=lambda process, timeout: mod.WAIT_FAILED
+    )
+    with pytest.raises(mod.Win32Error) as excinfo:
+        mod.WinSandbox._wait(failed_wait, 99)
+    assert excinfo.value.api == "WaitForSingleObject"
+
+    failed_code = types.SimpleNamespace(
+        WaitForSingleObject=lambda process, timeout: 0,
+        GetExitCodeProcess=lambda process, code_ptr: 0,
+    )
+    with pytest.raises(mod.Win32Error) as excinfo:
+        mod.WinSandbox._wait(failed_code, 99)
+    assert excinfo.value.api == "GetExitCodeProcess"
+
+
+def test_probe_rejects_non_windows(monkeypatch):
+    mod = _load()
+    monkeypatch.setattr(mod.sys, "platform", "linux")
+    assert mod.probe() == {"available": False, "reason": "not Windows"}
+
+
+def test_probe_reports_failure_reason(monkeypatch):
+    mod = _load()
+    k32 = types.SimpleNamespace(
+        CloseHandle=lambda handle: None,
+        LocalFree=lambda ptr: None,
+        CreateJobObjectW=lambda *args: 0,
+    )
+    monkeypatch.setattr(mod, "_api", lambda: (k32, types.SimpleNamespace()))
+    monkeypatch.setattr(mod, "_open_current_token", lambda k32, adv: 1)
+    monkeypatch.setattr(mod, "_find_logon_sid", lambda k32, adv, token: 2)
+    monkeypatch.setattr(mod, "_make_well_known_sid", lambda k32, adv, kind: 3)
+    monkeypatch.setattr(mod, "_create_restricted_token", lambda *args: 4)
+
+    result = mod.probe()
+
+    assert result["available"] is False
+    assert "CreateJobObjectW" in result["reason"]
+
+
+class _FakeSandbox:
+    instances: list = []
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.mode = kwargs["mode"]
+        self.temp_dir = kwargs.get("temp_dir")
+        self.initialized = False
+        self.disposed = 0
+        self.spawned = []
+        self.init_error = None
+        self.dispose_error = None
+        _FakeSandbox.instances.append(self)
+
+    def init(self):
+        if self.init_error:
+            raise self.init_error
+        self.initialized = True
+
+    def spawn(self, argv, cwd=None):
+        self.spawned.append((argv, cwd, os.environ.get("TMP"), os.environ.get("TEMP")))
+        return types.SimpleNamespace(exit_code=3)
+
+    def dispose(self):
+        self.disposed += 1
+        if self.dispose_error:
+            raise self.dispose_error
+
+
+def test_run_confined_workspace_write_runs_and_restores_env(tmp_path, monkeypatch):
+    mod = _load()
+    _FakeSandbox.instances = []
+    monkeypatch.setattr(mod, "WinSandbox", _FakeSandbox)
+    ws, tmp, extra = tmp_path / "ws", tmp_path / "tmp", tmp_path / "extra"
+    for path in (ws, tmp, extra):
+        path.mkdir()
+    monkeypatch.setenv("TMP", "C:/orig-tmp")
+    monkeypatch.delenv("TEMP", raising=False)
+
+    code = mod.run_confined(
+        [
+            "--workspace",
+            str(ws),
+            "--temp",
+            str(tmp),
+            "--mode",
+            "workspace-write",
+            "--also-write",
+            str(extra),
+            "--",
+            "cmd",
+            "/c",
+            "x",
+        ]
+    )
+
+    assert code == 3
+    sandbox = _FakeSandbox.instances[0]
+    assert sandbox.mode == "workspace-write"
+    assert sandbox.temp_dir == str(tmp)
+    assert sandbox.kwargs["also_write"] == [str(extra)]
+    assert sandbox.disposed == 1
+    argv, cwd, env_tmp, env_temp = sandbox.spawned[0]
+    assert argv == ["cmd", "/c", "x"]
+    assert cwd == str(ws)
+    assert env_tmp == str(tmp)
+    assert env_temp == str(tmp)
+    assert os.environ.get("TMP") == "C:/orig-tmp"
+    assert os.environ.get("TEMP") is None
+
+
+def test_run_confined_read_only_passes_no_temp(tmp_path, monkeypatch):
+    mod = _load()
+    _FakeSandbox.instances = []
+    monkeypatch.setattr(mod, "WinSandbox", _FakeSandbox)
+    ws, tmp = tmp_path / "ws", tmp_path / "tmp"
+    ws.mkdir()
+    tmp.mkdir()
+
+    code = mod.run_confined(
+        [
+            "--workspace",
+            str(ws),
+            "--temp",
+            str(tmp),
+            "--mode",
+            "read-only",
+            "--",
+            "cmd",
+        ]
+    )
+
+    assert code == 3
+    sandbox = _FakeSandbox.instances[0]
+    assert sandbox.mode == "read-only"
+    assert sandbox.temp_dir is None
+    assert sandbox.disposed == 1
+
+
+def test_run_confined_rejects_bad_argv(capsys):
+    mod = _load()
+    with pytest.raises(mod.RunnerFailure):
+        mod.run_confined(["--bogus"])
+    assert "harness-acl-run:" in capsys.readouterr().err
+
+
+def test_run_confined_rejects_missing_directories(tmp_path, capsys):
+    mod = _load()
+    ws, tmp = tmp_path / "ws", tmp_path / "tmp"
+    tmp.mkdir()
+    with pytest.raises(mod.RunnerFailure):
+        mod.run_confined(
+            [
+                "--workspace",
+                str(ws),
+                "--temp",
+                str(tmp),
+                "--mode",
+                "read-only",
+                "--",
+                "cmd",
+            ]
+        )
+    ws.mkdir()
+    with pytest.raises(mod.RunnerFailure):
+        mod.run_confined(
+            [
+                "--workspace",
+                str(ws),
+                "--temp",
+                str(tmp_path / "absent"),
+                "--mode",
+                "read-only",
+                "--",
+                "cmd",
+            ]
+        )
+
+
+def test_run_confined_init_failure_disposes_uninitialized(tmp_path, monkeypatch):
+    mod = _load()
+    _FakeSandbox.instances = []
+    monkeypatch.setattr(mod, "WinSandbox", _FakeSandbox)
+    ws, tmp = tmp_path / "ws", tmp_path / "tmp"
+    ws.mkdir()
+    tmp.mkdir()
+
+    def boom_init(self):
+        raise RuntimeError("init failed")
+
+    monkeypatch.setattr(_FakeSandbox, "init", boom_init)
+
+    with pytest.raises(RuntimeError, match="init failed"):
+        mod.run_confined(
+            [
+                "--workspace",
+                str(ws),
+                "--temp",
+                str(tmp),
+                "--mode",
+                "read-only",
+                "--",
+                "cmd",
+            ]
+        )
+
+    assert _FakeSandbox.instances[0].disposed == 1
+
+
+def test_run_confined_reports_dispose_error(tmp_path, monkeypatch, capsys):
+    mod = _load()
+    _FakeSandbox.instances = []
+    monkeypatch.setattr(mod, "WinSandbox", _FakeSandbox)
+    ws, tmp = tmp_path / "ws", tmp_path / "tmp"
+    ws.mkdir()
+    tmp.mkdir()
+
+    def fail_dispose(self):
+        self.disposed += 1
+        raise OSError("cleanup boom")
+
+    monkeypatch.setattr(_FakeSandbox, "dispose", fail_dispose)
+
+    code = mod.run_confined(
+        [
+            "--workspace",
+            str(ws),
+            "--temp",
+            str(tmp),
+            "--mode",
+            "read-only",
+            "--",
+            "cmd",
+        ]
+    )
+
+    assert code == 3
+    assert "harness-acl-run: cleanup: cleanup boom" in capsys.readouterr().err
+
+
+def test_revert_in_process_handles_temp_scope(tmp_path, monkeypatch, capsys):
+    mod = _load()
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    monkeypatch.setattr(mod, "revoke_grant", lambda path, sid: False)
+
+    code = mod._revert(None, str(tmp), None)
+
+    assert code == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["temp"]["sid"] == mod.temp_write_sid(str(tmp))
+    assert report["temp"]["removed"] is False
+
+
+def test_main_run_builds_runner_argv(tmp_path, monkeypatch):
+    mod = _load()
+    seen = []
+    monkeypatch.setattr(mod, "run_confined", lambda raw: seen.append(raw) or 7)
+
+    code = mod.main(
+        [
+            "run",
+            "--workspace",
+            "w",
+            "--temp",
+            "t",
+            "--also-write",
+            "s",
+            "--mode",
+            "read-only",
+            "--",
+            "cmd",
+            "/c",
+            "x",
+        ]
+    )
+
+    assert code == 7
+    assert seen == [
+        [
+            "--workspace",
+            "w",
+            "--temp",
+            "t",
+            "--mode",
+            "read-only",
+            "--also-write",
+            "s",
+            "--",
+            "cmd",
+            "/c",
+            "x",
+        ]
+    ]
+
+
+def test_main_run_maps_runner_failure_and_unexpected_error(monkeypatch, capsys):
+    mod = _load()
+    argv = [
+        "run",
+        "--workspace",
+        "w",
+        "--temp",
+        "t",
+        "--mode",
+        "read-only",
+        "--",
+        "cmd",
+    ]
+
+    def raise_runner(raw):
+        raise mod.RunnerFailure("bad runner")
+
+    monkeypatch.setattr(mod, "run_confined", raise_runner)
+    assert mod.main(argv) == 127
+
+    def raise_unexpected(raw):
+        raise ValueError("unexpected")
+
+    monkeypatch.setattr(mod, "run_confined", raise_unexpected)
+    assert mod.main(argv) == 127
+    assert "harness-acl-run: unexpected" in capsys.readouterr().err
+
+
+def test_main_without_a_command_prints_help(capsys):
+    mod = _load()
+    assert mod.main([]) == 1
+    assert "usage:" in capsys.readouterr().out.lower()

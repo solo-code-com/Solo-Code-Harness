@@ -1,6 +1,9 @@
 """Tests for tools/agent_scope.py"""
 
+import runpy
+import sys
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -223,3 +226,25 @@ def test_concurrent_register_global():
 
     assert not errors
     assert len(r.list_tools()) == 20
+
+
+# ── self-test and CLI ──────────────────────────────────────────────────────────
+
+
+def test_module_self_test_passes(capsys):
+    from tools import agent_scope
+
+    agent_scope._self_test()
+    assert "All tests passed." in capsys.readouterr().out
+
+
+def test_cli_entrypoint_runs_self_test_and_help(monkeypatch, capsys):
+    script = Path(__file__).with_name("agent_scope.py")
+
+    monkeypatch.setattr(sys, "argv", [str(script), "--self-test"])
+    runpy.run_path(str(script), run_name="__main__")
+    assert "All tests passed." in capsys.readouterr().out
+
+    monkeypatch.setattr(sys, "argv", [str(script)])
+    runpy.run_path(str(script), run_name="__main__")
+    assert "usage" in capsys.readouterr().out.lower()

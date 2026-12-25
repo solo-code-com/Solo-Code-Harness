@@ -12,10 +12,14 @@ Usage:
 
 from __future__ import annotations
 
+import io
+import json
 import shlex
 import subprocess
 import sys
+import urllib.error
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -480,3 +484,461 @@ def test_run_command_timeout_returns_the_timeout_string(monkeypatch):
     )
 
     assert result == "error: the command timed out after 300s"
+
+
+# --- additional path coverage -------------------------------------------------
+
+
+class _FakeResponse:
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def read(self) -> bytes:
+        return self._body
+
+
+def test_log_start_and_log_usage_append_json_lines(monkeypatch, tmp_path):
+    log = tmp_path / "usage.jsonl"
+    monkeypatch.setattr(model_api, "USAGE_LOG", log)
+    model_api.log_start("deepseek/x", 5, "run-1")
+    model_api.log_usage({"phase": "finish", "ok": True})
+    rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert rows[0]["phase"] == "start"
+    assert rows[0]["run_id"] == "run-1"
+    assert rows[1]["phase"] == "finish"
+
+
+def test_call_model_error_paths(monkeypatch):
+    assert model_api.call_model(
+        "no-slash", [], max_tokens=1, temperature=0.0, timeout=5
+    )[2].startswith("model must be")
+    assert (
+        "unknown provider"
+        in model_api.call_model("nope/x", [], max_tokens=1, temperature=0.0, timeout=5)[
+            2
+        ]
+    )
+
+    monkeypatch.setattr(model_api.env_file, "provider_endpoint", lambda p, k: ("", ""))
+    assert (
+        "missing base url"
+        in model_api.call_model(
+            "deepseek/x", [], max_tokens=1, temperature=0.0, timeout=5
+        )[2]
+    )
+
+
+def test_call_model_http_and_generic_errors(monkeypatch):
+    monkeypatch.setattr(
+        model_api.env_file,
+        "provider_endpoint",
+        lambda p, k: ("https://h/v1/chat", "key"),
+    )
+
+    def _http_error(request, timeout):
+        raise urllib.error.HTTPError(
+            "https://h/v1/chat", 500, "err", None, io.BytesIO(b"server broke")
+        )
+
+    monkeypatch.setattr(model_api.urllib.request, "urlopen", _http_error)
+    message, usage, error = model_api.call_model(
+        "deepseek/x", [], max_tokens=1, temperature=0.0, timeout=5
+    )
+    assert message is None
+    assert usage == {}
+    assert error == "HTTP 500: server broke"
+
+    def _other_error(request, timeout):
+        raise TimeoutError("slow")
+
+    monkeypatch.setattr(model_api.urllib.request, "urlopen", _other_error)
+    assert (
+        model_api.call_model(
+            "deepseek/x", [], max_tokens=1, temperature=0.0, timeout=5
+        )[2]
+        == "TimeoutError"
+    )
+
+
+def test_call_model_success_and_unexpected_body(monkeypatch):
+    monkeypatch.setattr(
+        model_api.env_file,
+        "provider_endpoint",
+        lambda p, k: ("https://h/v1/chat", "key"),
+    )
+    captured = {}
+
+    def _urlopen(request, timeout):
+        captured["body"] = json.loads(request.data.decode("utf-8"))
+        return _FakeResponse(
+            json.dumps(
+                {
+                    "choices": [{"message": {"content": "hi"}}],
+                    "usage": {"prompt_tokens": 3},
+                }
+            ).encode("utf-8")
+        )
+
+    monkeypatch.setattr(model_api.urllib.request, "urlopen", _urlopen)
+    message, usage, error = model_api.call_model(
+        "deepseek/x",
+        [{"role": "user", "content": "q"}],
+        max_tokens=9,
+        temperature=0.1,
+        timeout=5,
+        tools=[{"type": "function"}],
+    )
+    assert message == {"content": "hi"}
+    assert usage == {"prompt_tokens": 3}
+    assert error == ""
+    assert captured["body"]["tools"] == [{"type": "function"}]
+
+    monkeypatch.setattr(
+        model_api.urllib.request,
+        "urlopen",
+        lambda request, timeout: _FakeResponse(b'{"unexpected": true}'),
+    )
+    message, usage, error = model_api.call_model(
+        "deepseek/x", [], max_tokens=1, temperature=0.0, timeout=5
+    )
+    assert message is None
+    assert error.startswith("unexpected body")
+
+
+def test_message_text_falls_back_to_reasoning_content():
+    assert model_api.message_text({"content": ""}) == ""
+    assert model_api.message_text({"reasoning_content": "r"}) == "r"
+
+
+def test_guard_flags_reads_the_hook_module(monkeypatch, tmp_path):
+    hook_dir = tmp_path / ".claude" / "hooks"
+    hook_dir.mkdir(parents=True)
+    (hook_dir / "guard.py").write_text(
+        "def find_destructive(text):\n    return 'flag' if 'rm' in text else None\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(model_api, "ROOT", tmp_path)
+    assert model_api._guard_flags("rm -rf x") == "flag"
+    assert model_api._guard_flags("ls") is None
+
+    monkeypatch.setattr(model_api, "ROOT", tmp_path / "missing-root")
+    assert model_api._guard_flags("rm -rf x") is None
+
+
+def test_wsl_path_without_a_drive_letter():
+    assert model_api._wsl_path(Path("/tmp/x")) == "/tmp/x"  # noqa: S108 — POSIX path literal for the WSL mapping test, not a temp file
+
+
+def test_truncate_output_spill_outside_repo_reports_error(monkeypatch, tmp_path):
+    monkeypatch.setattr(model_api, "SPILL_DIR", tmp_path)
+    result = model_api.truncate_output("A" * 9000, budget=2000, label="x.txt")
+    assert "could not be saved" in result
+    assert "saved outside the repository" in result
+
+
+def test_run_tool_read_file_outside_and_missing(monkeypatch, tmp_path):
+    monkeypatch.setattr(model_api, "ROOT", tmp_path)
+    assert model_api.run_tool(
+        "read_file", {"path": "../outside.txt"}, allow_dirs=[], allow_programs=set()
+    ).startswith("refused: ")
+    assert model_api.run_tool(
+        "read_file", {"path": "missing.txt"}, allow_dirs=[], allow_programs=set()
+    ).startswith("error: ")
+
+
+def test_run_tool_write_file_fence_and_success(monkeypatch, tmp_path):
+    monkeypatch.setattr(model_api, "ROOT", tmp_path)
+    refused = model_api.run_tool(
+        "write_file",
+        {"path": "out.txt", "content": "x"},
+        allow_dirs=[],
+        allow_programs=set(),
+    )
+    assert refused.startswith("refused: ")
+
+    refused_other = model_api.run_tool(
+        "write_file",
+        {"path": "../escape.txt", "content": "x"},
+        allow_dirs=[tmp_path / "allowed"],
+        allow_programs=set(),
+    )
+    assert refused_other.startswith("refused: ")
+
+    written = model_api.run_tool(
+        "write_file",
+        {"path": "sub/out.txt", "content": "hello"},
+        allow_dirs=[tmp_path],
+        allow_programs=set(),
+    )
+    assert written == "wrote 5 characters to sub/out.txt"
+    assert (tmp_path / "sub" / "out.txt").read_text(encoding="utf-8") == "hello"
+
+
+def test_run_tool_command_fences_and_success(monkeypatch):
+    def _fail(*args, **kwargs):
+        raise AssertionError("must not run")
+
+    monkeypatch.setattr(model_api.session_control, "run_with_tree_kill", _fail)
+    assert "argv must be" in model_api.run_tool(
+        "run_command",
+        {"argv": "not-a-list"},
+        allow_dirs=[],
+        allow_programs=set(),
+    )
+    assert "argv must be" in model_api.run_tool(
+        "run_command", {"argv": []}, allow_dirs=[], allow_programs=set()
+    )
+    assert "not in --allow-program" in model_api.run_tool(
+        "run_command",
+        {"argv": ["git", "status"]},
+        allow_dirs=[],
+        allow_programs={"python"},
+    )
+    monkeypatch.setattr(model_api, "_guard_flags", lambda text: "destructive")
+    assert "guard flags this command" in model_api.run_tool(
+        "run_command",
+        {"argv": ["python", "x"]},
+        allow_dirs=[],
+        allow_programs={"python"},
+    )
+
+    monkeypatch.setattr(model_api, "_guard_flags", lambda text: None)
+    captured = {}
+
+    def _fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        return SimpleNamespace(returncode=0, stdout="out\n", stderr="err")
+
+    monkeypatch.setattr(model_api.session_control, "run_with_tree_kill", _fake_run)
+    result = model_api.run_tool(
+        "run_command",
+        {"argv": ["python", "-c", "pass"]},
+        allow_dirs=[],
+        allow_programs={"python"},
+    )
+    assert result.startswith("exit=0\nout")
+    assert "--stderr--" in result
+    assert "err" in result
+
+
+def test_run_tool_command_wsl_builds_namespace_argv(monkeypatch):
+    monkeypatch.setattr(model_api, "_guard_flags", lambda text: None)
+    captured = {}
+
+    def _fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        captured["timeout"] = kwargs["timeout"]
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(model_api.session_control, "run_with_tree_kill", _fake_run)
+    result = model_api.run_tool(
+        "run_command",
+        {"argv": ["python", "-c", "pass"]},
+        allow_dirs=[],
+        allow_programs={"python"},
+        sandbox="wsl",
+    )
+    assert result == "exit=0\n"
+    assert captured["argv"][:2] == ["wsl", "-e"]
+    assert "python3" in captured["argv"]
+    assert captured["timeout"] == 900
+
+
+def test_run_tool_unknown_name():
+    assert (
+        model_api.run_tool("bogus", {}, allow_dirs=[], allow_programs=set())
+        == "refused: unknown tool bogus"
+    )
+
+
+def test_main_prompt_file_stdin_include_and_flags(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(model_api.env_file, "load_project_env", lambda: None)
+    monkeypatch.setattr(model_api, "USAGE_LOG", tmp_path / "usage.jsonl")
+    seen = []
+
+    def fake_call_model(model, messages, **kwargs):
+        seen.append(messages)
+        return {"content": "ok"}, {}, ""
+
+    monkeypatch.setattr(model_api, "call_model", fake_call_model)
+
+    prompt_file = tmp_path / "brief.md"
+    prompt_file.write_text("from file", encoding="utf-8")
+    included = tmp_path / "inc.txt"
+    included.write_text("included text", encoding="utf-8")
+
+    rc = model_api.main(
+        [
+            "--prompt-file",
+            str(prompt_file),
+            "--include",
+            str(included),
+            "--allow-program",
+            "python, git",
+            "--allow-dir",
+            str(tmp_path) + "," + str(tmp_path),
+            "--no-guardrail",
+        ]
+    )
+    assert rc == 0
+    assert "included text" in seen[0][-1]["content"]
+    assert "from file" in seen[0][-1]["content"]
+    capsys.readouterr()
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("from stdin"))
+    rc = model_api.main(["--no-guardrail", "-"])
+    assert rc == 0
+    assert "from stdin" in seen[-1][-1]["content"]
+    capsys.readouterr()
+
+    rc = model_api.main(["--include", str(tmp_path / "missing.txt"), "hi"])
+    assert rc == 2
+    assert "include not found" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit):
+        model_api.main(["--tools", "write", "hi"])
+
+
+def test_main_tool_loop_transcript_json_and_out(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(model_api.env_file, "load_project_env", lambda: None)
+    monkeypatch.setattr(model_api, "USAGE_LOG", tmp_path / "usage.jsonl")
+    monkeypatch.setattr(model_api, "ROOT", tmp_path)
+    (tmp_path / "note.txt").write_text("note body", encoding="utf-8")
+
+    calls = iter(
+        [
+            (
+                {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": json.dumps({"path": "note.txt"}),
+                            },
+                        },
+                        {
+                            "id": "c2",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": "not-json",
+                            },
+                        },
+                    ],
+                },
+                {"prompt_tokens": 2, "completion_tokens": 3},
+                "",
+            ),
+            ({"content": "```diff\nonly line"}, {"completion_tokens": 1}, ""),
+        ]
+    )
+    monkeypatch.setattr(model_api, "call_model", lambda *a, **k: next(calls))
+    transcript = tmp_path / "transcript.json"
+    out = tmp_path / "answer.txt"
+    rc = model_api.main(
+        [
+            "--no-guardrail",
+            "--tools",
+            "read",
+            "--transcript",
+            str(transcript),
+            "--out",
+            str(out),
+            "--json",
+            "do it",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["ok"] is True
+    assert out.read_text(encoding="utf-8") == "only line\n"
+    assert json.loads(transcript.read_text(encoding="utf-8"))
+
+    calls2 = iter(
+        [
+            (
+                {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": json.dumps({"path": "note.txt"}),
+                            },
+                        }
+                    ],
+                },
+                {},
+                "",
+            ),
+            ({"content": "```\nfenced\n```\n"}, {}, ""),
+        ]
+    )
+    monkeypatch.setattr(model_api, "call_model", lambda *a, **k: next(calls2))
+    out2 = tmp_path / "answer2.txt"
+    rc = model_api.main(["--no-guardrail", "--out", str(out2), "hi"])
+    assert rc == 0
+    assert out2.read_text(encoding="utf-8") == "fenced\n"
+    capsys.readouterr()
+
+
+def test_main_failure_json_and_step_budget(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(model_api.env_file, "load_project_env", lambda: None)
+    monkeypatch.setattr(model_api, "USAGE_LOG", tmp_path / "usage.jsonl")
+
+    monkeypatch.setattr(model_api, "call_model", lambda *a, **k: (None, {}, "boom"))
+    rc = model_api.main(["--no-guardrail", "--json", "hi"])
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload["ok"] is False
+    assert payload["error"] == "boom"
+
+    monkeypatch.setattr(
+        model_api,
+        "call_model",
+        lambda *a, **k: (
+            {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "function": {
+                            "name": "bogus",
+                            "arguments": "{}",
+                        },
+                    }
+                ],
+            },
+            {},
+            "",
+        ),
+    )
+    rc = model_api.main(["--no-guardrail", "--max-steps", "1", "hi"])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "step budget exhausted" in err
+
+
+def test_main_guardrail_is_added_by_default(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(model_api.env_file, "load_project_env", lambda: None)
+    monkeypatch.setattr(model_api, "USAGE_LOG", tmp_path / "usage.jsonl")
+    seen = []
+
+    def fake_call_model(model, messages, **kwargs):
+        seen.append(messages)
+        return {"content": "ok"}, {}, ""
+
+    monkeypatch.setattr(model_api, "call_model", fake_call_model)
+    rc = model_api.main(["hi"])
+    assert rc == 0
+    assert seen[0][0]["role"] == "system"
+    assert seen[0][0]["content"] == model_api.GUARDRAIL
+    capsys.readouterr()

@@ -16,6 +16,7 @@ Usage:
 from __future__ import annotations
 
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -853,3 +854,313 @@ def test_delegate_refuses_client_tier_before_reading_the_env(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "tier='client'" in captured.err
+
+
+def test_control_violations_defaults_porcelain(monkeypatch, tmp_path):
+    monkeypatch.setattr(fd, "_git_porcelain", lambda directory: "")
+    assert fd._control_violations(tmp_path) == []
+
+
+def test_resolve_binary_explicit_and_unshimmed(tmp_path, monkeypatch):
+    explicit = tmp_path / "custom-claude.exe"
+    assert fd.resolve_binary("claude", str(explicit)) == [str(explicit)]
+
+    plain = tmp_path / "claude"
+    plain.write_text("", encoding="utf-8")
+    monkeypatch.setattr(fd.shutil, "which", lambda name: str(plain))
+    assert fd.resolve_binary("claude") == [str(plain)]
+
+
+def test_resolve_binary_falls_back_to_shim_when_entries_missing(tmp_path, monkeypatch):
+    shim = tmp_path / "claude.cmd"
+    shim.write_text("", encoding="utf-8")
+    monkeypatch.setattr(fd.shutil, "which", lambda name: str(shim))
+    assert fd.resolve_binary("claude") == [str(shim)]
+
+
+def test_find_env_file_returns_none_when_no_env_anywhere(monkeypatch, tmp_path):
+    monkeypatch.setattr(fd.Path, "is_file", lambda self: False)
+    assert fd.find_env_file(tmp_path) is None
+
+
+def test_read_env_handles_errors_and_ignores_non_entries(tmp_path):
+    assert fd.read_env(tmp_path) == {}
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "# comment\n\nnot a pair\nKEY=\"value\"\nOTHER='two'\n",
+        encoding="utf-8",
+    )
+    assert fd.read_env(env_file) == {"KEY": "value", "OTHER": "two"}
+
+
+def test_run_argv_timeout_bytes_and_oserror_and_success(monkeypatch):
+    def timeout_run(*_a, **_k):
+        raise fd.subprocess.TimeoutExpired(
+            cmd=["cli"], timeout=2, output=b"OUT", stderr=b"ERR"
+        )
+
+    monkeypatch.setattr(fd.subprocess, "run", timeout_run)
+    assert fd.run_argv(["cli"], Path("."), 2) == (124, "OUT", "ERR\ntimed out after 2s")
+
+    def oserror_run(*_a, **_k):
+        raise OSError("cannot start")
+
+    monkeypatch.setattr(fd.subprocess, "run", oserror_run)
+    assert fd.run_argv(["cli"], Path("."), 2) == (127, "", "cannot start")
+
+    monkeypatch.setattr(
+        fd.subprocess,
+        "run",
+        lambda *a, **k: types.SimpleNamespace(returncode=0, stdout="OUT", stderr="ERR"),
+    )
+    assert fd.run_argv(["cli"], Path("."), 2) == (0, "OUT", "ERR")
+
+
+def test_core_wrappers_delegate(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(
+        fd._core,
+        "snapshot_tree",
+        lambda root, load_sibling=None: seen.append(("snapshot", root)) or {"ok": 1},
+    )
+    assert fd.snapshot_root() == {"ok": 1}
+
+    monkeypatch.setattr(
+        fd._core,
+        "capture_run_id",
+        lambda load_sibling, root, directory: seen.append(("capture", directory))
+        or "run-1",
+    )
+    assert fd.capture(tmp_path) == "run-1"
+
+    monkeypatch.setattr(
+        fd._core,
+        "restore_run_id",
+        lambda load_sibling, root, run_id: seen.append(("restore", run_id)) or True,
+    )
+    assert fd.restore(tmp_path, "run-1") is True
+
+    monkeypatch.setattr(
+        fd._core,
+        "acquire_admission_lease",
+        lambda loader, lane, emit, label: seen.append(("admit", lane)) or 7,
+    )
+    assert fd.acquire_admission() == 7
+
+    monkeypatch.setattr(
+        fd._core,
+        "release_admission_lease",
+        lambda loader, lease_id, lane, emit, label: seen.append(("release", lease_id)),
+    )
+    fd.release_admission(7)
+
+    monkeypatch.setattr(
+        fd._core,
+        "append_jsonl_row",
+        lambda path, entry: seen.append(("log", entry)),
+    )
+    fd.log_run({"a": 1})
+
+    assert ("snapshot", fd.ROOT) in seen
+    assert ("capture", tmp_path) in seen
+    assert ("restore", "run-1") in seen
+    assert ("admit", "freemodel") in seen
+    assert ("release", 7) in seen
+    assert ("log", {"a": 1}) in seen
+
+
+def test_delegate_fails_before_spawn_on_env_and_args(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(fd, "ROOT", tmp_path)
+
+    monkeypatch.setattr(fd, "find_env_file", lambda _start: None)
+    assert fd.delegate(_delegate_args(directory=str(tmp_path))) == 2
+    assert "no .env" in capsys.readouterr().err
+
+    empty_env = tmp_path / "empty.env"
+    empty_env.write_text("OTHER=1\n", encoding="utf-8")
+    monkeypatch.setattr(fd, "find_env_file", lambda _start: empty_env)
+    assert fd.delegate(_delegate_args(directory=str(tmp_path))) == 2
+    assert "FREEMODEL_API missing" in capsys.readouterr().err
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("FREEMODEL_API=fe_test\n", encoding="utf-8")
+    monkeypatch.setattr(fd, "find_env_file", lambda _start: env_file)
+    assert fd.delegate(_delegate_args(directory=str(tmp_path / "missing"))) == 2
+    assert "is not a directory" in capsys.readouterr().err
+
+    args = _delegate_args(
+        directory=str(tmp_path),
+        prompt_file=str(tmp_path / "missing-prompt.txt"),
+    )
+    assert fd.delegate(args) == 2
+    assert "cannot read --prompt-file" in capsys.readouterr().err
+
+    args = _delegate_args(directory=str(tmp_path), prompt="   ")
+    assert fd.delegate(args) == 2
+    assert "empty prompt" in capsys.readouterr().err
+
+
+def test_delegate_fails_when_binary_is_missing(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(fd, "ROOT", tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text("FREEMODEL_API=fe_test\n", encoding="utf-8")
+    monkeypatch.setattr(fd, "find_env_file", lambda _start: env_file)
+    monkeypatch.setattr(fd, "resolve_binary", lambda *a, **k: None)
+
+    assert fd.delegate(_delegate_args(directory=str(tmp_path))) == 2
+    assert "CLI not found on PATH" in capsys.readouterr().err
+
+
+def _fast_delegate_env(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("FREEMODEL_API=fe_test\n", encoding="utf-8")
+    monkeypatch.setattr(fd, "find_env_file", lambda _start: env_file)
+    monkeypatch.setattr(fd, "resolve_binary", lambda *a, **k: [sys.executable])
+    monkeypatch.setattr(fd, "log_session", lambda *a, **k: None)
+    monkeypatch.setattr(fd, "log_run", lambda *a, **k: None)
+
+
+def test_scope_failed_closes_after_run(tmp_path, monkeypatch, capsys):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setattr(fd, "ROOT", repo)
+    _fast_delegate_env(tmp_path, monkeypatch)
+    snaps = iter([{}, None])
+    monkeypatch.setattr(fd, "snapshot_root", lambda: next(snaps))
+    monkeypatch.setattr(fd, "scope_violations", lambda *a: None)
+    monkeypatch.setattr(fd, "run_argv", lambda *a, **k: (0, "ok", ""))
+
+    args = _delegate_args(directory=str(work), enforce_scope=True)
+    assert fd.delegate(args) == fd.SCOPE_EXIT_CODE
+    assert "snapshot unavailable" in capsys.readouterr().err
+
+
+def test_outside_violation_without_enforce_scope_only_warns(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(fd, "ROOT", tmp_path)
+    _fast_delegate_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(fd, "snapshot_root", lambda: {})
+    monkeypatch.setattr(fd, "scope_violations", lambda *a: ["escaped.py"])
+    monkeypatch.setattr(fd, "run_argv", lambda *a, **k: (0, "ok", ""))
+
+    assert fd.delegate(_delegate_args(directory=str(tmp_path))) == 0
+    assert "1 path(s) changed outside" in capsys.readouterr().err
+
+
+def test_scope_violation_restores_and_exits_four(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(fd, "ROOT", tmp_path)
+    _fast_delegate_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(fd, "snapshot_root", lambda: {})
+    monkeypatch.setattr(fd, "scope_violations", lambda *a: ["escaped.py"])
+    monkeypatch.setattr(fd, "run_argv", lambda *a, **k: (0, "ok", ""))
+    monkeypatch.setattr(fd, "acquire_admission", lambda: 1)
+    monkeypatch.setattr(fd, "acquire_lock", lambda *a, **k: True)
+    monkeypatch.setattr(fd, "release_admission", lambda lease: None)
+    monkeypatch.setattr(fd, "release_lock", lambda *a, **k: None)
+    monkeypatch.setattr(fd, "capture", lambda *a: "rid")
+    restored = []
+    monkeypatch.setattr(
+        fd, "restore", lambda directory, run_id: restored.append(run_id) or True
+    )
+
+    args = _delegate_args(
+        directory=str(tmp_path),
+        write=True,
+        restore_on_failure=True,
+        enforce_scope=True,
+    )
+    assert fd.delegate(args) == fd.SCOPE_EXIT_CODE
+    assert restored == ["rid"]
+    err = capsys.readouterr().err
+    assert "out-of-fence paths above are NOT covered" in err
+
+
+def test_failed_run_restores_snapshot(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(fd, "ROOT", tmp_path)
+    _fast_delegate_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(fd, "snapshot_root", lambda: {})
+    monkeypatch.setattr(fd, "scope_violations", lambda *a: [])
+    monkeypatch.setattr(fd, "run_argv", lambda *a, **k: (3, "OUT", "ERR"))
+    monkeypatch.setattr(fd, "acquire_admission", lambda: 1)
+    monkeypatch.setattr(fd, "acquire_lock", lambda *a, **k: True)
+    monkeypatch.setattr(fd, "release_admission", lambda lease: None)
+    monkeypatch.setattr(fd, "release_lock", lambda *a, **k: None)
+    monkeypatch.setattr(fd, "capture", lambda *a: "rid")
+    restored = []
+    monkeypatch.setattr(
+        fd, "restore", lambda directory, run_id: restored.append(run_id) or True
+    )
+    monkeypatch.setattr(fd.time, "sleep", lambda *_a: None)
+
+    args = _delegate_args(
+        directory=str(tmp_path),
+        write=True,
+        restore_on_failure=True,
+        retries=0,
+    )
+    assert fd.delegate(args) == fd.PROVIDER_EXIT_CODE
+    assert restored == ["rid"]
+
+
+def test_successful_write_with_no_changes_warns(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(fd, "ROOT", tmp_path)
+    _fast_delegate_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(fd, "snapshot_root", lambda: {})
+    monkeypatch.setattr(fd, "scope_violations", lambda *a: [])
+    monkeypatch.setattr(fd, "run_argv", lambda *a, **k: (0, "ok", ""))
+    monkeypatch.setattr(fd, "acquire_admission", lambda: 1)
+    monkeypatch.setattr(fd, "acquire_lock", lambda *a, **k: True)
+    monkeypatch.setattr(fd, "release_admission", lambda lease: None)
+    monkeypatch.setattr(fd, "release_lock", lambda *a, **k: None)
+
+    fake_ws = type(
+        "M", (), {"changed_workspace_paths": staticmethod(lambda before, after: [])}
+    )
+    fake_ps = type("M", (), {"fingerprint": staticmethod(lambda root: None)})
+
+    def loader(name):
+        if name == "workspace_snapshot":
+            return fake_ws
+        if name == "protected_state":
+            return fake_ps
+        raise ImportError(name)
+
+    monkeypatch.setattr(fd, "_load_sibling", loader)
+
+    args = _delegate_args(
+        directory=str(tmp_path),
+        write=True,
+        allow_control_paths=True,
+    )
+    assert fd.delegate(args) == 0
+    err = capsys.readouterr().err
+    assert "changed no file" in err
+
+
+def test_control_and_protected_state_violations_block(tmp_path, monkeypatch):
+    monkeypatch.setattr(fd, "ROOT", tmp_path)
+    _fast_delegate_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(fd, "scope_violations", lambda *a: [])
+    monkeypatch.setattr(fd, "run_argv", lambda *a, **k: (0, "ok", ""))
+
+    monkeypatch.setattr(fd, "_new_control_violations", lambda *a: ["tools/x.py"])
+    assert fd.delegate(_delegate_args(directory=str(tmp_path))) == 3
+
+    monkeypatch.setattr(fd, "_new_control_violations", lambda *a: [])
+    monkeypatch.setattr(fd._core, "protected_state_violation", lambda *a, **k: 6)
+    assert fd.delegate(_delegate_args(directory=str(tmp_path))) == 6
+
+
+def test_delegate_json_envelope(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(fd, "ROOT", tmp_path)
+    _fast_delegate_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(fd, "scope_violations", lambda *a: [])
+    monkeypatch.setattr(fd, "run_argv", lambda *a, **k: (0, "hello", ""))
+
+    assert fd.delegate(_delegate_args(directory=str(tmp_path), json=True)) == 0
+    payload = __import__("json").loads(capsys.readouterr().out)
+    assert payload == {"text": "hello", "model": "m", "platform": "claude", "scope": ""}

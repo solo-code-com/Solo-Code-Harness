@@ -73,16 +73,6 @@ ROOT_FILES = [
 # `.harness.lock` is NOT in ROOT_FILES — it is generated fresh
 # for each scaffold/deploy with its own timestamp.
 
-# Dev-only Solo-Code-CLI meta files, never deployed to a target project.
-DEV_ONLY_ROOT_FILES = {
-    "SPEC.md",
-    "CONTRIBUTING.md",
-    "CODE_OF_CONDUCT.md",
-    "SECURITY.md",
-    "LICENSE",  # Solo-Code-CLI's own license, not the target project's
-    "opencode.ps1",  # deprecated launcher, see .harness.lock
-}
-
 #: Every artifact an earlier harness shipped and this one no longer does, by
 #: cleanup category. Cleanup, merge, audit and the upgrade note read the aliases
 #: below; append here whenever a shipped artifact is dropped.
@@ -611,161 +601,6 @@ markers = [
     ".solocode",
 ]
 """
-
-
-def _transform_agent_frontmatter(source_text: str, filename: str) -> str:
-    """Transform OpenCode/Kilo agent YAML frontmatter to Copilot .agent.md format."""
-    body_parts = source_text.split("---", 2)
-    if len(body_parts) < 3:
-        # No valid YAML frontmatter — return as-is with minimal header
-        return f'---\ndescription: "Agent: {filename}"\n---\n{source_text.strip()}'
-
-    raw_yaml = body_parts[1]
-    body_md = body_parts[2]
-
-    # Parse key fields from OpenCode/Kilo frontmatter
-    description = ""
-    mode = "subagent"
-    permissions: dict[str, str] = {}
-    nested_perms: dict[str, dict[str, str]] = {}
-    task_perms: dict[str, str] = {}
-
-    for line in raw_yaml.strip().splitlines():
-        stripped = line.strip()
-        if stripped.startswith("description:"):
-            description = stripped.split(":", 1)[1].strip().strip('"')
-        elif stripped.startswith("mode:"):
-            mode = stripped.split(":", 1)[1].strip()
-
-    # If no description, derive one from filename
-    if not description:
-        description = " ".join(
-            w.capitalize() if i == 0 else w
-            for i, w in enumerate(filename.replace("-", " ").split())
-        )
-
-    # Parse permission block (OpenCode/Kilo nested structure)
-    lines = raw_yaml.strip().splitlines()
-    in_permission = False
-    current_tool = ""
-    in_task = False
-
-    for _i, line in enumerate(lines):
-        stripped = line.strip()
-        # Detect top-level keys to track scope
-        if stripped.startswith("permission:"):
-            in_permission = True
-            in_task = False
-            continue
-        if not in_permission:
-            continue
-        # Detect when we leave the permission block (new top-level key at column 0)
-        if not stripped.startswith(" ") and ":" in stripped:
-            key = stripped.split(":", 1)[0].strip()
-            if (
-                key
-                not in (
-                    "edit",
-                    "bash",
-                    "read",
-                    "grep",
-                    "codesearch",
-                    "glob",
-                    "task",
-                    "*",
-                )
-                and not stripped.startswith('"')
-                and not stripped.startswith("'")
-            ):
-                in_permission = False
-                continue
-        # Handle task sub-block
-        if stripped.startswith("task:"):
-            in_task = True
-            current_tool = ""
-            continue
-        if in_task:
-            if (
-                ":" in stripped
-                and not stripped.startswith('"')
-                and not stripped.startswith("'")
-            ):
-                parts = stripped.split(":", 1)
-                task_key = parts[0].strip()
-                task_val = parts[1].strip() if len(parts) > 1 else ""
-                if task_val:
-                    task_perms[task_key] = task_val
-                continue
-            elif ":" in stripped:
-                parts = stripped.split(":", 1)
-                task_val = parts[1].strip() if len(parts) > 1 else ""
-                if task_val:
-                    task_perms[parts[0].strip().strip('"')] = task_val
-                continue
-            else:
-                in_task = False
-                continue
-        # Handle tool: value (simple case, e.g., "  read: allow")
-        if ":" in stripped:
-            parts = stripped.split(":", 1)
-            key = parts[0].strip()
-            val = parts[1].strip() if len(parts) > 1 else ""
-            if key in ("edit", "read", "grep", "bash", "glob", "codesearch"):
-                if val and val in ("allow", "ask"):
-                    nested_perms.setdefault(key, {})["*"] = val
-                    permissions[key] = val
-                elif not val:
-                    current_tool = key
-                continue
-            # Nested rule under a tool (e.g., '  "*": ask')
-            if current_tool:
-                cleaned_key = key.strip('"').strip("'")
-                if val:
-                    nested_perms.setdefault(current_tool, {})[cleaned_key] = val
-                continue
-
-    # Map OpenCode permissions to Copilot tool aliases
-    tool_map = {
-        "edit": "Edit",
-        "read": "Read",
-        "grep": "Grep",
-        "bash": "Bash",
-        "glob": "Glob",
-    }
-    allowed_tools: list[str] = []
-    for perm_key in ("read", "edit", "grep", "bash", "glob"):
-        if perm_key in nested_perms:
-            # Include if any rule allows (or asks) — Copilot doesn't distinguish
-            perms = nested_perms[perm_key]
-            if (
-                any(v in ("allow", "ask") for v in perms.values())
-                and perm_key in tool_map
-            ):
-                allowed_tools.append(tool_map[perm_key])
-        elif (
-            perm_key in permissions
-            and permissions[perm_key] in ("allow", "ask")
-            and perm_key in tool_map
-        ):
-            allowed_tools.append(tool_map[perm_key])
-
-    # Build Copilot-format frontmatter
-    copilot_frontmatter = f'description: "{description}"\n'
-    if mode == "primary":
-        copilot_frontmatter += "user-invocable: true\n"
-    else:
-        copilot_frontmatter += "user-invocable: false\n"
-    if allowed_tools:
-        tools_str = ", ".join(allowed_tools)
-        copilot_frontmatter += f"tools: [{tools_str}]\n"
-    # Map task permissions to Copilot agents restriction
-    if task_perms:
-        allowed_agents = [k for k, v in task_perms.items() if v == "allow"]
-        if allowed_agents:
-            agents_str = ", ".join(allowed_agents)
-            copilot_frontmatter += f"agents: [{agents_str}]\n"
-
-    return f"---\n{copilot_frontmatter}---\n{body_md.strip()}\n"
 
 
 BLANK_MEMORY_MD = """# Memory Index
@@ -2063,14 +1898,6 @@ def interactive() -> int:
 # ═══════════════════════════════════════════════════════════════════════
 # CLI
 # ═══════════════════════════════════════════════════════════════════════
-
-
-def _looks_like_path(value: str) -> bool:
-    """Heuristic: does the string look like a filesystem path?"""
-    # Contains path separators, or is a dot-relative path, or exists on disk
-    if "/" in value or "\\" in value or value in (".", ".."):
-        return True
-    return bool(Path(value).exists())
 
 
 AUDIT_CATEGORIES = ("MISSING", "DIVERGED", "RETIRED", "MISSING_RULES", "LOCK_DRIFT")

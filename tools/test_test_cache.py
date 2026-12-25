@@ -97,6 +97,16 @@ def _configure_gate(monkeypatch, root: Path) -> None:
     monkeypatch.setattr(test_cache, "CACHE_DIR", root / ".solocode" / "test-cache")
 
 
+def test_child_coverage_file_is_isolated_from_the_repo(tmp_path, monkeypatch):
+    current = Path(os.environ["COVERAGE_FILE"])
+    assert current.name == "child-coverage-file"
+    assert not current.resolve().is_relative_to(ROOT.resolve())
+
+    override = tmp_path / "override-coverage"
+    monkeypatch.setenv("COVERAGE_FILE", str(override))
+    assert os.environ["COVERAGE_FILE"] == str(override)
+
+
 def test_cache_hit_avoids_pytest_and_matches_no_cache(tmp_path, monkeypatch, capsys):
     _clear_ci(monkeypatch)
     root = _minimal_root(
@@ -125,6 +135,41 @@ def test_cache_hit_avoids_pytest_and_matches_no_cache(tmp_path, monkeypatch, cap
     assert warm == baseline
     assert baseline_total is not None
     assert baseline_total == coverage_gate.LAST_TOTAL_COVERAGE
+
+
+def test_cached_run_ignores_inherited_coverage_file(tmp_path, monkeypatch, capsys):
+    _clear_ci(monkeypatch)
+    root = _minimal_root(
+        tmp_path, {"test_fast_a.py": _FAST_A, "test_fast_b.py": _FAST_B}
+    )
+    _configure_gate(monkeypatch, root)
+    unrelated = tmp_path / "caller-coverage"
+    unrelated.write_text("sentinel", encoding="utf-8")
+    monkeypatch.setenv("COVERAGE_FILE", str(unrelated))
+
+    real_run = coverage_gate.subprocess.run
+    calls: list[list[str]] = []
+
+    def counting_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        assert kwargs["env"]["COVERAGE_FILE"] == str(root / ".coverage")
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(coverage_gate.subprocess, "run", counting_run)
+    cold = coverage_gate.run_coverage(use_cache=True)
+    assert cold
+    assert len(calls) == 1
+    capsys.readouterr()
+
+    def no_pytest(*args, **kwargs):
+        raise AssertionError("a cache hit must not invoke pytest")
+
+    monkeypatch.setattr(coverage_gate.subprocess, "run", no_pytest)
+    warm = coverage_gate.run_coverage(use_cache=True)
+    out = capsys.readouterr().out
+    assert "2/2 test files reused from cache, 0 executed" in out
+    assert warm == cold
+    assert unrelated.read_text(encoding="utf-8") == "sentinel"
 
 
 def test_corrupt_entry_json_and_cov_fragment_fall_back_to_real_run(

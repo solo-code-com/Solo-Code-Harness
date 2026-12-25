@@ -454,3 +454,280 @@ def test_referenced_compressed_blob_is_kept(tmp_path: Path) -> None:
 
     retention.apply(tmp_path, planned, archive=False)
     assert blob.is_file()
+
+
+# --- additional helper, validation, apply, and purge coverage ----------------
+
+
+def test_retention_helpers_edge_cases(tmp_path: Path) -> None:
+    assert retention._root_path(str(tmp_path)) == tmp_path
+    assert retention._root_path(tmp_path) == tmp_path
+    assert retention._is_protected_relpath(".solocode/reviews/x") is True
+    assert retention._is_protected_relpath(".solocode/sessions/x") is False
+
+    with pytest.raises(ValueError):
+        retention._assert_not_protected(
+            tmp_path, tmp_path / "outside.txt", "outside.txt"
+        )
+
+    normal = tmp_path / "file.bin"
+    normal.write_bytes(b"12345")
+    assert retention._dir_bytes(normal) == 5
+    assert retention._file_bytes(normal) == 5
+    assert retention._file_bytes(tmp_path / "missing.bin") == 0
+    assert retention._dir_bytes(tmp_path / "missing-dir") == 0
+    assert retention._mtime_key(tmp_path / "missing.bin")[0] == 0.0
+
+    sha = "a" * 64
+    assert retention._blob_digest(sha) == sha
+    assert retention._blob_digest(sha + ".z") == sha
+    assert retention._blob_digest("short") is None
+    assert retention._blob_digest("z" * 64) is None
+
+
+def test_blob_files_filters_top_files_subdirs_and_bad_names(tmp_path: Path) -> None:
+    assert retention._blob_files(tmp_path) == []
+
+    blobs = tmp_path / retention.BLOBS_DIR
+    blobs.mkdir(parents=True)
+    (blobs / "stray.txt").write_text("x", encoding="utf-8")
+
+    shard = blobs / "aa"
+    shard.mkdir()
+    (shard / "subdir").mkdir()
+    (shard / "not-a-digest").write_text("x", encoding="utf-8")
+    (shard / ("b" * 64)).write_text("mismatched shard", encoding="utf-8")
+    digest = "a" * 64
+    valid = shard / digest
+    valid.write_text("valid", encoding="utf-8")
+
+    shard2 = blobs / "bb"
+    shard2.mkdir()
+    other = shard2 / ("b" * 64)
+    other.write_text("valid other", encoding="utf-8")
+
+    assert retention._blob_files(tmp_path) == [valid, other]
+
+
+def test_referenced_blobs_manifest_shapes(tmp_path: Path) -> None:
+    def _write_manifest(root: Path, data: object) -> None:
+        snap = root / retention.RESTORE_DIR / "snap"
+        snap.mkdir(parents=True)
+        (snap / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+
+    root = tmp_path / "not-list"
+    _write_manifest(root, {"entries": "nope"})
+    assert retention._referenced_blobs(root) is None
+
+    root = tmp_path / "entry-not-dict"
+    _write_manifest(root, {"entries": ["nope"]})
+    assert retention._referenced_blobs(root) is None
+
+    root = tmp_path / "dir-kind"
+    _write_manifest(
+        root,
+        {"entries": [{"kind": "dir", "value": "x"}]},
+    )
+    assert retention._referenced_blobs(root) == set()
+
+    root = tmp_path / "bad-value"
+    _write_manifest(
+        root,
+        {"entries": [{"kind": "file", "value": "not-a-blob"}]},
+    )
+    assert retention._referenced_blobs(root) is None
+
+    root = tmp_path / "good"
+    sha = "c" * 64
+    _write_manifest(
+        root,
+        {
+            "entries": [
+                {"kind": "file", "value": sha},
+                {"kind": "dir"},
+            ]
+        },
+    )
+    assert retention._referenced_blobs(root) == {sha}
+
+
+def test_referenced_blobs_rglob_oserror_returns_none(monkeypatch, tmp_path: Path):
+    base = tmp_path / retention.RESTORE_DIR
+    base.mkdir(parents=True)
+
+    def _boom(self, pattern):
+        raise OSError("unreadable")
+
+    monkeypatch.setattr(Path, "rglob", _boom)
+    assert retention._referenced_blobs(tmp_path) is None
+
+
+def test_plan_validates_keep_counts_and_handles_usage_shapes(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        retention.plan(tmp_path, keep_restore=-1)
+
+    assert retention.usage_size(tmp_path) == {}
+
+    solocode = tmp_path / ".solocode"
+    solocode.mkdir()
+    # A directory matching the glob must be skipped as not a regular file.
+    (solocode / "dir-usage.jsonl").mkdir()
+    usage = solocode / "kilo-usage.jsonl"
+    usage.write_text("a\nb\n", encoding="utf-8")
+
+    planned = retention.plan(tmp_path, keep_usage_lines=0)
+    assert planned["usage"][0]["keep_lines"] == 0
+    assert planned["usage"][0]["move_lines"] == 2
+
+    planned_keep_all = retention.plan(tmp_path, keep_usage_lines=10)
+    assert planned_keep_all["usage"] == []
+
+
+def test_apply_validates_plan_shape_and_paths(tmp_path: Path) -> None:
+    with pytest.raises(TypeError):
+        retention.apply(tmp_path, [])
+    with pytest.raises(TypeError):
+        retention.apply(tmp_path, {"restore": "nope"})
+    with pytest.raises(ValueError):
+        retention.apply(tmp_path, {"restore": ["/absolute/path"]})
+    with pytest.raises(ValueError):
+        retention.apply(tmp_path, {"restore": [".solocode/archive/restore/x"]})
+    with pytest.raises(TypeError):
+        retention.apply(tmp_path, {"blobs": "nope"})
+    with pytest.raises(ValueError):
+        retention.apply(tmp_path, {"blobs": ["/absolute/path"]})
+    with pytest.raises(ValueError):
+        retention.apply(tmp_path, {"blobs": [".solocode/archive/restore/x"]})
+    with pytest.raises(ValueError):
+        retention.apply(tmp_path, {"blobs": [".solocode/sessions/x"]})
+    with pytest.raises(ValueError):
+        retention.apply(tmp_path, {"sessions": ["../outside.json"]})
+
+
+def test_apply_archive_false_handles_missing_and_existing_entries(
+    tmp_path: Path,
+) -> None:
+    restore = tmp_path / retention.RESTORE_DIR / "snap"
+    restore.mkdir(parents=True)
+    (restore / "manifest.json").write_text("{}", encoding="utf-8")
+    session = tmp_path / retention.SESSIONS_DIR / "s.json"
+    session.parent.mkdir(parents=True)
+    session.write_text("{}\n", encoding="utf-8")
+    usage = tmp_path / ".solocode" / "kilo-usage.jsonl"
+    usage.write_text("line1\nline2\n", encoding="utf-8")
+
+    plan = {
+        "restore": [
+            ".solocode/restore/missing",
+            ".solocode/restore/snap",
+        ],
+        "sessions": [
+            ".solocode/sessions/missing.json",
+            ".solocode/sessions/s.json",
+        ],
+        "usage": [
+            str(usage.relative_to(tmp_path).as_posix()),
+        ],
+    }
+    result = retention.apply(tmp_path, plan, archive=False)
+    assert result["restore"] == [".solocode/restore/snap"]
+    assert result["sessions"] == [".solocode/sessions/s.json"]
+    assert result["usage"] == [".solocode/kilo-usage.jsonl"]
+    assert not restore.exists()
+    assert not session.exists()
+    assert "deleted" in result
+
+
+def test_apply_usage_edge_cases(tmp_path: Path) -> None:
+    usage = tmp_path / ".solocode" / "kilo-usage.jsonl"
+    usage.parent.mkdir(parents=True)
+    usage.write_text("l1\nl2\n", encoding="utf-8")
+    rel = usage.relative_to(tmp_path).as_posix()
+
+    with pytest.raises(ValueError):
+        retention.apply(tmp_path, {"usage": [{"path": rel, "keep_lines": -1}]})
+
+    result = retention.apply(
+        tmp_path,
+        {
+            "usage": [
+                ".solocode/kilo-usage.jsonl",
+                ".solocode/missing-usage.jsonl",
+                {"path": rel, "keep_lines": 10},
+            ]
+        },
+        archive=True,
+    )
+    assert result["usage"] == [".solocode/kilo-usage.jsonl"]
+    assert usage.read_text(encoding="utf-8") == ""
+
+    empty = tmp_path / ".solocode" / "empty-usage.jsonl"
+    empty.write_text("", encoding="utf-8")
+    result = retention.apply(
+        tmp_path,
+        {"usage": [{"path": ".solocode/empty-usage.jsonl", "keep_lines": 0}]},
+        archive=True,
+    )
+    assert result["usage"] == []
+
+
+def test_apply_skips_missing_blob_entries(tmp_path: Path) -> None:
+    result = retention.apply(
+        tmp_path,
+        {
+            "blobs": [
+                ".solocode/restore/blobs/aa/" + "a" * 64,
+            ]
+        },
+        archive=False,
+    )
+    assert result["blobs"] == []
+
+
+def test_purge_and_plan_purge_edge_cases(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        retention.plan_purge(tmp_path, older_than_days=-1)
+    with pytest.raises(ValueError):
+        retention.purge(tmp_path, older_than_days=-1)
+    assert retention.plan_purge(tmp_path) == []
+    assert retention.purge(tmp_path) == []
+
+    archive = tmp_path / retention.ARCHIVE_DIR
+    sessions = archive / "sessions"
+    sessions.mkdir(parents=True)
+    old_file = sessions / "old-file.json"
+    old_file.write_text("{}\n", encoding="utf-8")
+    old_time = time.time() - (10 * 86400)
+    os.utime(old_file, (old_time, old_time))
+
+    assert (
+        retention._collect_purge_targets(
+            archive.resolve(), archive / "missing", time.time()
+        )
+        == []
+    )
+    preview = retention.plan_purge(tmp_path, older_than_days=1)
+    assert preview == [old_file.relative_to(tmp_path).as_posix()]
+    removed = retention.purge(tmp_path, older_than_days=1)
+    assert removed == [old_file.relative_to(tmp_path).as_posix()]
+    assert not old_file.exists()
+    # purge() calls _prune_empty_dirs with the archive root as both arguments,
+    # and that guard returns before descending, so the category dir stays.
+    assert sessions.is_dir()
+
+
+def test_cli_non_json_purge_preview_and_apply(tmp_path: Path, capsys) -> None:
+    now = time.time()
+    archive = tmp_path / retention.ARCHIVE_DIR / "sessions" / "old"
+    archive.mkdir(parents=True)
+    old_file = archive / "gone.json"
+    old_file.write_text("{}\n", encoding="utf-8")
+    old_time = now - (10 * 86400)
+    os.utime(old_file, (old_time, old_time))
+    os.utime(archive, (old_time, old_time))
+
+    assert retention.main(["--root", str(tmp_path), "--purge", "1"]) == 0
+    assert "Purge preview" in capsys.readouterr().out
+
+    assert retention.main(["--root", str(tmp_path), "--apply", "--purge", "1"]) == 0
+    assert "Purged (older than 1d)" in capsys.readouterr().out
