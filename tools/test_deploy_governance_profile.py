@@ -209,10 +209,10 @@ def test_default_deploy_is_unchanged() -> None:
         check=False,
     )
 
-    assert "--profile {governance-only}" in result.stdout
+    assert "--profile {governance-only,zipapp}" in result.stdout
     source = (ROOT / "tools" / "deploy.py").read_text(encoding="utf-8")
     assert 'add_argument(\n        "--profile"' in source or '"--profile"' in source
-    assert 'choices=["governance-only"]' in source
+    assert 'choices=["governance-only", "zipapp"]' in source
     assert "default=None" in source
 
 

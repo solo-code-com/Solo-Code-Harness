@@ -1695,6 +1695,58 @@ def deploy_governance_only(target_path: Path, dry_run: bool) -> int:
     return 0
 
 
+def deploy_zipapp(target_path: Path, dry_run: bool) -> int:
+    """Ship a single-file `tools/solocode.pyz` executable and its `.harness.lock`."""
+    from tools import build_pyz
+
+    dst_pyz = target_path / "tools" / "solocode.pyz"
+    prebuilt = ROOT / ".solocode" / "dist" / "solocode.pyz"
+    mode = "DRY RUN" if dry_run else "LIVE"
+    print(f"=== Solo-Code Harness Deploy ({mode}) ===")
+    print(f"  Source  : {ROOT}")
+    print(f"  Target  : {target_path}")
+    print("  Profile : zipapp")
+    print()
+
+    if dry_run:
+        print("  [DRY] tools/solocode.pyz")
+        print("  [DRY] Would generate: .harness.lock")
+        return 0
+
+    dst_pyz.parent.mkdir(parents=True, exist_ok=True)
+    if prebuilt.is_file():
+        shutil.copy2(prebuilt, dst_pyz)
+        source_note = "prebuilt"
+    else:
+        build_pyz.build_pyz(output=dst_pyz, root=ROOT)
+        source_note = "built"
+
+    import hashlib
+
+    digest = hashlib.sha256(dst_pyz.read_bytes()).hexdigest()
+    size_kb = round(dst_pyz.stat().st_size / 1024.0, 2)
+    print(f"  [NEW] tools/solocode.pyz ({size_kb} KB, {source_note})")
+
+    lock_text = (
+        "# Solo-Code Harness Manifest (zipapp profile)\n"
+        f'harness = "solo-code"\n'
+        f'version = "{_harness_version()}"\n'
+        f'profile = "zipapp"\n'
+        f'generated_at = "{datetime.now(timezone.utc).isoformat()}"\n'
+        f'shared_paths = ["tools/solocode.pyz"]\n'
+        f'content_fingerprint = "sha256:{digest}"\n'
+    )
+    (target_path / ".harness.lock").write_text(
+        lock_text, encoding="utf-8", newline="\n"
+    )
+    print("  [NEW] .harness.lock")
+    print()
+    print("=" * 60)
+    print(f"  Deployed: tools/solocode.pyz ({size_kb} KB) + .harness.lock")
+    print("=" * 60)
+    return 0
+
+
 def deploy(
     target: str,
     *,
@@ -1723,6 +1775,8 @@ def deploy(
     # With no profile every path from here on is the original one.
     if profile == "governance-only":
         return deploy_governance_only(target_path, dry_run)
+    if profile == "zipapp":
+        return deploy_zipapp(target_path, dry_run)
 
     # Rulebooks and the env template must stay current (a stale rulebook silently teaches the wrong
     # rules), so they are replaced - but a project may have added sections, and the operator deserves
@@ -2058,9 +2112,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--profile",
-        choices=["governance-only"],
+        choices=["governance-only", "zipapp"],
         default=None,
-        help="Ship a minimal governance gate instead of the full harness.",
+        help="Ship a minimal governance gate or single-file solocode.pyz instead of the full harness.",
     )
     parser.add_argument(
         "--audit-only",

@@ -6,10 +6,12 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import importlib
+import importlib.resources
 import os
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 _CREATE_NO_WINDOW = (
@@ -95,3 +97,29 @@ def git_porcelain(root: Path | str) -> str:
     if proc.returncode != 0:
         return ""
     return proc.stdout
+
+
+def read_package_config(filename: str) -> str:
+    """Read a UTF-8 config file from `tools/config/` on disk or inside a `.pyz`.
+
+    Tries real filesystem first (fast local checkouts), then `importlib.resources`
+    and finally direct `zipfile` lookup against the archive containing this module.
+    """
+    if not filename or "/" in filename or "\\" in filename or ".." in filename:
+        raise ValueError(f"invalid config filename: {filename!r}")
+    disk_path = Path(__file__).resolve().parent / "config" / filename
+    if disk_path.is_file():
+        return disk_path.read_text(encoding="utf-8")
+    with contextlib.suppress(
+        ModuleNotFoundError, FileNotFoundError, OSError, TypeError, AttributeError
+    ):
+        resource = importlib.resources.files("tools.config").joinpath(filename)
+        if resource.is_file():
+            return resource.read_text(encoding="utf-8")
+    archive = Path(__file__).resolve().parent.parent
+    if archive.is_file() and zipfile.is_zipfile(archive):
+        member = f"tools/config/{filename}"
+        with zipfile.ZipFile(archive, "r") as zf:
+            if member in zf.namelist():
+                return zf.read(member).decode("utf-8")
+    raise FileNotFoundError(f"package config not found: tools/config/{filename}")
