@@ -682,22 +682,23 @@ def test_dry_run_is_never_blocked(tmp_path):
         ),
     ],
 )
-def test_upgrade_note(tmp_path: Path, files, expect_note, named, survivors) -> None:
+def test_upgrade_note(
+    tmp_path: Path, files, expect_note, named, survivors, monkeypatch, capsys
+) -> None:
     """Upgrading warns about legacy root docs and never removes them."""
     proj = tmp_path / "target"
     for name, text in files.items():
         _write(proj / name, text)
 
-    result = subprocess.run(
-        [sys.executable, str(deploy.__file__), "deploy", str(proj), "--yes"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    # Run in-process so the autouse `_no_mirror_generation` fixture applies;
+    # a subprocess bypassed it and rewrote `.kilo/mirror-manifest.json` on ROOT.
+    monkeypatch.setattr(sys, "argv", ["deploy.py", "deploy", str(proj), "--yes"])
+    deploy.main()
+    output = capsys.readouterr().out
 
     if expect_note:
-        assert "from an earlier harness" in result.stdout, result.stdout[-800:]
-        tail = result.stdout.split("from an earlier harness", 1)[1]
+        assert "from an earlier harness" in output, output[-800:]
+        tail = output.split("from an earlier harness", 1)[1]
         for name in named:
             assert name in tail, (
                 "the note must name the file the operator has to look at"
@@ -707,7 +708,7 @@ def test_upgrade_note(tmp_path: Path, files, expect_note, named, survivors) -> N
                 "a project-owned root doc must survive an upgrade"
             )
     else:
-        assert "from an earlier harness" not in result.stdout, result.stdout[-800:]
+        assert "from an earlier harness" not in output, output[-800:]
         for name in survivors:
             assert (proj / name).is_file(), (
                 "the project's own spec must survive untouched"

@@ -651,11 +651,19 @@ def _run_cached_whole_suite() -> dict[str, float] | None:
             if extra_rel not in to_run_set:
                 fresh_fragments.append(fragment)
 
-        merged_fragments = [fragment for _, _, fragment in hits] + fresh_fragments
-        files_coverage, overall, merged_counts = test_cache.merge_fragments(
-            merged_fragments,
-            combined_counts,
+        hit_fragments = test_cache.filter_stale_fragments(
+            [fragment for _, _, fragment in hits],
+            statements,
         )
+        merged_fragments = hit_fragments + fresh_fragments
+        try:
+            files_coverage, overall, merged_counts = test_cache.merge_fragments(
+                merged_fragments,
+                combined_counts,
+            )
+        except ValueError as exc:
+            print(f"[CACHE] stale fragment mismatch ({exc}); falling back to plain run")
+            return None
         for rel in active_to_run:
             if rel not in keys:
                 continue

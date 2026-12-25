@@ -17,6 +17,9 @@
 
 'use strict';
 
+const fs = require('fs');
+const NodeBuffer = require('buffer').Buffer;
+
 const MAX_STDIN = 1024 * 1024;
 
 // ─── BLOCK PATTERNS (exit 2) ───────────────────────────────────────────────
@@ -47,7 +50,9 @@ const PS_CMD = '(?:^|[;&|\\n]\\s*)(?:(?:powershell|pwsh|cmd)(?:\\.exe)?\\s+(?:[-
 // least one of r/R/f/F must appear, or rm_system_dir would catch
 // `rm -v /var/log/app.log`. The separator may be a zero-width boundary at
 // end-of-command so `rm / -rf` (flags last) matches too.
-const RM_FLAG = '(?:-[a-zA-Z]*[rRfF][a-zA-Z]*|--(?:recursive|force)|--)';
+// A flag may be quoted in the shell (`rm "-rf"`, `chown "-R"`), so the quote
+// is allowed around the token without changing which flags are destructive.
+const RM_FLAG = "(?:['\"]?(?:-[a-zA-Z]*[rRfF][a-zA-Z]*|--(?:recursive|force)|--)['\"]?)";
 const RM_FLAGS = '(?:' + RM_FLAG + '(?:\\s+|(?=[;&|\\n]|$)))+';
 // A path resolving to a filesystem root: `/`, `//`, `/./`, `/.`, `/../`, plus
 // the Windows `C:/` and git-bash `/c/` spellings. An optional leading quote is
@@ -66,7 +71,7 @@ const BLOCK_PATTERNS = [
   { name: 'rm_root', pattern: new RegExp(RM_CMD + RM_FLAGS + ROOT_PATH + '(?:\\s|$|\\*|"|\'|;|&|\\|)') },
   // A root target that is not the first argument: `rm -rf build /`.
   { name: 'rm_root_after_other_target', pattern: new RegExp(RM_CMD + RM_FLAGS + '[^&|;\\n]*\\s+' + ROOT_PATH + '(?:\\s|$|\\*|"|\')') },
-  { name: 'rm_flags_after_target', pattern: new RegExp(RM_CMD + '(?:[-\\w]+\\s+)*' + TARGET_PATH + '\\s+(?:[-\\w]+\\s+)*' + RM_FLAGS) },
+  { name: 'rm_flags_after_target', pattern: new RegExp(RM_CMD + "(?:['\"]?[-\\w]+['\"]?\\s+)*" + TARGET_PATH + "\\s+(?:['\"]?[-\\w]+['\"]?\\s+)*" + RM_FLAGS) },
   { name: 'rm_home', pattern: new RegExp(RM_CMD + RM_FLAGS + '~') },
   { name: 'rm_wildcard', pattern: new RegExp(RM_CMD + RM_FLAGS + '\\*') },
   { name: 'rm_relative_wildcard', pattern: new RegExp(RM_CMD + RM_FLAGS + '\\./(?:\\s|$|\\*)') },
@@ -113,6 +118,10 @@ const BLOCK_PATTERNS = [
   // phrase is not blocked. `--ha`/`--har` count: git takes abbreviations.
   { name: 'git_reset_hard', pattern: /(?:^|[;&|]\s*)git\s+(?:-C\s+\S+\s+|-c\s+\S+\s+|--\S+\s+)*reset\b[^&|;\n]*--ha(?:rd?)?/ },
   { name: 'git_clean_force', pattern: /(?:^|[;&|]\s*)git\s+(?:-C\s+\S+\s+|-c\s+\S+\s+|--\S+\s+)*clean\s+-f/ },
+  // A shell fork bomb: `:(){ : | : & };:`. Any wrapper or quoting that runs
+  // the function definition still contains the shape, so this is unanchored
+  // and tolerates the spacing variants an obfuscator inserts.
+  { name: 'fork_bomb', pattern: /:\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/ },
   { name: 'drop_table', pattern: /DROP\s+(?:TABLE|DATABASE)/i },
   { name: 'truncate_table', pattern: /TRUNCATE\s+TABLE/i },
   { name: 'dd_raw', pattern: /dd\s+if=/ },
@@ -131,7 +140,7 @@ const BLOCK_PATTERNS = [
   // so `rg 'irm x | iex'` is not blocked. Piping to Out-File is a different,
   // legitimate shape.
   { name: 'powershell_download_pipe_iex', pattern: /(?:^|[;&|]\s*)(?:irm|iwr|Invoke-WebRequest|Invoke-RestMethod)\b[^|&;\n]*\|\s*(?:iex|Invoke-Expression)\b/i },
-  { name: 'chmod_chown_system', pattern: /(?:chmod|chown)\s+-R\s+(?:[^\/\s]+\s+)*\/(?:etc|usr|var|bin|lib(?:64)?|boot|sbin|opt|root|sys|proc|dev)(?:\/|\s|$)/ },
+  { name: 'chmod_chown_system', pattern: /(?:chmod|chown)\s+['"]?-R['"]?\s+(?:[^\/\s]+\s+)*\/(?:etc|usr|var|bin|lib(?:64)?|boot|sbin|opt|root|sys|proc|dev)(?:\/|\s|$)/ },
   { name: 'win_del_force', pattern: /(?:^|[;&|]\s*)del\s+\/f\s+\/s/ },
   { name: 'win_rd_recursive', pattern: /(?:^|[;&|]\s*)(?:rd|rmdir)\s+(?:.*\s)?\/s\b/i },
   { name: 'win_del_any', pattern: /(?:^|[;&|]\s*)del\s+(?:.*\s)?\/[qsf]\b/i },
@@ -683,6 +692,249 @@ const PIPE_INTO_SHELL =
 // cannot walk forever.
 const MAX_PAYLOAD_DEPTH = 4;
 
+// A destructive payload can arrive BASE64-ENCODED, so the text the guard sees
+// never names the command. Port of guard.py's decoder: only a blob a printing
+// command pipes into a decoder, a `.b64` file, or a herestring is read, and
+// only decoded UTF-8 printable text is inspected (never executed).
+const B64_DECODER =
+  '(?:base64\\s+(?:-d|--decode|-decode)\\b|' +
+  'openssl\\s+(?:enc|base64)\\s+(?:-d|--decode|-decode)(?:\\s+-base64)?)';
+const B64_BLOB = "(?:'[^']*'|\"[^\"]*\"|[A-Za-z0-9+/= \\t_-]+)";
+const B64_FILE = "(?<file>[^\\s|;&'\"]+\\.b64(?:\\.txt)?)";
+const B64_PRINTED = new RegExp(
+  '(?:^|[;&|\\n\'"])\\s*(?:echo|printf)\\s+(?<blob>' +
+    B64_BLOB + ')\\s*\\|\\s*' + B64_DECODER,
+  'gi'
+);
+const B64_CAT_FILE = new RegExp(
+  '(?:^|[;&|\\n])\\s*cat\\s+' + B64_FILE + '\\s*\\|\\s*' + B64_DECODER,
+  'gi'
+);
+const B64_ARG_FILE = new RegExp(B64_DECODER + '\\s+' + B64_FILE, 'gi');
+const B64_HERESTRING = new RegExp(
+  B64_DECODER + '\\s*<<<\\s*(?<blob>' + B64_BLOB + ')',
+  'gi'
+);
+
+// Port of guard.py's decode_base64_payloads(): strips whitespace/quotes,
+// repairs missing padding, accepts the URL-safe alphabet, decodes UTF-8 and
+// keeps only printable text, de-duplicated and capped at five.
+function decodeBase64Payloads(command) {
+  const blobs = [];
+  B64_PRINTED.lastIndex = 0;
+  for (const match of command.matchAll(B64_PRINTED)) {
+    blobs.push(match.groups.blob);
+  }
+  B64_HERESTRING.lastIndex = 0;
+  for (const match of command.matchAll(B64_HERESTRING)) {
+    blobs.push(match.groups.blob);
+  }
+  for (const pattern of [B64_CAT_FILE, B64_ARG_FILE]) {
+    pattern.lastIndex = 0;
+    for (const match of command.matchAll(pattern)) {
+      try {
+        blobs.push(fs.readFileSync(match.groups.file, 'utf8'));
+      } catch {
+        // A missing or unreadable file cannot be decoded.
+      }
+    }
+  }
+  const decoded = [];
+  for (const blob of blobs) {
+    const cleaned = blob.replace(/[\s'"]/g, '');
+    if (!cleaned) continue;
+    const padded = cleaned + '='.repeat((4 - (cleaned.length % 4)) % 4);
+    if (!/^[A-Za-z0-9+/=_-]+$/.test(padded)) continue;
+    let raw;
+    try {
+      const normalized = padded.replace(/-/g, '+').replace(/_/g, '/');
+      raw = NodeBuffer.from(normalized, 'base64');
+    } catch {
+      continue;
+    }
+    if (!raw.length) continue;
+    const text = raw.toString('utf8');
+    if (!text || text.includes('\uFFFD')) continue;
+    if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)) continue;
+    if (!decoded.includes(text)) decoded.push(text);
+    if (decoded.length >= 5) break;
+  }
+  return decoded;
+}
+
+// A shell variable that holds a command: `C='rm -fr /opt/'` assigned at command
+// position, then expanded as `$C` at command position. Only variables expanded
+// as a command are read, so `MSG='rm -rf /'; echo $MSG` stays data.
+const VAR_ASSIGN =
+  /(?:^|[;&|\n]\s*)(?:(?:sudo|env|nice|nohup|command|time|export)\s+)*(?:\w+=\S*\s+)?(?<name>[A-Za-z_]\w*)=(?:'(?<single>[^']*)'|"(?<double>[^"]*)"|(?<bare>[^\s;&|]+))/g;
+const VAR_EXPAND =
+  /(?:^|[;&|\n]\s*)(?:(?:sudo|env|nice|nohup|command|time)\s+(?:\w+=\S*\s+)*)?\$\{?(?<name>[A-Za-z_]\w*)\}?/g;
+
+function variablePayloads(masked) {
+  if (!masked.includes('$')) return [];
+  const values = new Map();
+  VAR_ASSIGN.lastIndex = 0;
+  for (const match of masked.matchAll(VAR_ASSIGN)) {
+    let value;
+    if (match.groups.single !== undefined) value = match.groups.single;
+    else if (match.groups.double !== undefined) value = match.groups.double;
+    else value = match.groups.bare;
+    if (value !== undefined) values.set(match.groups.name, value);
+  }
+  if (values.size === 0) return [];
+  const payloads = [];
+  VAR_EXPAND.lastIndex = 0;
+  for (const match of masked.matchAll(VAR_EXPAND)) {
+    const value = values.get(match.groups.name);
+    if (value) payloads.push(value);
+  }
+  return payloads;
+}
+
+// Port of guard.py's inside_quote(): True when `index` sits inside a quoted
+// span of `text`.
+function insideQuote(text, index) {
+  let quote = null;
+  for (let cursor = 0; cursor < index; cursor += 1) {
+    const char = text[cursor];
+    if (quote === null) {
+      if (char === "'" || char === '"') quote = char;
+    } else if (quote === "'") {
+      if (char === "'") quote = null;
+    } else {
+      if (char === '\\' && cursor + 1 < index) {
+        cursor += 1;
+        continue;
+      }
+      if (char === '"') quote = null;
+    }
+  }
+  return quote !== null;
+}
+
+// Port of guard.py's eval_payloads(): read `eval` arguments from the UNMASKED
+// command at command position, so a separator inside the argument does not get
+// blanked; a match whose keyword sits inside quotes stays data.
+function evalPayloadsRaw(command) {
+  if (!/eval/i.test(command)) return [];
+  const payloads = [];
+  EVAL_ARGUMENT.lastIndex = 0;
+  for (const match of command.matchAll(EVAL_ARGUMENT)) {
+    const keyword = match.index + match[0].toLowerCase().indexOf('eval');
+    if (insideQuote(command, keyword)) continue;
+    const quote = match.groups.q;
+    const start = match.index + match[0].length;
+    if (quote) {
+      const dialect = dialectOf('bash', quote);
+      const found = findClosingQuote(
+        command,
+        start,
+        quote,
+        dialect.escape,
+        dialect.doubled
+      );
+      if (found) {
+        payloads.push(
+          unescapePayload(
+            command.slice(start, found[0]),
+            dialect.escape,
+            dialect.escapable
+          )
+        );
+      }
+    } else {
+      let runEnd = start;
+      while (runEnd < command.length && !';&|\n'.includes(command[runEnd])) runEnd += 1;
+      payloads.push(unescapePayload(command.slice(start, runEnd), '\\', null));
+    }
+  }
+  return payloads;
+}
+
+// Port of guard.py's expand_brace_tokens(): expand unquoted `{a,b,c}` shell
+// brace groups into space-separated words for inspection only.
+function expandBraceTokens(command) {
+  let out = '';
+  let index = 0;
+  let quote = null;
+  while (index < command.length) {
+    const char = command[index];
+    if (quote === null) {
+      if (char === "'" || char === '"') {
+        quote = char;
+        out += char;
+        index += 1;
+        continue;
+      }
+      if (char === '\\' && index + 1 < command.length) {
+        out += command.slice(index, index + 2);
+        index += 2;
+        continue;
+      }
+      if (char === '{') {
+        const end = command.indexOf('}', index + 1);
+        if (end !== -1) {
+          const body = command.slice(index + 1, end);
+          if (body.includes(',') && !/[\s'{}"]/.test(body)) {
+            out += body.split(',').join(' ');
+            index = end + 1;
+            continue;
+          }
+        }
+      }
+      out += char;
+      index += 1;
+      continue;
+    }
+    out += char;
+    if (quote === "'") {
+      if (char === "'") quote = null;
+    } else {
+      if (char === '\\' && index + 1 < command.length) {
+        out += command[index + 1];
+        index += 2;
+        continue;
+      }
+      if (char === '"') quote = null;
+    }
+    index += 1;
+  }
+  return out;
+}
+
+// Port of guard.py's split_command_lines(): split at unquoted newlines, keeping
+// a quoted span on one line.
+function splitCommandLines(command) {
+  const lines = [];
+  let start = 0;
+  let quote = null;
+  let index = 0;
+  while (index < command.length) {
+    const char = command[index];
+    if (quote === null) {
+      if (char === "'" || char === '"') quote = char;
+      else if (char === '\\' && index + 1 < command.length) {
+        index += 2;
+        continue;
+      } else if (char === '\n') {
+        lines.push(command.slice(start, index));
+        start = index + 1;
+      }
+    } else if (quote === "'") {
+      if (char === "'") quote = null;
+    } else {
+      if (char === '\\' && index + 1 < command.length) {
+        index += 2;
+        continue;
+      }
+      if (char === '"') quote = null;
+    }
+    index += 1;
+  }
+  lines.push(command.slice(start));
+  return lines;
+}
+
 // Port of guard.py's quoted_spans(): the contents of each quoted span, with the
 // quote characters removed.
 function quotedSpans(text) {
@@ -745,6 +997,13 @@ function executablePayloads(masked) {
     const words = inputSide.split(/\s+/).filter(Boolean);
     if (words.length > 1) payloads.push(words.slice(1).join(' '));
   }
+  const lowered = masked.toLowerCase();
+  if (lowered.includes('base64') || lowered.includes('openssl')) {
+    payloads.push(...decodeBase64Payloads(masked));
+  }
+  if (masked.includes('$')) {
+    payloads.push(...variablePayloads(masked));
+  }
   return payloads;
 }
 
@@ -755,16 +1014,37 @@ function executablePayloads(masked) {
 function findDestructive(command, depth = 0) {
   const unwrapped = unwrapCommandWrappers(command);
   const normalized = normalizeCommand(unwrapped);
-  for (const raw of [unwrapped, normalized]) {
+  const candidates =
+    normalized === unwrapped ? [unwrapped] : [unwrapped, normalized];
+  for (const raw of candidates) {
     if (!raw) continue;
-    const candidate = maskSeparatorQuotes(raw);
-    const hit = checkPatterns(BLOCK_PATTERNS, candidate);
-    if (hit) return hit;
-    if (depth < MAX_PAYLOAD_DEPTH) {
-      for (const payload of executablePayloads(candidate)) {
-        if (!payload) continue;
-        const nested = findDestructive(payload, depth + 1);
-        if (nested) return nested;
+    const variants = [raw];
+    const expanded = expandBraceTokens(raw);
+    if (expanded !== raw) variants.push(expanded);
+    for (const variant of variants) {
+      const candidate = maskSeparatorQuotes(variant);
+      const texts = [candidate];
+      for (const line of splitCommandLines(candidate)) {
+        const stripped = line.trim();
+        if (stripped && !texts.includes(stripped)) texts.push(stripped);
+      }
+      for (const text of texts) {
+        const hit = checkPatterns(BLOCK_PATTERNS, text);
+        if (hit) return hit;
+        if (depth < MAX_PAYLOAD_DEPTH) {
+          for (const payload of executablePayloads(text)) {
+            if (!payload) continue;
+            const nested = findDestructive(payload, depth + 1);
+            if (nested) return nested;
+          }
+        }
+      }
+      if (depth < MAX_PAYLOAD_DEPTH) {
+        for (const payload of evalPayloadsRaw(variant)) {
+          if (!payload) continue;
+          const nested = findDestructive(payload, depth + 1);
+          if (nested) return nested;
+        }
       }
     }
   }
@@ -844,7 +1124,13 @@ process.stdin.on('end', () => {
     //     find_secret() on the raw command: a key pasted onto a command line is
     //     the same leak as one written to a file, and Kilo used not to scan
     //     commands at all. File contents stay secret-scan.js's job (a warning).
-    const secret = checkSecretPatterns(command);
+    let secret = checkSecretPatterns(command);
+    if (!secret) {
+      for (const decoded of decodeBase64Payloads(maskSeparatorQuotes(command))) {
+        secret = checkSecretPatterns(decoded);
+        if (secret) break;
+      }
+    }
     if (secret) {
       process.stderr.write(
         `\n[GateGuard] BLOCKED: possible secret '${secret.name}' in command. ` +

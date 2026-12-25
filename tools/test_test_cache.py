@@ -848,3 +848,24 @@ def test_sysmon_fast_path_merge_matches_context_fragment_merge():
     assert fast_files["a.py"] == 75.0
     assert fast_files["b.py"] == 50.0
     assert fast_overall == 66.67
+
+
+def test_filter_stale_fragments_drops_mismatched_statement_counts():
+    stale_hit = {
+        "statements": {"target.py": 2, "other.py": 4},
+        "executed": {"target.py": [10, 20], "other.py": [1, 2]},
+    }
+    fresh_fragment = {
+        "statements": {"target.py": 3, "other.py": 4},
+        "executed": {"target.py": [1, 2, 3], "other.py": [3]},
+    }
+    current_statements = {"target.py": 3, "other.py": 4}
+
+    cleaned_hits = test_cache.filter_stale_fragments([stale_hit], current_statements)
+    files_coverage, overall, _ = test_cache.merge_fragments(
+        cleaned_hits + [fresh_fragment]
+    )
+
+    assert files_coverage["target.py"] == 100.0
+    assert files_coverage["other.py"] == 75.0
+    assert overall == 85.71

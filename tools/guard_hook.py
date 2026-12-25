@@ -210,13 +210,14 @@ _B64_DECODER = (
     r"|openssl\s+(?:enc|base64)\s+(?:-d|--decode|-decode)(?:\s+-base64)?)"
 )
 # A quoted blob (the common spelling) or a bare one. Base64 is its own alphabet,
-# so nothing else can be mistaken for a blob.
-_B64_BLOB = r"(?:'[^']*'|\"[^\"]*\"|[A-Za-z0-9+/=\s_-]+)"
+# so nothing else can be mistaken for a blob. Only horizontal whitespace is
+# allowed so a newline ends the blob instead of swallowing the next line.
+_B64_BLOB = r"(?:'[^']*'|\"[^\"]*\"|[A-Za-z0-9+/= \t_-]+)"
 # Only a file that NAMES itself base64 is read: an arbitrary path would make the
 # guard read files a command only mentions.
 _B64_FILE = r"(?P<file>[^\s|;&'\"]+\.b64(?:\.txt)?)"
 _B64_PRINTED = re.compile(
-    rf"(?:^|[;&|\n])\s*(?:echo|printf)\s+(?P<blob>{_B64_BLOB})\s*\|\s*{_B64_DECODER}",
+    rf"(?:^|[;&|\n'\"])\s*(?:echo|printf)\s+(?P<blob>{_B64_BLOB})\s*\|\s*{_B64_DECODER}",
     re.I,
 )
 _B64_CAT_FILE = re.compile(
@@ -308,6 +309,43 @@ def decode_base64_payloads(command: str) -> list[str]:
     return decoded
 
 
+# A shell variable that holds a command: `C='rm -fr /opt/'` assigned at command
+# position, then expanded as `$C` at command position. Only variables expanded
+# as a command are read, so `MSG='rm -rf /'; echo $MSG` stays search/output data.
+_VAR_ASSIGN = re.compile(
+    r"(?:^|[;&|\n]\s*)(?:(?:sudo|env|nice|nohup|command|time|export)\s+)*"
+    r"(?:\w+=\S*\s+)?(?P<name>[A-Za-z_]\w*)="
+    r"(?:'(?P<single>[^']*)'|\"(?P<double>[^\"]*)\"|(?P<bare>[^\s;&|]+))"
+)
+_VAR_EXPAND = re.compile(
+    r"(?:^|[;&|\n]\s*)(?:(?:sudo|env|nice|nohup|command|time)\s+"
+    r"(?:\w+=\S*\s+)*)?\$\{?(?P<name>[A-Za-z_]\w*)\}?"
+)
+
+
+def variable_payloads(masked: str) -> list[str]:
+    """Return values of variables a command expands as a command."""
+    if "$" not in masked:
+        return []
+    values: dict[str, str] = {}
+    for match in _VAR_ASSIGN.finditer(masked):
+        value = match.group("single")
+        if value is None:
+            value = match.group("double")
+        if value is None:
+            value = match.group("bare")
+        if value is not None:
+            values[match.group("name")] = value
+    if not values:
+        return []
+    payloads: list[str] = []
+    for match in _VAR_EXPAND.finditer(masked):
+        value = values.get(match.group("name"))
+        if value:
+            payloads.append(value)
+    return payloads
+
+
 def executable_payloads(masked: str) -> list[str]:
     """Command text a masked command runs without naming it.
 
@@ -359,7 +397,144 @@ def executable_payloads(masked: str) -> list[str]:
     # way, and the caller bounds it by MAX_PAYLOAD_DEPTH. It is not executed.
     if "base64" in lowered or "openssl" in lowered:
         payloads.extend(decode_base64_payloads(masked))
+    if "$" in masked:
+        payloads.extend(variable_payloads(masked))
     return payloads
+
+
+def inside_quote(text: str, index: int) -> bool:
+    """True when `index` sits inside a quoted span of `text`."""
+    quote: str | None = None
+    cursor = 0
+    while cursor < index:
+        char = text[cursor]
+        if quote is None:
+            if char in "'\"":
+                quote = char
+        elif quote == "'":
+            if char == "'":
+                quote = None
+        else:
+            if char == "\\" and cursor + 1 < index:
+                cursor += 2
+                continue
+            if char == '"':
+                quote = None
+        cursor += 1
+    return quote is not None
+
+
+def eval_payloads(command: str) -> list[str]:
+    """Read `eval` arguments from the UNMASKED command at command position.
+
+    `mask_separator_quotes` blanks a quoted span that holds a separator, which
+    would erase `eval 'echo ok; rm -rf /'`. Read eval from the raw text instead,
+    but skip a match whose `eval` keyword sits inside quotes so a search string
+    naming it stays data.
+    """
+    if "eval" not in command.lower():
+        return []
+    payloads: list[str] = []
+    for match in _EVAL_ARGUMENT.finditer(command):
+        keyword = match.start() + match.group(0).lower().index("eval")
+        if inside_quote(command, keyword):
+            continue
+        quote = match.group("q")
+        if quote:
+            escape, doubled, escapable = dialect_of("bash", quote)
+            found = find_closing_quote(command, match.end(), quote, escape, doubled)
+            if found:
+                payloads.append(
+                    unescape_payload(command[match.end() : found[0]], escape, escapable)
+                )
+        else:
+            run_end = match.end()
+            while run_end < len(command) and command[run_end] not in ";&|\n":
+                run_end += 1
+            payloads.append(
+                unescape_payload(command[match.end() : run_end], "\\", None)
+            )
+    return payloads
+
+
+def expand_brace_tokens(command: str) -> str:
+    """Expand unquoted `{a,b,c}` shell brace groups into space-separated words.
+
+    Read-only inspection: `{rm,/dev/,-fr}` runs `rm /dev/ -fr`, so the block
+    patterns must see the expanded words. A quoted brace group stays literal.
+    """
+    out: list[str] = []
+    index = 0
+    quote: str | None = None
+    while index < len(command):
+        char = command[index]
+        if quote is None:
+            if char in "'\"":
+                quote = char
+                out.append(char)
+                index += 1
+                continue
+            if char == "\\" and index + 1 < len(command):
+                out.append(command[index : index + 2])
+                index += 2
+                continue
+            if char == "{":
+                end = command.find("}", index + 1)
+                if end != -1:
+                    body = command[index + 1 : end]
+                    if "," in body and not any(
+                        ch.isspace() or ch in "'{}\"" for ch in body
+                    ):
+                        out.append(" ".join(body.split(",")))
+                        index = end + 1
+                        continue
+            out.append(char)
+            index += 1
+            continue
+        out.append(char)
+        if quote == "'":
+            if char == "'":
+                quote = None
+        else:
+            if char == "\\" and index + 1 < len(command):
+                out.append(command[index + 1])
+                index += 2
+                continue
+            if char == '"':
+                quote = None
+        index += 1
+    return "".join(out)
+
+
+def split_command_lines(command: str) -> list[str]:
+    """Split at unquoted newlines, keeping a quoted span on one line."""
+    lines: list[str] = []
+    start = 0
+    index = 0
+    quote: str | None = None
+    while index < len(command):
+        char = command[index]
+        if quote is None:
+            if char in "'\"":
+                quote = char
+            elif char == "\\" and index + 1 < len(command):
+                index += 2
+                continue
+            elif char == "\n":
+                lines.append(command[start:index])
+                start = index + 1
+        elif quote == "'":
+            if char == "'":
+                quote = None
+        else:
+            if char == "\\" and index + 1 < len(command):
+                index += 2
+                continue
+            if char == '"':
+                quote = None
+        index += 1
+    lines.append(command[start:])
+    return lines
 
 
 def unwrap_command_wrappers(command: str) -> str:
@@ -622,17 +797,35 @@ def find_destructive(command: str, depth: int = 0) -> str | None:
     for raw in candidates:
         if not raw:
             continue
-        candidate = mask_separator_quotes(raw)
-        for name, pattern in BLOCK_PATTERNS:
-            if pattern.search(candidate):
-                return name
-        if depth < MAX_PAYLOAD_DEPTH:
-            for payload in executable_payloads(candidate):
-                if not payload:
-                    continue
-                hit = find_destructive(payload, depth + 1)
-                if hit:
-                    return hit
+        variants = [raw]
+        expanded = expand_brace_tokens(raw)
+        if expanded != raw:
+            variants.append(expanded)
+        for variant in variants:
+            candidate = mask_separator_quotes(variant)
+            texts = [candidate]
+            for line in split_command_lines(candidate):
+                stripped = line.strip()
+                if stripped and stripped not in texts:
+                    texts.append(stripped)
+            for text in texts:
+                for name, pattern in BLOCK_PATTERNS:
+                    if pattern.search(text):
+                        return name
+                if depth < MAX_PAYLOAD_DEPTH:
+                    for payload in executable_payloads(text):
+                        if not payload:
+                            continue
+                        hit = find_destructive(payload, depth + 1)
+                        if hit:
+                            return hit
+            if depth < MAX_PAYLOAD_DEPTH:
+                for payload in eval_payloads(variant):
+                    if not payload:
+                        continue
+                    hit = find_destructive(payload, depth + 1)
+                    if hit:
+                        return hit
     return None
 
 

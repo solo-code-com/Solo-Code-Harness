@@ -41,7 +41,9 @@ _PS_CMD = (
 # The separator is `\s+`, OR a zero-width boundary at end-of-command. Keeping the
 # space inside the flag body made the flags-before-target patterns work but left
 # `rm / -rf` (flags last) unmatched -- there is no trailing space to consume.
-_RM_FLAG = r"(?:-[a-zA-Z]*[rRfF][a-zA-Z]*|--(?:recursive|force)|--)"
+# A flag may be quoted in the shell (`rm "-rf"`, `chown "-R"`), so the quote
+# is allowed around the token without changing which flags are destructive.
+_RM_FLAG = r"(?:['\"]?(?:-[a-zA-Z]*[rRfF][a-zA-Z]*|--(?:recursive|force)|--)['\"]?)"
 _RM_FLAGS = rf"(?:{_RM_FLAG}(?:\s+|(?=[;&|\n]|$)))+"
 # A path that resolves to a filesystem root: `/`, `//`, `/./`, `/.`, `/../`, plus
 # the Windows `C:/` and git-bash `/c/` spellings. Matching a bare `/` let
@@ -87,7 +89,7 @@ BLOCK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "rm_flags_after_target",
         re.compile(
-            rf"{_RM_CMD}(?:[-\w]+\s+)*{_TARGET_PATH}\s+(?:[-\w]+\s+)*{_RM_FLAGS}"
+            rf"{_RM_CMD}(?:['\"]?[-\w]+['\"]?\s+)*{_TARGET_PATH}\s+(?:['\"]?[-\w]+['\"]?\s+)*{_RM_FLAGS}"
         ),
     ),
     ("rm_home", re.compile(rf"{_RM_CMD}{_RM_FLAGS}~")),
@@ -149,6 +151,13 @@ BLOCK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         re.compile(
             r"(?:^|[;&|]\s*)git\s+(?:-C\s+\S+\s+|-c\s+\S+\s+|--\S+\s+)*reset\b[^&|;\n]*--ha(?:rd?)?"
         ),
+    ),
+    # A shell fork bomb: `:(){ : | : & };:`. Any wrapper or quoting that runs
+    # the function definition still contains the shape, so this is unanchored
+    # and tolerates the spacing variants an obfuscator inserts.
+    (
+        "fork_bomb",
+        re.compile(r":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"),
     ),
     ("drop_table", re.compile(r"DROP\s+(?:TABLE|DATABASE)", re.I)),
     ("truncate_table", re.compile(r"TRUNCATE\s+TABLE", re.I)),
@@ -228,7 +237,7 @@ BLOCK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "chmod_chown_system",
         re.compile(
-            r"(?:chmod|chown)\s+-R\s+(?:[^/\s]+\s+)*/(?:etc|usr|var|bin|lib(?:64)?|boot|sbin|opt|root|sys|proc|dev)(?:/|\s|$)"
+            r"(?:chmod|chown)\s+['\"]?-R['\"]?\s+(?:[^/\s]+\s+)*/(?:etc|usr|var|bin|lib(?:64)?|boot|sbin|opt|root|sys|proc|dev)(?:/|\s|$)"
         ),
     ),
     # noqa: S108 -- this is a regex fragment matching the literal path, not a

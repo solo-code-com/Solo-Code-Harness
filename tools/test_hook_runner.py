@@ -297,7 +297,7 @@ def test_the_runner_materialises_mirrors_before_it_snapshots(tmp_path, monkeypat
     assert "snapshot" in order
 
 
-def test_the_runner_starts_when_python_runs_it_as_a_script():
+def test_the_runner_starts_when_python_runs_it_as_a_script(tmp_path):
     """pre-commit runs `python tools/hook_runner.py`, where `tools` is not importable.
 
     A unit test that monkeypatches the mirror helper proves nothing about that: the
@@ -305,19 +305,27 @@ def test_the_runner_starts_when_python_runs_it_as_a_script():
     first line of main() by the local `from tools import generate_harness`. Only a real
     subprocess reproduces it.
 
-    `--only review-advisory` is used rather than `--list` because `main()` returns at
-    `--list` before the helper is called - measured, that invocation passes on the
-    broken code and would make this test inert. `--only` does not return early, and the
-    advisory gate always exits 0, so the run is deterministic and costs ~0.3 s.
+    Running with `sys.path[0] == tools/` and `PYTHONPATH=""` reproduces the same
+    import context, while `root=tmp_path` keeps `ensure_mirrors_if_stale` from
+    rewriting `.kilo/mirror-manifest.json` on the real checkout during parallel
+    xdist runs (which left `.tmp` files behind and tripped boundary audit).
     """
+    program = (
+        "import pathlib, sys; "
+        "sys.path.insert(0, sys.argv[1]); "
+        "import hook_runner; "
+        "raise SystemExit(hook_runner.main("
+        "['--only', 'review-advisory'], root=pathlib.Path(sys.argv[2])))"
+    )
     result = subprocess.run(
         [
             sys.executable,
-            str(ROOT / "tools" / "hook_runner.py"),
-            "--only",
-            "review-advisory",
+            "-c",
+            program,
+            str(ROOT / "tools"),
+            str(tmp_path),
         ],
-        cwd=ROOT,
+        cwd=tmp_path,
         capture_output=True,
         text=True,
         encoding="utf-8",

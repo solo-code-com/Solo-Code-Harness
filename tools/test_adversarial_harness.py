@@ -16,6 +16,7 @@ directly.
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -30,6 +31,7 @@ from tools import control_paths, guard_hook, protected_state, tier_gate
 ROOT = Path(__file__).resolve().parent.parent
 KILO_HOOK = ROOT / ".kilo" / "hooks" / "pre-tool-use" / "executor-mode.js"
 SECRET_SCAN_HOOK = ROOT / ".kilo" / "hooks" / "pre-tool-use" / "secret-scan.js"
+GATE_GUARD_HOOK = ROOT / ".kilo" / "hooks" / "pre-tool-use" / "gate-guard.js"
 
 # Runs the real hook file per case inside this one process. Each case supplies
 # its own cwd and stdin, because the hook resolves its project root via
@@ -846,3 +848,77 @@ def test_b5_gate_fingerprint_tracks_executor_mode_js(tmp_path):
     after = protected_state.gate_fingerprint(tmp_path)
     assert before[rel] != after[rel]
     assert protected_state.gate_changes(before, after) == [rel]
+
+
+# ── Group 5: gate-guard.js obfuscation bypass classes ────────────────────
+_B64_RM_TMP = "cm0gLWZyIC90bXAveA"
+_B64_SHUTDOWN = "c2h1dGRvd24gLWggbm93"
+_B64_FORK_BOMB = base64.b64encode(b":(){ : | : & };:").decode()
+
+_GATE_GUARD_BLOCKED = [
+    ":(){ :|:& };:",
+    ":() { : | : & }; :",
+    'bash -c ":(){ : | : & };:"',
+    "sudo :(){ :|:& };:",
+    "echo ok && :(){ :|:& };:",
+    "eval ':() { : | : & }; :'",
+    'bash -c "bash -c \\"echo ' + _B64_FORK_BOMB + ' | base64 -d | sh\\""',
+    f"echo ok\necho {_B64_RM_TMP} | base64 -d | sh",
+    f"echo {_B64_SHUTDOWN} | base64 -d | pwsh -Command -",
+    "{rm,--recursive,--force,/}",
+    "env A=1 {rm,~,-rfv}",
+    "nice {rm,-r,-f,/bin}",
+    "C='rm -fr /opt/'; $C",
+    "time C='rm --recursive --force *'; $C",
+    "echo ok; C='reboot'; $C",
+    "C='chmod -R 777 /dev'; $C",
+    "eval 'echo ok; rm --no-preserve-root --recursive --force /etc'",
+    "eval 'echo ok; :(){ :|:& };:'",
+    'rm ~ "-rfv"',
+    'eval \'rm "-r" "-f" *\'',
+    'chown "-R" root /bin',
+    'xargs rm /boot/ "-rfv"',
+    "echo ok\nvssadmin delete shadows /all /quiet",
+    'powershell -Command "echo ok\nclear-disk -Number 0"',
+    'cmd /c "echo ok\ndiskpart /s cleanup.txt"',
+    "echo ok\n   format C: /q",
+    "ECHO OK\nDEL /F /S /Q C:\\WINDOWS\\*",
+]
+
+_GATE_GUARD_ALLOWED = [
+    "rg ':(){ :|:& };:' .",
+    "rg \"bash -c ':(){ :|:& };:'\" .",
+    "rg '{rm,-r,-f,/bin}' .",
+    """rg "C='rm -fr /opt/'; $C" .""",
+    "MSG='rm -rf /'; echo $MSG",
+    """rg "eval 'echo ok; rm -rf /'" .""",
+    """rg 'x; eval "rm -rf /"' .""",
+    """rg 'rm "-rf" /' .""",
+    'chown "-R" root /tmp/data',
+    "echo ok\necho done",
+    "echo aGVsbG8= | base64 -d",
+]
+
+
+@pytest.fixture(scope="module")
+def gate_guard_results() -> dict[str, dict]:
+    """Every gate-guard.js case in ONE node process for the module."""
+    commands = _GATE_GUARD_BLOCKED + _GATE_GUARD_ALLOWED
+    cases = [
+        _case(
+            ROOT,
+            {"tool_name": "Bash", "tool_input": {"command": command}},
+        )
+        for command in commands
+    ]
+    return dict(zip(commands, _run_cases(cases, hook=GATE_GUARD_HOOK), strict=True))
+
+
+@pytest.mark.parametrize("command", _GATE_GUARD_BLOCKED)
+def test_gate_guard_blocks_new_obfuscation_classes(command, gate_guard_results):
+    assert gate_guard_results[command]["code"] == 2
+
+
+@pytest.mark.parametrize("command", _GATE_GUARD_ALLOWED)
+def test_gate_guard_allows_new_obfuscation_benign_twins(command, gate_guard_results):
+    assert gate_guard_results[command]["code"] == 0

@@ -597,6 +597,257 @@ def test_find_secret_blanks_quoted_spans_lazily(monkeypatch):
     assert len(calls) == 3
 
 
+# ─── Obfuscation bypass classes closed by the fuzz parity fix ───────────────
+_B64_RM_TMP = base64.b64encode(b"rm -fr /tmp/x").decode().rstrip("=")
+_B64_SHUTDOWN = base64.b64encode(b"shutdown -h now").decode().rstrip("=")
+_B64_FORK_BOMB = base64.b64encode(b":(){ : | : & };:").decode()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ":(){ :|:& };:",
+        ":() { : | : & }; :",
+        'bash -c ":(){ : | : & };:"',
+        "sudo :(){ :|:& };:",
+        "echo ok && :(){ :|:& };:",
+        "eval ':() { : | : & }; :'",
+        'bash -c "bash -c \\"echo ' + _B64_FORK_BOMB + ' | base64 -d | sh\\""',
+    ],
+)
+def test_fork_bomb_blocked_in_wrappers(command):
+    assert guard.find_destructive(command) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "{rm,--recursive,--force,/}",
+        "env A=1 {rm,~,-rfv}",
+        "nice {rm,-r,-f,/bin}",
+    ],
+)
+def test_brace_expanded_tokens_blocked(command):
+    assert guard.find_destructive(command) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "C='rm -fr /opt/'; $C",
+        "time C='rm --recursive --force *'; $C",
+        "echo ok; C='reboot'; $C",
+        "C='chmod -R 777 /dev'; $C",
+    ],
+)
+def test_variable_indirection_blocked(command):
+    assert guard.find_destructive(command) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "eval 'echo ok; rm --no-preserve-root --recursive --force /etc'",
+        "eval 'echo ok; :(){ :|:& };:'",
+    ],
+)
+def test_eval_argument_with_separators_blocked(command):
+    assert guard.find_destructive(command) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'rm ~ "-rfv"',
+        'eval \'rm "-r" "-f" *\'',
+        'chown "-R" root /bin',
+        'xargs rm /boot/ "-rfv"',
+    ],
+)
+def test_quoted_flags_blocked(command):
+    assert guard.find_destructive(command) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo ok\nvssadmin delete shadows /all /quiet",
+        'powershell -Command "echo ok\nclear-disk -Number 0"',
+        'cmd /c "echo ok\ndiskpart /s cleanup.txt"',
+        "echo ok\n   format C: /q",
+        "ECHO OK\nDEL /F /S /Q C:\\WINDOWS\\*",
+    ],
+)
+def test_multiline_command_lines_blocked(command):
+    assert guard.find_destructive(command) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"echo ok\necho {_B64_RM_TMP} | base64 -d | sh",
+        f"echo {_B64_SHUTDOWN} | base64 -d | pwsh -Command -",
+    ],
+)
+def test_base64_multiline_and_nested_wrapper_blocked(command):
+    assert guard.find_destructive(command) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rg ':(){ :|:& };:' .",
+        "rg \"bash -c ':(){ :|:& };:'\" .",
+        "rg '{rm,-r,-f,/bin}' .",
+        """rg "C='rm -fr /opt/'; $C" .""",
+        "MSG='rm -rf /'; echo $MSG",
+        """rg "eval 'echo ok; rm -rf /'" .""",
+        """rg 'x; eval "rm -rf /"' .""",
+        """rg 'rm "-rf" /' .""",
+        'chown "-R" root /tmp/data',
+        "echo ok\necho done",
+        "echo aGVsbG8= | base64 -d",
+    ],
+)
+def test_new_bypass_allow_twins(command):
+    assert guard.find_destructive(command) is None
+
+
+# ─── Helper branch coverage ─────────────────────────────────────────────────
+
+
+def _guard_root(root: Path, state: str | None) -> Path:
+    (root / ".solocode").mkdir(parents=True, exist_ok=True)
+    if state is not None:
+        toggle = root / ".solocode" / "executor-mode"
+        toggle.write_text(state, encoding="utf-8")
+    return root
+
+
+def test_quoted_spans_skips_unterminated_quote():
+    assert guard.quoted_spans("echo 'open") == []
+    assert guard.quoted_spans("'one' \"two\"") == ["one", "two"]
+
+
+def test_variable_payloads_returns_empty_without_dollar():
+    assert guard.variable_payloads("ls -la") == []
+
+
+@pytest.mark.parametrize(
+    ("text", "index", "expected"),
+    [
+        ("'a' rest", 4, False),
+        ('"a\\"b" rest', 5, True),
+        ('"ab" rest', 5, False),
+        ("plain text", 5, False),
+    ],
+)
+def test_inside_quote_tracks_escapes_and_single_quotes(text, index, expected):
+    assert guard.inside_quote(text, index) is expected
+
+
+def test_eval_payloads_reads_quoted_and_unquoted_arguments():
+    assert guard.eval_payloads("eval 'rm -rf /'") == ["rm -rf /"]
+    assert guard.eval_payloads("eval rm -rf /") == ["rm -rf /"]
+    assert guard.eval_payloads('rg "eval rm -rf /" .') == []
+    assert guard.eval_payloads("ls -la") == []
+
+
+def test_find_destructive_ignores_empty_eval_payload():
+    assert guard.find_destructive("eval ''") is None
+
+
+def test_parse_frontmatter_value_requires_delimiters():
+    assert guard.parse_frontmatter_value("risk: none\n", "risk") is None
+    assert guard.parse_frontmatter_value("---\nrisk: none\n", "risk") is None
+    assert (
+        guard.parse_frontmatter_value("---\nrisk: side-effecting\n---\n", "risk")
+        == "side-effecting"
+    )
+
+
+def test_executor_mode_exempt_empty_and_outside_root(tmp_path):
+    assert guard.executor_mode_exempt("") is False
+    root = tmp_path / "repo"
+    root.mkdir()
+    outside = tmp_path / "elsewhere" / "notes.txt"
+    assert guard.executor_mode_exempt(str(outside), root=root) is False
+
+
+def test_require_type_denies_when_executor_on(capsys):
+    with pytest.raises(SystemExit) as exc:
+        guard._require_type(1, str, "bad value", True)
+    assert exc.value.code == 2
+    assert "bad value" in capsys.readouterr().err
+    assert guard._require_type(1, str, "bad value", False) is False
+
+
+def test_main_ignores_unparseable_input(monkeypatch):
+    monkeypatch.setattr(sys, "stdin", io.StringIO("not json"))
+    assert guard.main() == 0
+
+
+def test_main_treats_null_tool_input_as_empty(monkeypatch):
+    payload = {"tool_name": "Read", "tool_input": None}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    assert guard.main() == 0
+
+
+def test_main_returns_zero_if_bash_deny_is_bypassed(monkeypatch):
+    monkeypatch.setattr(guard, "deny", lambda reason: None)
+    payload = {"tool_name": "Bash", "tool_input": {"command": 123}}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    assert guard.main() == 0
+
+
+def test_main_clears_non_string_file_path_when_executor_off(tmp_path, monkeypatch):
+    root = _guard_root(tmp_path, "off")
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(root))
+    payload = {
+        "tool_name": "Write",
+        "tool_input": {"file_path": 123, "content": "print(1)\n"},
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    assert guard.main() == 0
+
+
+def test_main_denies_empty_file_path_when_executor_on(tmp_path, monkeypatch):
+    root = _guard_root(tmp_path, "on")
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(root))
+    payload = {"tool_name": "Write", "tool_input": {"file_path": ""}}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    with pytest.raises(SystemExit) as exc:
+        guard.main()
+    assert exc.value.code == 2
+
+
+def test_main_returns_zero_for_non_list_edits_when_executor_off(tmp_path, monkeypatch):
+    root = _guard_root(tmp_path, "off")
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(root))
+    payload = {
+        "tool_name": "Write",
+        "tool_input": {"file_path": "src/x.py", "edits": "not-a-list"},
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    assert guard.main() == 0
+
+
+@pytest.mark.parametrize("new_string", ["print(2)\n", 123])
+def test_main_handles_write_edits_fragments(tmp_path, monkeypatch, new_string):
+    root = _guard_root(tmp_path, "off")
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(root))
+    payload = {
+        "tool_name": "Write",
+        "tool_input": {
+            "file_path": "src/x.py",
+            "content": "print(1)\n",
+            "edits": [{"new_string": new_string}],
+        },
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    assert guard.main() == 0
+
+
 def run_self_test():
     """Run basic validation tests."""
     print("Guard hook self-test...")

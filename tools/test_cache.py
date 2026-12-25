@@ -483,6 +483,53 @@ def prune(max_entries: int = MAX_ENTRIES, cache_dir: Path | None = None) -> None
         _unlink_quiet(cov_path)
 
 
+def filter_stale_fragments(
+    fragments: list[dict],
+    current_statements: dict[str, int],
+) -> list[dict]:
+    """Drop stale per-file executed lines when statement counts disagree.
+
+    Module-level lines executed during pytest collection land in every cached
+    test fragment. When a file is later edited without changing an unrelated
+    test's cache key, merging those old line numbers against the new statement
+    count can push covered lines above the file's statement total. Stripping
+    only the mismatched paths keeps valid cached coverage intact while letting
+    the fresh fragment supply the current version's lines.
+    """
+    if not current_statements:
+        return list(fragments)
+    cleaned: list[dict] = []
+    for fragment in fragments:
+        if not isinstance(fragment, dict):
+            continue
+        frag_statements = fragment.get("statements") or {}
+        frag_executed = fragment.get("executed") or {}
+        if not isinstance(frag_statements, dict) or not isinstance(frag_executed, dict):
+            cleaned.append(fragment)
+            continue
+        stale_paths = {
+            path
+            for path, old_count in frag_statements.items()
+            if path in current_statements and old_count != current_statements[path]
+        }
+        if not stale_paths:
+            cleaned.append(fragment)
+            continue
+        cleaned.append(
+            {
+                "statements": {
+                    p: c for p, c in frag_statements.items() if p not in stale_paths
+                },
+                "executed": {
+                    p: lines
+                    for p, lines in frag_executed.items()
+                    if p not in stale_paths
+                },
+            }
+        )
+    return cleaned
+
+
 def merge_fragments(
     fragments,
     collected_counts: dict[str, int] | None = None,
