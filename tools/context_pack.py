@@ -557,12 +557,13 @@ def _render_target(target: dict) -> str:
     return text
 
 
-def render_handoff(pack: dict) -> str:
+def render_handoff(pack: dict, *, compact: bool = False) -> str:
     """Render a pack as the deterministic text block a model boundary reads.
 
     Empty sections are omitted entirely, every field is flattened onto one
     line, and there is no trailing newline, so a JS port can match it byte for
-    byte.
+    byte. When `compact=True`, emits a minimal prompt-token version that keeps
+    branch/sha, targets, tier/executor, and a shortened verify hint.
     """
     header = "<handoff"
     for key in ("branch", "sha"):
@@ -573,24 +574,46 @@ def render_handoff(pack: dict) -> str:
 
     targets = [_render_target(target) for target in _as_list(pack.get("targets"))]
     if targets:
-        out.append("targets: " + " ; ".join(targets))
+        label = "t: " if compact else "targets: "
+        out.append(label + " ; ".join(targets))
 
     guards = pack.get("guards")
     if isinstance(guards, dict) and guards:
-        line = "guards: tier=" + _flat(guards.get("tier") or "")
-        line += " executor=" + _flat(guards.get("executor_mode") or "")
-        locked = [_flat(path) for path in _as_list(guards.get("locked_paths"))]
-        if locked:
-            line += " locked=" + ",".join(locked)
+        if compact:
+            line = (
+                "g: tier="
+                + _flat(guards.get("tier") or "")
+                + " exec="
+                + _flat(guards.get("executor_mode") or "")
+            )
+        else:
+            line = "guards: tier=" + _flat(guards.get("tier") or "")
+            line += " executor=" + _flat(guards.get("executor_mode") or "")
+            locked = [_flat(path) for path in _as_list(guards.get("locked_paths"))]
+            if locked:
+                line += " locked=" + ",".join(locked)
         out.append(line)
 
-    decisions = [_flat(entry) for entry in _as_list(pack.get("decisions"))]
-    if decisions:
-        out.append("decisions: " + " | ".join(decisions))
+    if not compact:
+        decisions = [_flat(entry) for entry in _as_list(pack.get("decisions"))]
+        if decisions:
+            out.append("decisions: " + " | ".join(decisions))
 
     verify = [_flat(entry) for entry in _as_list(pack.get("verify"))]
     if verify:
-        out.append("verify: " + " ; ".join(verify))
+        if compact:
+            short_verify = []
+            for entry in verify[:2]:
+                if len(entry) > 120:
+                    parts = entry.split()
+                    if len(parts) > 8:
+                        entry = " ".join(parts[:6]) + f" (+{len(parts) - 7} more) -q"
+                    else:
+                        entry = entry[:117] + "..."
+                short_verify.append(entry)
+            out.append("v: " + " ; ".join(short_verify))
+        else:
+            out.append("verify: " + " ; ".join(verify))
 
     out.append("</handoff>")
     return "\n".join(out)
@@ -726,6 +749,11 @@ def _cli_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="serialised size cap in characters (default: 1200)",
     )
+    parser.add_argument(
+        "--compact",
+        action="store_true",
+        help="render a minimal token-saving handoff block with --render",
+    )
     return parser
 
 
@@ -745,7 +773,7 @@ def main(argv: list[str] | None = None) -> int:
             loaded = read_path(path)
             if not _renderable(loaded, root):
                 return 0
-            print(render_handoff(loaded))
+            print(render_handoff(loaded, compact=args.compact))
         except Exception:  # noqa: BLE001 — a handoff must never break a session
             return 0
         return 0

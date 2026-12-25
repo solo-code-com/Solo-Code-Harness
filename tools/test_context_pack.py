@@ -1081,3 +1081,48 @@ def test_cli_write_validates_spec(capsys, tmp_path, monkeypatch):
         == 1
     )
     assert "cannot write pack" in capsys.readouterr().err
+
+
+def test_render_handoff_compact_shrinks_bloat():
+    long_verify = (
+        "python -m pytest " + " ".join(f"tools/test_m{i}.py" for i in range(15)) + " -q"
+    )
+    packed = {
+        "schema": 2,
+        "branch": "main",
+        "sha": "abc1234",
+        "targets": [{"path": "tools/a.py", "lines": [1, 20], "intent": "fix"}],
+        "guards": {
+            "tier": "client",
+            "executor_mode": "on",
+            "locked_paths": ["AGENTS.md", "CLAUDE.md", "opencode.json"],
+        },
+        "decisions": ["**Decision one (2026-12-01):** long prose here..."],
+        "verify": [long_verify, "x" * 130],
+    }
+    full = context_pack.render_handoff(packed)
+    compact = context_pack.render_handoff(packed, compact=True)
+    assert len(compact) < len(full)
+    assert "t: tools/a.py:1-20 fix" in compact
+    assert "g: tier=client exec=on" in compact
+    assert "decisions:" not in compact
+    assert "locked=" not in compact
+    assert "more) -q" in compact
+    assert "..." in compact
+
+
+def test_cli_render_compact_flag(tmp_path, capsys):
+    _fake_git(tmp_path)
+    branch, sha = context_pack._git_state(tmp_path)
+    packed = context_pack.pack(
+        branch=branch,
+        sha=sha,
+        targets=[{"path": "tools/a.py", "intent": "check"}],
+        decisions=["some settled decision"],
+        verify=["pytest -q"],
+    )
+    context_pack.write(packed, root=tmp_path)
+    assert context_pack.main(["--render", "--compact", "--root", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "t: tools/a.py check" in out
+    assert "decisions:" not in out
