@@ -571,6 +571,29 @@ def check_gemini(
     # Skill body content (frontmatter-agnostic — see check_skill_content docstring)
     issues.extend(check_skill_content(src, dst_skills, ".gemini/antigravity"))
 
+    # Antigravity launcher & Gemini role catalog
+    ps_launcher = ROOT / "antigravity-env.ps1"
+    if not ps_launcher.is_file():
+        issues.append("Missing Windows launcher: antigravity-env.ps1")
+
+    gemini_roles = ROOT / "tools" / "config" / "gemini-roles.json"
+    if not gemini_roles.is_file():
+        issues.append("Missing Gemini role config: tools/config/gemini-roles.json")
+    else:
+        try:
+            roles_data = json.loads(gemini_roles.read_text(encoding="utf-8"))
+            default_model = (
+                roles_data.get("default") if isinstance(roles_data, dict) else None
+            )
+            if not isinstance(default_model, str) or not default_model.startswith(
+                "gemini-"
+            ):
+                issues.append(
+                    "Invalid tools/config/gemini-roles.json: 'default' must start with 'gemini-'"
+                )
+        except (OSError, json.JSONDecodeError) as err:
+            issues.append(f"Invalid tools/config/gemini-roles.json: {err}")
+
     # Antigravity native discovery: .agents/skills (if present, must resolve to skills)
     agents_skills = ROOT / ".agents" / "skills"
     if agents_skills.exists():

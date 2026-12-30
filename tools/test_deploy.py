@@ -2263,3 +2263,13 @@ def test_deploy_zipapp_lock_format_copilot_cleanup_and_upgrade_banner(
     assert "Upgrade : 4.5.1 ->" in out
     assert "decision_check.py init ." in out
     assert not (full_target / ".copilot").exists()
+
+
+def test_antigravity_ps1_and_gemini_files_ship_on_deploy(tmp_path: Path):
+    assert "antigravity-env.ps1" in deploy.ROOT_FILES
+    target = tmp_path / "proj"
+    target.mkdir()
+    assert deploy.deploy(str(target), engine="gemini", assume_yes=True) == 0
+    assert (target / "antigravity-env.ps1").is_file()
+    assert (target / "tools" / "gemini_engine.py").is_file()
+    assert (target / "tools" / "config" / "gemini-roles.json").is_file()

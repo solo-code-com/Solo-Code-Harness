@@ -1323,6 +1323,11 @@ def _gemini_commands_fixture(tmp_path, src_commands, dst_commands):
         _write(src / "command" / f"{name}.md", "body\n")
     for name in dst_commands:
         _write(dst / "commands" / f"{name}.md", "body\n")
+    _write(tmp_path / "antigravity-env.ps1", "# launcher\n")
+    _write(
+        tmp_path / "tools" / "config" / "gemini-roles.json",
+        json.dumps({"default": "gemini-helium-medium"}),
+    )
     return src, dst
 
 
@@ -2688,3 +2693,32 @@ def test_garden_script_entrypoint(monkeypatch):
         runpy.run_path(str(garden.__file__), run_name="__main__")
 
     assert exc.value.code in (0, 1)
+
+
+def test_check_gemini_validates_launcher_and_gemini_roles(tmp_path, monkeypatch):
+    kilo, gem = _make_engines(tmp_path, gemini_commands=1)
+    (kilo / "instruction" / "instruction-a.md").write_text("body", encoding="utf-8")
+    (gem / "instruction").mkdir(parents=True)
+    (gem / "instruction" / "instruction-a.md").write_text("body", encoding="utf-8")
+    (kilo / "skill" / "skill-a" / "SKILL.md").write_text("# a\n", encoding="utf-8")
+    (gem / "skills" / "skill-a" / "SKILL.md").write_text("# a\n", encoding="utf-8")
+    (gem / "commands" / "command-a.md").write_text("body", encoding="utf-8")
+    (gem / "commands" / "cmd-0.md").unlink()
+
+    monkeypatch.setattr(garden, "ROOT", tmp_path)
+    issues = garden.check_gemini(kilo, gem)
+    assert any("antigravity-env.ps1" in i for i in issues)
+    assert any("gemini-roles.json" in i for i in issues)
+
+    (tmp_path / "antigravity-env.ps1").write_text("# launcher\n", encoding="utf-8")
+    (tmp_path / "tools" / "config").mkdir(parents=True)
+    (tmp_path / "tools" / "config" / "gemini-roles.json").write_text(
+        json.dumps({"default": "gemini-helium-medium"}), encoding="utf-8"
+    )
+    assert garden.check_gemini(kilo, gem) == []
+
+    (tmp_path / "tools" / "config" / "gemini-roles.json").write_text(
+        json.dumps({"default": "deepseek-v4"}), encoding="utf-8"
+    )
+    bad = garden.check_gemini(kilo, gem)
+    assert any("'default' must start with 'gemini-'" in i for i in bad)

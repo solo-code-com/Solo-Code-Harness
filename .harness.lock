@@ -11,9 +11,9 @@
 [harness]
 version = "5.1.1"
 source = "solo-code-io/solo-code-cli"
-generated_at = "2026-12-30T17:09:22Z"
+generated_at = "2026-12-30T17:16:56Z"
 mode = "root"
-content_fingerprint = "sha256:cc23cfbd05c04f543688cb8670b710793f2cc9d203543ea5a4af3815342301c4"
+content_fingerprint = "sha256:06283a6b3f2ac9d29bb21ab9c7867dc6b63b6be71e99b8dec160a6697109ab9c"
 # sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
 
 # --- ENGINE STATUS (v5.1.1) ---
@@ -308,6 +308,7 @@ files = [
     "Makefile",
     "pyproject.toml",
     "opencode-env.ps1",
+    "antigravity-env.ps1",
     "antigravity-env.sh",
     "opencode-env.sh",
     "init.sh",
