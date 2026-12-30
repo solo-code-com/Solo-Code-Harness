@@ -2007,3 +2007,42 @@ def test_antigravity_circuit_breaker_task_key_trip_quota_and_reset(
     )
     state = json.loads(state_file.read_text(encoding="utf-8"))
     assert "k-fail" not in state.get("tasks", {})
+
+
+def test_antigravity_native_agent_and_effort_flags(monkeypatch, tmp_path):
+    ws, _ = _wire_main(monkeypatch, tmp_path)
+    seen_commands: list[list[str]] = []
+
+    class _FakeProc:
+        pid = 9002
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return ('{"type":"result","result":"OK"}\n', "")
+
+    def _fake_popen(cmd, **_kw):
+        seen_commands.append(list(cmd))
+        return _FakeProc()
+
+    with monkeypatch.context() as m:
+        m.setattr(antigravity_delegate.subprocess, "Popen", _fake_popen)
+        _res, rc = antigravity_delegate.run_agy_cli(
+            prompt="audit",
+            model="gemini-helium-medium",
+            target_dir=ws,
+            agy_binary="agy",
+            agent="code-reviewer",
+            effort="high",
+        )
+    assert rc == 0
+    assert "--agent" in seen_commands[0]
+    assert "code-reviewer" in seen_commands[0]
+    assert "--effort" in seen_commands[0]
+    assert "high" in seen_commands[0]
+
+    for bad_agent in ("", "bad agent", "../evil"):
+        with pytest.raises(SystemExit) as exc:
+            antigravity_delegate.main(
+                ["audit", "--target-dir", str(ws), "--agent", bad_agent]
+            )
+        assert exc.value.code == 2

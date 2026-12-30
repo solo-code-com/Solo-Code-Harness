@@ -146,12 +146,20 @@ def known_models(catalog: dict[str, list[str]]) -> list[dict[str, str]]:
     return out
 
 
+_GEMINI_EFFORT_LEVELS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
+
+
 def _validate_gemini_flags(
     flags: dict[str, Any] | None, root: Path = ROOT
 ) -> str | None:
     """Validate safe Gemini flags and return normalized `allow_dir` if approved."""
     if not flags:
         return None
+    effort = flags.get("effort")
+    if effort is not None and (
+        not isinstance(effort, str) or effort not in _GEMINI_EFFORT_LEVELS
+    ):
+        raise ValueError(f"invalid gemini effort: {effort!r}")
     auto_approve = bool(flags.get("auto_approve"))
     allow_tools = bool(flags.get("allow_tools"))
     raw_dir = flags.get("allow_dir")
@@ -208,6 +216,10 @@ def build_argv(
             argv += ["--model", model]
         if flags.get("allow_tools"):
             argv.append("--allow-tools")
+        if flags.get("sandbox"):
+            argv.append("--sandbox")
+        if flags.get("effort"):
+            argv += ["--effort", str(flags["effort"])]
         if flags.get("fail_on_answer_secrets"):
             argv.append("--fail-on-answer-secrets")
         if flags.get("worktree"):

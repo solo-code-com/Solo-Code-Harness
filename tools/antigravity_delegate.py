@@ -15,6 +15,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -472,6 +473,10 @@ def _is_circuit_tripped(task_key: str) -> bool:
         return False
 
 
+_SAFE_AGENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_EFFORT_LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
+
+
 def run_agy_cli(
     *,
     prompt: str,
@@ -480,6 +485,8 @@ def run_agy_cli(
     agy_binary: str,
     skip_permissions: bool = False,
     sandbox: bool = False,
+    agent: str | None = None,
+    effort: str | None = None,
     timeout_s: int = DEFAULT_TIMEOUT_SECONDS,
     conversation: str | None = None,
     continue_latest: bool = False,
@@ -496,6 +503,10 @@ def run_agy_cli(
         "--model",
         model,
     ]
+    if agent:
+        command += ["--agent", agent]
+    if effort:
+        command += ["--effort", effort]
     if conversation:
         command += ["--conversation", conversation]
     elif continue_latest:
@@ -773,6 +784,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Pass --sandbox to agy for terminal restrictions",
     )
     parser.add_argument(
+        "--agent",
+        help="Agent name for the current agy CLI session",
+    )
+    parser.add_argument(
+        "--effort",
+        choices=_EFFORT_LEVELS,
+        default=None,
+        help="Reasoning effort for agy (none|low|medium|high|xhigh|max)",
+    )
+    parser.add_argument(
         "--task-key",
         help="Stable id the circuit breaker counts this brief under",
     )
@@ -782,6 +803,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Write a signed-off task receipt under .solocode/task-receipts/",
     )
     args = parser.parse_args(argv)
+    if args.agent is not None and (
+        not args.agent.strip() or not _SAFE_AGENT_RE.fullmatch(args.agent)
+    ):
+        parser.error(f"invalid --agent name: {args.agent!r}")
     if not args.model:
         args.model = resolve_default_model()
 
@@ -1007,6 +1032,8 @@ def main(argv: list[str] | None = None) -> int:
             agy_binary=agy_binary,
             skip_permissions=args.auto_approve or args.allow_tools,
             sandbox=args.sandbox,
+            agent=args.agent,
+            effort=args.effort,
             timeout_s=args.timeout,
             conversation=args.conversation,
             continue_latest=args.continue_latest,

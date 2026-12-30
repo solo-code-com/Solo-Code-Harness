@@ -993,6 +993,8 @@ def test_gemini_safe_flags_and_allow_dir_validation(tmp_path):
         "check module",
         "gemini-helium-medium",
         {
+            "sandbox": True,
+            "effort": "high",
             "fail_on_answer_secrets": True,
             "worktree": True,
             "record_receipt": True,
@@ -1007,6 +1009,9 @@ def test_gemini_safe_flags_and_allow_dir_validation(tmp_path):
         "check module",
         "--model",
         "gemini-helium-medium",
+        "--sandbox",
+        "--effort",
+        "high",
         "--fail-on-answer-secrets",
         "--worktree",
         "--record-receipt",
@@ -1024,6 +1029,7 @@ def test_gemini_safe_flags_and_allow_dir_validation(tmp_path):
         {"auto_approve": True, "allow_dir": "C:/tmp"},
         {"auto_approve": True, "allow_dir": "src/*"},
         {"auto_approve": True, "allow_dir": "src/missing"},
+        {"effort": "ultra"},
     ):
         with pytest.raises(ValueError):
             mod.validate_run(
