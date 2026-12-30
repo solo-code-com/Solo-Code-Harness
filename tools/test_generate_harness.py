@@ -824,6 +824,10 @@ def test_skill_mirror_prune_skips_a_reparse_point(tmp_path, monkeypatch, capsys)
 
     assert "[SKIP] gone/ (reparse point, not removing)" in capsys.readouterr().out
 
+    monkeypatch.undo()
+    generate_harness.sync_skill_mirrors(root / ".kilo", root)
+    assert not (root / ".gemini" / "antigravity" / "skills" / "gone").exists()
+
 
 def test_the_engine_loaders_work_when_tools_is_not_on_the_path(monkeypatch):
     """The `sys.path` insert in each loader is the whole point of the loader.
@@ -836,6 +840,7 @@ def test_the_engine_loaders_work_when_tools_is_not_on_the_path(monkeypatch):
     for loader, module_name in (
         (generate_harness._load_skills_engine, "skills_engine"),
         (generate_harness._load_opencode_engine, "opencode_engine"),
+        (generate_harness._load_gemini_engine, "gemini_engine"),
         (generate_harness._load_mirror_manifest, "mirror_manifest"),
     ):
         monkeypatch.setattr(
