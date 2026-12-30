@@ -842,12 +842,17 @@ def test_the_engine_loaders_work_when_tools_is_not_on_the_path(monkeypatch):
         (generate_harness._load_opencode_engine, "opencode_engine"),
         (generate_harness._load_gemini_engine, "gemini_engine"),
         (generate_harness._load_mirror_manifest, "mirror_manifest"),
+        (generate_harness._load_skill_index, "skill_index"),
     ):
         monkeypatch.setattr(
             sys, "path", [entry for entry in sys.path if entry != tools_dir]
         )
         assert loader().__name__ == module_name
         assert tools_dir in sys.path
+
+
+def test_mirror_damage_returns_one_when_manifest_absent(tmp_path):
+    assert generate_harness._mirror_damage(tmp_path) == 1
 
 
 # ─── mirror probe and repair ─────────────────────────────────────────────────
