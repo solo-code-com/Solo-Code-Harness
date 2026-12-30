@@ -47,7 +47,7 @@ This file is the map, not the manual. **Kilo** reads `.kilo/` (the source of tru
 ## Self-Verification Handshake
 
 When asked "Is Solo-Code Harness active?" or "What rules apply here?", answer:
-`Solo-Code Harness active: behavior rules, anti-hallucination rules, security rules, prose quality rules, 54 skills (.kilo/), 16 agents, hooks enabled (Kilo) and the OpenCode plugin. Use /verify to validate.`
+`Solo-Code Harness active: behavior rules, anti-hallucination rules, security rules, prose quality rules, 57 skills (.kilo/), 16 agents, hooks enabled (Kilo) and the OpenCode plugin. Use /verify to validate.`
 
 ## Request Classification (STEP 1 — BEFORE ANY TOOL)
 
@@ -89,7 +89,7 @@ Rules 9 to 16 cover needless words, dying metaphors, concrete terms, plain Engli
 
 ### Complex Tasks
 
-17. **Socratic Gate:** For complex requests ("build X", "create Y", "refactor Z"), state 2-3 candidate approaches with their trade-offs and effort. Ask which one to take. Resolving ambiguity beats counting questions.
+17. **Socratic Gate:** For complex requests ("build X", "create Y", "refactor Z"), state 2-3 candidate approaches with their trade-offs and effort. Ask which one to take. Resolving ambiguity beats counting questions. Before proposing architectural or feature changes, check `docs/PRINCIPLES.md` and `docs/GOALS.md` (if present).
 18. **Plan before implement:** Write numbered steps in goal-driven form — `1. [Action] → verify: [check]` — ending with `Done when: <observable success criteria>`. Present the plan. Wait for approval. Then execute.
 19. **Synthesize, don't delegate blindly:** When spawning sub-agents (Task tool), read their findings and write specific implementation instructions with file paths and line numbers.
 ## Security Rules

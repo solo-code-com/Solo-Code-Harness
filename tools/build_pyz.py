@@ -43,6 +43,7 @@ ENTRY_TOOL_MODULES = (
     "meter.py",
     "log_miner.py",
     "context_pack.py",
+    "decision_check.py",
 )
 
 EXCLUDED_TOOL_FILES = frozenset(

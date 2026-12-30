@@ -255,6 +255,24 @@
       ]
     },
     {
+      "id": "design-principles",
+      "description": "Establish, maintain, and apply a project's durable design principles — the small set of decision rules an agent uses to resolve tradeoffs without asking. Use when starting a project, when a decision keeps recurring, when two reasonable options conflict, or when the user says \"what would we do here?\"",
+      "keywords": [
+        "design",
+        "principles",
+        "decision",
+        "project",
+        "agent",
+        "apply",
+        "asking",
+        "conflict",
+        "durable",
+        "designs",
+        "principle",
+        "decisions"
+      ]
+    },
+    {
       "id": "documentation-and-adrs",
       "description": "Records decisions and documentation. Use when making architectural decisions, changing public APIs, shipping features, or when you need to record context that future engineers and agents will need to understand the codebase.",
       "keywords": [
@@ -324,6 +342,24 @@
         "workflows",
         "adversarials",
         "parallels"
+      ]
+    },
+    {
+      "id": "empirical-research",
+      "description": "Evaluate a new ask, idea, feature, or change empirically — against the project's design principles and goals, with the cheapest check that could prove it wrong — before committing to build it. Use when someone proposes something new, when choosing between approaches, when a claim (\"X is faster/bette",
+      "keywords": [
+        "new",
+        "empirical",
+        "research",
+        "approaches",
+        "ask",
+        "bette",
+        "between",
+        "build",
+        "change",
+        "empiricals",
+        "approach",
+        "bettes"
       ]
     },
     {
@@ -633,6 +669,24 @@
       ]
     },
     {
+      "id": "project-goals",
+      "description": "Define and maintain how a project's success is measured — overall and per subsystem — as concrete metrics with baselines, targets, and guardrails. Use when starting a project, when \"is this good enough?\" has no answer, before optimizing anything, or when a change needs a success criterion to be judg",
+      "keywords": [
+        "project",
+        "success",
+        "goals",
+        "answer",
+        "baselines",
+        "change",
+        "concrete",
+        "criterion",
+        "define",
+        "projects",
+        "goal",
+        "answers"
+      ]
+    },
+    {
       "id": "requesting-code-review",
       "description": "Pre-commit review: security scan, quality gates, auto-fix.",
       "keywords": [
@@ -652,20 +706,20 @@
     },
     {
       "id": "research",
-      "description": "Investigate a question against high-trust primary sources and capture the findings as a cited Markdown file. Use when the user wants a topic researched, docs or API facts gathered, or reading legwork delegated to a background sub-agent.",
+      "description": "Investigate external docs, specs, or library APIs from primary sources and capture findings as a cited Markdown file. Use when gathering official documentation, API facts, or reading legwork via a background sub-agent.",
       "keywords": [
         "research",
         "investigate",
+        "library",
+        "official",
         "agent",
         "api",
+        "apis",
         "background",
         "capture",
-        "cited",
-        "delegated",
-        "docs",
         "investigates",
-        "agents",
-        "backgrounds"
+        "officials",
+        "agents"
       ]
     },
     {
@@ -796,20 +850,20 @@
     },
     {
       "id": "spike",
-      "description": "Throwaway experiments to validate an idea before build.",
+      "description": "Throwaway experiments to validate an idea before build. Invoked during empirical-research rung 3 when a throwaway prototype is needed to falsify an assumption.",
       "keywords": [
-        "spike",
-        "build",
-        "experiments",
-        "idea",
         "throwaway",
-        "validate",
-        "spikes",
-        "builds",
-        "experiment",
-        "ideas",
+        "spike",
+        "assumption",
+        "build",
+        "during",
+        "empirical",
+        "experiments",
+        "falsify",
+        "idea",
         "throwaways",
-        "validates"
+        "spikes",
+        "assumptions"
       ]
     },
     {

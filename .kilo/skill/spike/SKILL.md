@@ -1,6 +1,6 @@
 ---
 name: spike
-description: Throwaway experiments to validate an idea before build.
+description: Throwaway experiments to validate an idea before build. Invoked during empirical-research rung 3 when a throwaway prototype is needed to falsify an assumption.
 license: MIT
 ---
 

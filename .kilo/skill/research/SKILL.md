@@ -1,6 +1,6 @@
 ---
 name: research
-description: Investigate a question against high-trust primary sources and capture the findings as a cited Markdown file. Use when the user wants a topic researched, docs or API facts gathered, or reading legwork delegated to a background sub-agent.
+description: Investigate external docs, specs, or library APIs from primary sources and capture findings as a cited Markdown file. Use when gathering official documentation, API facts, or reading legwork via a background sub-agent.
 ---
 
 # Research — Background Documentation Investigation

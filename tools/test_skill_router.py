@@ -219,3 +219,43 @@ def test_top3_reason_does_not_claim_false_margin_below_top1_score():
     assert 1.0 <= result["skills"][0]["score"] < 2.0
     assert "< 0.25" not in result["reason"]
     assert str(skill_router.TOP1_MIN_SCORE) in result["reason"]
+
+
+@pytest.mark.parametrize(
+    ("prompt", "expected_top1", "not_top1"),
+    [
+        (
+            "establish design principles for architecture tradeoffs",
+            "design-principles",
+            "project-goals",
+        ),
+        (
+            "define project goals with baseline metric and guardrail",
+            "project-goals",
+            "design-principles",
+        ),
+        (
+            "evaluate whether we should adopt or reject building feature X with empirical research",
+            "empirical-research",
+            "research",
+        ),
+        (
+            "investigate official docs and library API specs from primary sources",
+            "research",
+            "empirical-research",
+        ),
+    ],
+)
+def test_real_index_routes_elemental_skills_without_confusion(
+    prompt: str, expected_top1: str, not_top1: str
+) -> None:
+    """Elemental skills route to their intended skill and don't confuse research vs empirical-research."""
+    index = skill_index.read()
+    if index is None:
+        pytest.skip("index not built; run python tools/generate_harness.py")
+
+    result = skill_router.route(prompt, index)
+    ranked = [entry["id"] for entry in result["skills"]]
+    assert ranked, f"expected skills for prompt: {prompt}"
+    assert ranked[0] == expected_top1
+    assert ranked[0] != not_top1

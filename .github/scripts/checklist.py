@@ -292,6 +292,66 @@ def no_skips_check(project_path: Path) -> dict | None:
     )
 
 
+def decision_check(project_path: Path) -> dict | None:
+    """Run decision_check opt-in when PRINCIPLES.md or GOALS.md exists."""
+    has_docs = any(
+        (project_path / rel).is_file()
+        for rel in (
+            "PRINCIPLES.md",
+            "docs/PRINCIPLES.md",
+            "GOALS.md",
+            "docs/GOALS.md",
+        )
+    )
+    if not has_docs:
+        return None
+    script = project_path / "tools" / "decision_check.py"
+    if script.is_file():
+        return run_check(
+            "Decision Check",
+            [sys.executable, str(script), "check", str(project_path)],
+            timeout=60,
+        )
+    pyz = project_path / ".solocode" / "dist" / "solocode.pyz"
+    if pyz.is_file():
+        return run_check(
+            "Decision Check",
+            [sys.executable, str(pyz), "decision-check", "check", str(project_path)],
+            timeout=60,
+        )
+    try:
+        dc_mod = importlib.import_module("tools.decision_check")
+    except ImportError:
+        return None
+
+    import io
+
+    name = "Decision Check"
+    print_step(f"Running: {name}")
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc = dc_mod.main(["check", str(project_path)])
+    except SystemExit as exc:
+        rc = exc.code if isinstance(exc.code, int) else 1
+    stdout_text = out_buf.getvalue()
+    stderr_text = err_buf.getvalue()
+    passed = rc == 0
+    if passed:
+        print_success(f"{name}: PASSED")
+    else:
+        print_error(f"{name}: FAILED")
+        _print_failure_evidence(stdout_text, stderr_text)
+    return {
+        "name": name,
+        "passed": passed,
+        "output": stdout_text,
+        "stderr": stderr_text,
+        "skipped": False,
+    }
+
+
 # Full garden took over 600 seconds here, and a gate nobody can afford gets
 # deleted. This program calls only the fingerprint check; `-c` keeps the
 # checklist dependency-free, with no import from tools/ at module level.
@@ -748,6 +808,10 @@ def main():
         # No-Skips Policy — an unjustified skip must fail the gate
         return no_skips_check(project_path)
 
+    def decision_gate() -> dict | None:
+        # Decision Check — opt-in structural check when PRINCIPLES.md or GOALS.md exists
+        return decision_check(project_path)
+
     tasks: list[tuple[str, Callable[[], dict | None]]] = [
         ("Secret Scan", secret_scan),
         ("Ruff Linter", ruff_gate),
@@ -762,6 +826,7 @@ def main():
         ("Validate Schemas", schema_gate),
         ("Guard Hook Syntax", guard_gate),
         ("No-Skips Policy", skips_gate),
+        ("Decision Check", decision_gate),
     ]
     results = run_check_batch(tasks, sequential=args.sequential)
 

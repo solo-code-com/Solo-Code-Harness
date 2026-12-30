@@ -3,6 +3,17 @@
 Release notes for Solo-Code Harness. The heading version matches the git tag and
 the `[harness] version` recorded in `.harness.lock`. Entries start at v4.4.0.
 
+## [v4.6.0] - 2026-12-30
+
+### Added
+- **Elemental Decide Loop skills (`.kilo/skill/{design-principles,project-goals,empirical-research}/`)**: Added 3 decision-governance skills (54 → 57 skills) with templates, synced across `.kilo/skill-index.json`, `.agents/skills/`, `.opencode/`, and `.gemini/`.
+- **Stdlib-only decision checker (`tools/decision_check.py`, `tools/test_decision_check.py`)**: Enforces `PRINCIPLES.md`, `GOALS.md`, and `docs/research/*.md` structure (`init`, `check`, `research new`, `audit`), verified with 19/19 unit tests.
+- **Zipapp CLI & opt-in checklist gate (`tools/__main__.py`, `tools/build_pyz.py`, `.github/scripts/checklist.py`)**: Exposed `solocode.pyz decision-check` (`158.03 KB`) and added an opt-in `Decision Check` gate in `checklist.py` with `.solocode/dist/solocode.pyz` and in-process `tools.decision_check.main` fallbacks.
+- **Dogfood decision docs (`docs/PRINCIPLES.md`, `docs/GOALS.md`, `docs/research/2026-12-30-elemental-decide-loop-integration.md`)**: Recorded `P1`–`P7`, `G1`–`G4` + subsystem goals, and the v4.6.0 integration verdict (`adopt`), passing `decision_check.py check . --strict`.
+
+### Changed
+- **Skill routing disambiguation (`.kilo/skill/research/SKILL.md`, `.kilo/skill/spike/SKILL.md`, `.kilo/command/decide.md`, `tools/test_skill_router.py`)**: Narrowed `research` and `spike` descriptions to prevent BM25 overlap with `empirical-research`, added `P<n>`/`G<n>` citation instructions to `/decide`, and added 4 router unit tests.
+
 ## [v4.5.1] - 2026-12-25
 
 ### Fixed

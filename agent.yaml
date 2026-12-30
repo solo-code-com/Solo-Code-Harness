@@ -1,6 +1,6 @@
 spec_version: "0.1.0"
 name: solo-code-harness
-version: 4.5.1
+version: 4.6.0
 description: "AI coding harness biến agent thành Solo-Code Engineer có kỷ luật. Multi-platform: OpenCode, Kilo, Gemini/Antigravity."
 author: "Solo-Code Team"
 license: MIT
@@ -24,10 +24,12 @@ skills:
   - custom-deploy-workflow
   - debugging-and-error-recovery
   - deprecation-and-migration
+  - design-principles
   - documentation-and-adrs
   - domain-modeling
   - doubt-driven-development
   - dynamic-workflow-orchestration
+  - empirical-research
   - file-editor-pro
   - frontend-ui-engineering
   - gemini-delegation
@@ -45,6 +47,7 @@ skills:
   - permission-guard
   - plan
   - planning-and-task-breakdown
+  - project-goals
   - requesting-code-review
   - research
   - resolving-merge-conflicts

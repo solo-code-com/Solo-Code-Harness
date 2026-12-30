@@ -9,14 +9,14 @@
 # [shared_files] mới là harness; file khác ở đó là CODE DỰ ÁN.
 
 [harness]
-version = "4.5.1"
+version = "4.6.0"
 source = "solo-code-io/solo-code-cli"
-generated_at = "2026-12-25T08:17:34Z"
+generated_at = "2026-12-30T10:16:38Z"
 mode = "root"
-content_fingerprint = "sha256:99068e11250dad2e576910aa5bc50b85550e34e98a8f0cbda7daf0f3189cad94"
+content_fingerprint = "sha256:986352ab59982b13e692416bc2b37589e01cf693e2a81b804fcd415d3f6015f2"
 # sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
 
-# --- ENGINE STATUS (v4.5.1) ---
+# --- ENGINE STATUS (v4.6.0) ---
 # .opencode/  -> first-class primary agent engine, now targeting OpenCode v2
 #                (@opencode/cli + @opencode/plugin; the v1 line opencode-ai /
 #                @opencode-ai/plugin is retired). tools/opencode_engine.py
@@ -113,6 +113,7 @@ paths = [
     "tools/control_paths.py",
     "tools/coverage_gate.py",
     "tools/dead_code_audit.py",
+    "tools/decision_check.py",
     "tools/deploy.py",
     "tools/dispatch.py",
     "tools/dsh_delegate.py",
@@ -198,6 +199,7 @@ paths = [
     "tools/test_control_paths.py",
     "tools/test_coverage_gate.py",
     "tools/test_dead_code_audit.py",
+    "tools/test_decision_check.py",
     "tools/test_delegate_core.py",
     "tools/test_deploy.py",
     "tools/test_deploy_governance_profile.py",

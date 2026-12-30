@@ -15,10 +15,11 @@ Capture a significant decision made during implementation. Appends to `IMPLEMENT
 - Documenting a trade-off that future maintainers need to understand
 
 ## Behavior
-1. Identify the decision point and the options considered
-2. Record what was chosen, what was rejected, and why
-3. If this deviates from PLAN.md, note the deviation and update the plan
-4. Append the decision as a new entry in `IMPLEMENT.md`
+1. Read `PRINCIPLES.md` / `GOALS.md` (at root or `docs/`) if present
+2. Identify the decision point and the options considered
+3. Record what was chosen, what was rejected, and why — citing relevant principle/goal IDs (`P<n>`, `G<n>`) in `**Decision:**`
+4. If this deviates from PLAN.md, note the deviation and update the plan
+5. Append the decision as a new entry in `IMPLEMENT.md`
 
 ## Output format
 

@@ -30,6 +30,11 @@ SUBCOMMANDS: dict[str, tuple[str, str, bool]] = {
         "Read, write, stamp, or render handoff packs.",
         True,
     ),
+    "decision-check": (
+        "tools.decision_check",
+        "Check PRINCIPLES.md, GOALS.md, and research verdicts.",
+        True,
+    ),
     "security-scan": (
         "_github_scripts.security_scan",
         "Scan files for secrets and risks.",
@@ -63,7 +68,7 @@ def _version_string() -> str:
                 return val.strip()
     except ImportError:
         pass
-    return "4.5.1"
+    return "4.6.0"
 
 
 def main(argv: Sequence[str] | None = None) -> int:

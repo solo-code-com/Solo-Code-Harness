@@ -105,7 +105,7 @@ Each row names a capability present in this tree today. The Surface column names
 | Area | Capability | Surface |
 |---|---|---|
 | Classification | The request is sorted into a task type, worker, model and budget before any code moves. | `tools/router.py` |
-| Skill selection | Skills are scored per turn, so 54 skill bodies never load at once. | `tools/skill_router.py` |
+| Skill selection | Skills are scored per turn, so 57 skill bodies never load at once. | `tools/skill_router.py` |
 | Test selection | A reverse dependency lookup narrows a change to the test modules it can affect. | `tools/affected_tests.py` |
 | Orchestration | The primary agent splits work, writes briefs, dispatches and verifies. It cannot edit files. | `solocode-orchestrator` |
 | DeepSeek lane | The default worker runs DeepSeek V4.1 Flash through the OpenCode CLI, with a model chain and a Kilo fallback. | `tools/opencode_delegate.py` |
@@ -357,8 +357,8 @@ created it.
 
 | Directory | Contents |
 |---|---|
-| `.kilo/` | **Generation root.** 16 agents, 54 skills, 15 commands, 10 instruction docs, 23 hooks, memory. Every other engine is generated from here. |
-| `.gemini/antigravity/` | Generated: 16 agents, 54 skills, 14 commands, 10 instruction docs. Checked by `garden.py`. |
+| `.kilo/` | **Generation root.** 16 agents, 57 skills, 15 commands, 10 instruction docs, 23 hooks, memory. Every other engine is generated from here. |
+| `.gemini/antigravity/` | Generated: 16 agents, 57 skills, 14 commands, 10 instruction docs. Checked by `garden.py`. |
 | `.opencode/` | Generated agents plus the three-file harness plugin. |
 | `.agents/skills/` | Vendor-neutral skill location, loaded by OpenCode. |
 | `tools/` | 166 Python files: generator, gates, delegates, state, 92 test modules. |
@@ -386,7 +386,7 @@ python tools/deploy.py
 
 ### Governance only — for a client-data project
 
-A finance or accounting repo needs the gate, not 54 skills and three engine mirrors.
+A finance or accounting repo needs the gate, not 57 skills and three engine mirrors.
 
 ```bash
 python tools/deploy.py deploy /path/to/finance-project --profile governance-only
