@@ -191,6 +191,26 @@
         "effective_from": "2027-01-01"
       },
       "promo_until": "2026-12-31"
+    },
+    "gemini-helium-high": {
+      "family": "gemini",
+      "tier": "reasoning",
+      "status": "current",
+      "description": "Helium reasoning/escalation reviewer tier; rates pending official price table",
+      "input": null,
+      "cached_input": null,
+      "output": null,
+      "price_note": "Rates not yet published; meter.py returns None (fail-closed) while dispatch.py recognizes gemini family"
+    },
+    "gemini-helium-medium": {
+      "family": "gemini",
+      "tier": "cheap",
+      "status": "current",
+      "description": "Helium default tier for review, survey, and fast tasks; rates pending official price table",
+      "input": null,
+      "cached_input": null,
+      "output": null,
+      "price_note": "Rates not yet published; meter.py returns None (fail-closed) while dispatch.py recognizes gemini family"
     }
   },
   "budgets": {

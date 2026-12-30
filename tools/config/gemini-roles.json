@@ -1,18 +1,18 @@
 {
-  "_comment": "Gemini lane roles only. Keep model-roles.json DeepSeek-only (R2). Update here when migrating hydrogen -> helium.",
-  "default": "gemini-4-hydrogen-medium",
+  "_comment": "Gemini lane roles only. Keep model-roles.json DeepSeek-only (R2). Update here when migrating Gemini models.",
+  "default": "gemini-helium-medium",
   "roles": {
-    "survey": "gemini-4-hydrogen-medium",
-    "review": "gemini-4-hydrogen-medium",
-    "discuss": "gemini-4-hydrogen-high",
-    "code": "gemini-4-hydrogen-medium",
-    "fast": "gemini-4-hydrogen-medium"
+    "survey": "gemini-helium-medium",
+    "review": "gemini-helium-medium",
+    "discuss": "gemini-helium-high",
+    "code": "gemini-helium-medium",
+    "fast": "gemini-helium-medium"
   },
   "escalation": {
-    "review": "gemini-4-hydrogen-high"
+    "review": "gemini-helium-high"
   },
   "expected_models": [
-    "gemini-4-hydrogen-medium",
-    "gemini-4-hydrogen-high"
+    "gemini-helium-medium",
+    "gemini-helium-high"
   ]
 }

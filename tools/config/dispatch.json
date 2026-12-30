@@ -30,15 +30,15 @@
     "gemini": {
       "kind": "core",
       "models": {
-        "code": "gemini-4-hydrogen-medium",
-        "fast": "gemini-4-hydrogen-medium",
-        "review": "gemini-4-hydrogen-medium",
-        "discuss": "gemini-4-hydrogen-high"
+        "code": "gemini-helium-medium",
+        "fast": "gemini-helium-medium",
+        "review": "gemini-helium-medium",
+        "discuss": "gemini-helium-high"
       },
       "command": "python tools/antigravity_delegate.py \"{task}\" --allow-tools --model {model}{effort}",
       "cost": {
-        "cheap": "gemini-4-hydrogen-medium",
-        "strong": "gemini-4-hydrogen-high"
+        "cheap": "gemini-helium-medium",
+        "strong": "gemini-helium-high"
       },
       "command_write": "python tools/antigravity_delegate.py \"{task}\" --auto-approve --allow-dir {dir} --model {model}"
     },
