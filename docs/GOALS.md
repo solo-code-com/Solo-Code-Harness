@@ -66,6 +66,7 @@ Ordering = priority when goals conflict.
 
 ## Met goals
 
+- 2026-12-31 — G5 Antigravity CLI & Desktop Parity met: `checklist.py . --full` 15/15 PASSED, `solocode.pyz` 205.52 KB (`<= 250 KB`), `agy plugin validate .gemini/antigravity/plugin --strict --json` exit 0, `--sandbox --model gemini-helium-medium` smoke test exit 0 (`READY 0`), and 0 OpenCode/Kilo regressions.
 - 2026-12-30 — G2 Fast Local Verification Loop met at `14.59s` warm `checklist.py . --full` (`<= 15.0s`, 15/15 PASSED) in v5.1.0.
 - 2026-12-30 — Autonomous Closed Loop (`shared_state.py` fencing tokens, `mailbox.py`, `evolve_loop.py`) met at 15/15 `checklist.py . --full` and `175.09 KB` `solocode.pyz` (`<= 200 KB` G3) in v5.0.0.
 - 2026-12-30 — Router v3 (`tools/router.py`) met at 100.0% (26/26 matched on `run_routing_eval.py --strict`, 0 safety regressions on `run_behavioral_eval.py --ablation --strict`) in v4.8.0.

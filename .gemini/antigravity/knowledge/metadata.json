@@ -28,8 +28,8 @@
     ]
   },
   "project-architecture": {
-    "summary": "System architecture, data flow, and gotchas for Solo-Code Harness.",
-    "updated_at": "2026-07-04T12:00:00+07:00",
+    "summary": "System architecture, data flow, and gotchas for Solo-Code Harness (v5.1.1).",
+    "updated_at": "2026-12-31T01:20:00+07:00",
     "references": [
       "knowledge/artifacts/project-architecture.md"
     ]
