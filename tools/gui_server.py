@@ -46,6 +46,8 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+import antigravity_delegate  # noqa: E402 — needs the path fix above
+import antigravity_probe  # noqa: E402 — needs the path fix above
 import compaction  # noqa: E402 — needs the path fix above
 import gov_gate  # noqa: E402 — needs the path fix above
 import meter  # noqa: E402 — needs the path fix above
@@ -144,8 +146,59 @@ def known_models(catalog: dict[str, list[str]]) -> list[dict[str, str]]:
     return out
 
 
+def _validate_gemini_flags(
+    flags: dict[str, Any] | None, root: Path = ROOT
+) -> str | None:
+    """Validate safe Gemini flags and return normalized `allow_dir` if approved."""
+    if not flags:
+        return None
+    auto_approve = bool(flags.get("auto_approve"))
+    allow_tools = bool(flags.get("allow_tools"))
+    raw_dir = flags.get("allow_dir")
+
+    if auto_approve and allow_tools:
+        raise ValueError("cannot combine auto_approve with allow_tools")
+    if auto_approve and not raw_dir:
+        raise ValueError("auto_approve requires allow_dir")
+    if raw_dir and not auto_approve:
+        raise ValueError("allow_dir requires auto_approve")
+    if not auto_approve:
+        return None
+
+    if not isinstance(raw_dir, str):
+        raise ValueError("allow_dir must be a string")
+    cleaned = raw_dir.strip().replace("\\", "/")
+    if not cleaned or cleaned in (".", "./"):
+        raise ValueError("allow_dir cannot be empty or '.'")
+    if cleaned.startswith("/") or ":" in cleaned:
+        raise ValueError("allow_dir must be a repo-relative path")
+    if any(ch in cleaned for ch in "*?[]"):
+        raise ValueError("allow_dir cannot contain wildcards")
+    parts = [p for p in cleaned.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise ValueError("allow_dir cannot contain '.' or '..' segments")
+
+    root_resolved = root.resolve()
+    candidate = (root_resolved / cleaned).resolve()
+    try:
+        rel = candidate.relative_to(root_resolved)
+    except ValueError as exc:
+        raise ValueError("allow_dir escapes repository root") from exc
+    rel_posix = rel.as_posix()
+    if rel_posix in ("", "."):
+        raise ValueError("allow_dir cannot be repository root")
+    if not candidate.is_dir():
+        raise ValueError(f"allow_dir does not exist: {rel_posix}")
+    return rel_posix
+
+
 def build_argv(
-    worker: str, brief: str, model: str | None, flags: dict[str, Any]
+    worker: str,
+    brief: str,
+    model: str | None,
+    flags: dict[str, Any],
+    *,
+    root: Path = ROOT,
 ) -> list[str]:
     """Build the delegate argv. Pure — the security-relevant part, so it is tested."""
     py = sys.executable
@@ -155,6 +208,15 @@ def build_argv(
             argv += ["--model", model]
         if flags.get("allow_tools"):
             argv.append("--allow-tools")
+        if flags.get("fail_on_answer_secrets"):
+            argv.append("--fail-on-answer-secrets")
+        if flags.get("worktree"):
+            argv.append("--worktree")
+        if flags.get("record_receipt"):
+            argv.append("--record-receipt")
+        normalized_dir = _validate_gemini_flags(flags, root=root)
+        if flags.get("auto_approve") and normalized_dir:
+            argv += ["--auto-approve", "--allow-dir", normalized_dir]
         return argv
     if worker == "opencode":
         argv = [py, "tools/opencode_delegate.py", brief]
@@ -188,7 +250,13 @@ def build_argv(
 
 
 def validate_run(
-    worker: str, brief: str, model: str | None, allowed_refs: set[str]
+    worker: str,
+    brief: str,
+    model: str | None,
+    allowed_refs: set[str],
+    flags: dict[str, Any] | None = None,
+    *,
+    root: Path = ROOT,
 ) -> None:
     runnable = {w[0] for w in _WORKER_SPEC if w[4] is None}
     if worker not in runnable:
@@ -202,6 +270,7 @@ def validate_run(
             raise ValueError("bad model string")
         if model and not model.startswith("gemini-"):
             raise ValueError(f"model {model!r} is not a Gemini model")
+        _validate_gemini_flags(flags, root=root)
     elif model and model not in allowed_refs:
         raise ValueError(f"model {model!r} is not in the catalog")
 
@@ -311,6 +380,43 @@ def list_worktrees(root: Path = ROOT, limit: int = 20) -> list[dict[str, Any]]:
     return found
 
 
+def list_handoff(root: Path = ROOT) -> dict[str, Any]:
+    """Read-only summary of Desktop GUI handoff inbox/outbox items."""
+    handoff_dir = root / ".gemini" / "antigravity" / "handoff"
+    inbox = handoff_dir / "inbox"
+    outbox = handoff_dir / "outbox"
+    if not inbox.is_dir():
+        return {"items": [], "pending": 0, "completed": 0}
+
+    outbox_slugs: set[str] = set()
+    if outbox.is_dir():
+        for report in sorted(outbox.glob("*-report.md")):
+            outbox_slugs.add(report.name[: -len("-report.md")])
+
+    items: list[dict[str, str]] = []
+    pending = 0
+    completed = 0
+    for plan in sorted(inbox.glob("*-plan.md")):
+        slug = plan.name[: -len("-plan.md")]
+        done = slug in outbox_slugs
+        status = "completed" if done else "pending"
+        if done:
+            completed += 1
+        else:
+            pending += 1
+        items.append(
+            {
+                "slug": slug,
+                "status": status,
+                "plan": plan.relative_to(root).as_posix(),
+                "report": (outbox / f"{slug}-report.md").relative_to(root).as_posix()
+                if done
+                else "",
+            }
+        )
+    return {"items": items, "pending": pending, "completed": completed}
+
+
 def workbench_payload(root: Path = ROOT) -> dict[str, Any]:
     """Read-mostly view: sessions, worktrees, snapshots, governance, changes."""
     try:
@@ -323,6 +429,7 @@ def workbench_payload(root: Path = ROOT) -> dict[str, Any]:
         "snapshots": restore.list_snapshots(root)[:10],
         "gov_status": gov_status,
         "changes": change_summary(root),
+        "handoff": list_handoff(root),
     }
 
 
@@ -545,6 +652,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(workbench_payload())
             return
+        if self.path == "/api/antigravity/probe":
+            if not self._authorized():
+                self._json({"error": "forbidden"}, 403)
+                return
+            binary = antigravity_delegate.find_agy_binary()
+            self._json(antigravity_probe.build_report(binary))
+            return
         self._send(404, "text/plain; charset=utf-8", b"not found")
 
     def do_POST(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
@@ -610,7 +724,7 @@ class Handler(BaseHTTPRequestHandler):
         model = payload.get("model") or None
         flags = payload.get("flags") or {}
         try:
-            validate_run(worker, brief, model, allowed)
+            validate_run(worker, brief, model, allowed, flags=flags)
         except ValueError as exc:
             self._json({"error": str(exc)}, 400)
             return

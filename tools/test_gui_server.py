@@ -554,6 +554,7 @@ def test_workbench_endpoint_requires_token_and_has_five_keys(server, monkeypatch
         "snapshots",
         "gov_status",
         "changes",
+        "handoff",
     }
     assert payload["sessions"] == [fake_session]
     assert payload["worktrees"] == []
@@ -715,6 +716,7 @@ def test_workbench_payload_degrades_when_governance_fails(monkeypatch):
         "snapshots",
         "gov_status",
         "changes",
+        "handoff",
     }
 
 
@@ -980,3 +982,103 @@ def test_main_print_token_and_serving(monkeypatch, capsys):
     assert "stopped" in out
     assert opened
     assert closed == [True]
+
+
+def test_gemini_safe_flags_and_allow_dir_validation(tmp_path):
+    mod = _load()
+    (tmp_path / "src" / "app").mkdir(parents=True)
+
+    argv = mod.build_argv(
+        "gemini",
+        "check module",
+        "gemini-helium-medium",
+        {
+            "fail_on_answer_secrets": True,
+            "worktree": True,
+            "record_receipt": True,
+            "auto_approve": True,
+            "allow_dir": "src/app",
+        },
+        root=tmp_path,
+    )
+    assert argv == [
+        sys.executable,
+        "tools/antigravity_delegate.py",
+        "check module",
+        "--model",
+        "gemini-helium-medium",
+        "--fail-on-answer-secrets",
+        "--worktree",
+        "--record-receipt",
+        "--auto-approve",
+        "--allow-dir",
+        "src/app",
+    ]
+
+    for bad_flags in (
+        {"auto_approve": True},
+        {"allow_dir": "src/app"},
+        {"auto_approve": True, "allow_tools": True, "allow_dir": "src/app"},
+        {"auto_approve": True, "allow_dir": "."},
+        {"auto_approve": True, "allow_dir": "../outside"},
+        {"auto_approve": True, "allow_dir": "C:/tmp"},
+        {"auto_approve": True, "allow_dir": "src/*"},
+        {"auto_approve": True, "allow_dir": "src/missing"},
+    ):
+        with pytest.raises(ValueError):
+            mod.validate_run(
+                "gemini",
+                "brief",
+                "gemini-helium-medium",
+                set(),
+                flags=bad_flags,
+                root=tmp_path,
+            )
+
+
+def test_list_handoff_and_workbench_payload(tmp_path):
+    mod = _load()
+    assert mod.list_handoff(tmp_path) == {"items": [], "pending": 0, "completed": 0}
+
+    handoff = tmp_path / ".gemini" / "antigravity" / "handoff"
+    (handoff / "inbox").mkdir(parents=True)
+    (handoff / "outbox").mkdir(parents=True)
+    (handoff / "inbox" / ".gitkeep").write_text("", encoding="utf-8")
+    (handoff / "inbox" / "task-a-plan.md").write_text("# A\n", encoding="utf-8")
+    (handoff / "inbox" / "task-b-plan.md").write_text("# B\n", encoding="utf-8")
+    (handoff / "outbox" / "task-a-report.md").write_text(
+        "# Report A\n", encoding="utf-8"
+    )
+
+    summary = mod.list_handoff(tmp_path)
+    assert summary["pending"] == 1
+    assert summary["completed"] == 1
+    assert [(i["slug"], i["status"]) for i in summary["items"]] == [
+        ("task-a", "completed"),
+        ("task-b", "pending"),
+    ]
+    payload = mod.workbench_payload(tmp_path)
+    assert payload["handoff"] == summary
+
+
+def test_antigravity_probe_endpoint_auth_and_response(server, monkeypatch):
+    mod, port = server
+    status_403, _ = _call(port, "/api/antigravity/probe", token="wrong")  # noqa: S106
+    assert status_403 == 403
+
+    monkeypatch.setattr(mod.antigravity_delegate, "find_agy_binary", lambda: "agy.exe")
+    monkeypatch.setattr(
+        mod.antigravity_probe,
+        "build_report",
+        lambda binary: {
+            "binary": binary,
+            "found": True,
+            "default_model": "gemini-helium-medium",
+            "missing_models": [],
+        },
+    )
+    status_200, body = _call(port, "/api/antigravity/probe", token="tok123")  # noqa: S106
+    assert status_200 == 200
+    data = json.loads(body)
+    assert data["found"] is True
+    assert data["default_model"] == "gemini-helium-medium"
