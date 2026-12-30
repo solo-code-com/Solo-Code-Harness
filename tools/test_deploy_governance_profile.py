@@ -34,6 +34,7 @@ WHITELIST = (
     "tools/gov_gate.py",
     "tools/guard_hook.py",
     "tools/guard_rules.py",
+    "tools/decision_check.py",
     "tools/protected_state.py",
     "tools/review_check.py",
     "tools/review_pack.py",

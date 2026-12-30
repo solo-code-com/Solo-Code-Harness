@@ -293,13 +293,16 @@ export default {
               try {
                 const dirty = git(directory, ["status", "--porcelain"]).split("\n").filter(Boolean).length
                 if (dirty > 0) {
-                  const pyz = join(directory, STATE_DIR, "dist", "solocode.pyz")
+                  const toolsPyz = join(directory, "tools", "solocode.pyz")
+                  const distPyz = join(directory, STATE_DIR, "dist", "solocode.pyz")
                   const script = join(directory, "tools", "context_pack.py")
-                  const argv = existsSync(pyz)
-                    ? [pyz, "context-pack", "--preflight", "--root", directory]
-                    : existsSync(script)
-                      ? [script, "--preflight", "--root", directory]
-                      : null
+                  const argv = existsSync(toolsPyz)
+                    ? [toolsPyz, "context-pack", "--preflight", "--root", directory]
+                    : existsSync(distPyz)
+                      ? [distPyz, "context-pack", "--preflight", "--root", directory]
+                      : existsSync(script)
+                        ? [script, "--preflight", "--root", directory]
+                        : null
                   if (argv) {
                     const out = execFileSync(process.env.PYTHON || "python", argv, {
                       cwd: directory,
@@ -385,13 +388,16 @@ export default {
               try {
                 const dirty = git(directory, ["status", "--porcelain"]).split("\n").filter(Boolean).length
                 if (dirty > 0) {
-                  const pyz = join(directory, STATE_DIR, "dist", "solocode.pyz")
+                  const toolsPyz = join(directory, "tools", "solocode.pyz")
+                  const distPyz = join(directory, STATE_DIR, "dist", "solocode.pyz")
                   const script = join(directory, "tools", "context_pack.py")
-                  const argv = existsSync(pyz)
-                    ? [pyz, "context-pack", "--preflight", "--root", directory]
-                    : existsSync(script)
-                      ? [script, "--preflight", "--root", directory]
-                      : null
+                  const argv = existsSync(toolsPyz)
+                    ? [toolsPyz, "context-pack", "--preflight", "--root", directory]
+                    : existsSync(distPyz)
+                      ? [distPyz, "context-pack", "--preflight", "--root", directory]
+                      : existsSync(script)
+                        ? [script, "--preflight", "--root", directory]
+                        : null
                   if (argv) {
                     const out = execFileSync(process.env.PYTHON || "python", argv, {
                       cwd: directory,

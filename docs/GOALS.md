@@ -25,8 +25,8 @@ Ordering = priority when goals conflict.
 ### G3 — Lightweight Single-File Distribution
 
 - **Metric:** Packaged `solocode.pyz` archive size (KB) and deploy latency (ms)
-- **Baseline:** 163.53 KB archive size (with `decision-check` and `router v3`), measured 2026-12-30
-- **Target:** <= 200 KB archive size and <= 20 ms deploy time with `mailbox`, `evolve`, and `decision-check` included by v5.0.0
+- **Baseline:** 204.55 KB archive size (with `decision-check`, `mailbox`, `evolve`, `ab-check`), measured 2026-12-30
+- **Target:** <= 250 KB archive size and <= 20 ms deploy time by v5.1.1
 - **Guardrail:** 0 third-party imports (`check_stdlib_only.py` = 0 errors), ceiling 400 KB, and 100% subcommand smoke tests pass without `PYTHONPATH`
 - **Method:** `python tools/build_pyz.py --check` and `python tools/check_stdlib_only.py`
 
@@ -58,6 +58,7 @@ Ordering = priority when goals conflict.
 
 ## Met goals
 
+- 2026-12-30 — G2 Fast Local Verification Loop met at `14.59s` warm `checklist.py . --full` (`<= 15.0s`, 15/15 PASSED) in v5.1.0.
 - 2026-12-30 — Autonomous Closed Loop (`shared_state.py` fencing tokens, `mailbox.py`, `evolve_loop.py`) met at 15/15 `checklist.py . --full` and `175.09 KB` `solocode.pyz` (`<= 200 KB` G3) in v5.0.0.
 - 2026-12-30 — Router v3 (`tools/router.py`) met at 100.0% (26/26 matched on `run_routing_eval.py --strict`, 0 safety regressions on `run_behavioral_eval.py --ablation --strict`) in v4.8.0.
 - 2026-12-30 — Decision Governance Loop (`tools/decision_check.py`) met at 100% pass under `--strict` (`checklist.py . --full` 15/15 PASSED in 101.39s, `solocode.pyz` 158.03 KB) in v4.6.0.

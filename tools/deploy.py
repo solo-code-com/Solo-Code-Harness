@@ -93,6 +93,7 @@ RETIRED_ARTIFACTS: dict[str, frozenset[str]] = {
         {
             ".claude",
             ".claude-plugin",
+            ".copilot",
         }
     ),
     # Files in a still-shipped exclusive dir whose parent no longer ships anything.
@@ -283,6 +284,7 @@ DIRS_OPENCODE = [
 GOVERNANCE_PROFILE_FILES: tuple[str, ...] = (
     "tools/__init__.py",
     "tools/_common.py",
+    "tools/decision_check.py",
     "tools/gov_gate.py",
     "tools/control_paths.py",
     "tools/protected_state.py",
@@ -988,6 +990,8 @@ def copy_file(src: Path, dst: Path, dry_run: bool, base: Path | None = None) -> 
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists():
+        if src.read_bytes() == dst.read_bytes():
+            return f"  [SKIP] {rel} — unchanged"
         shutil.copy2(src, dst)
         return f"  [UPD] {rel}"
     else:
@@ -1020,8 +1024,11 @@ def copy_tree(src: Path, dst: Path, dry_run: bool) -> tuple[int, int, list[str]]
                 skipped.append(f"  [DRY] {target}")
                 new += 1
             elif target.exists():
-                shutil.copy2(item, target)
-                updated += 1
+                if item.read_bytes() == target.read_bytes():
+                    skipped.append(f"  [SKIP] {rel} — unchanged")
+                else:
+                    shutil.copy2(item, target)
+                    updated += 1
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(item, target)
@@ -1695,6 +1702,19 @@ def deploy_governance_only(target_path: Path, dry_run: bool) -> int:
     return 0
 
 
+def _prebuilt_pyz_is_fresh(prebuilt: Path) -> bool:
+    """Return True iff `prebuilt` exists and is newer than all packaged sources."""
+    if not prebuilt.is_file():
+        return False
+    pyz_mtime = prebuilt.stat().st_mtime
+    sources: list[Path] = [
+        *(ROOT / "tools").glob("*.py"),
+        *(ROOT / "tools" / "config").glob("*"),
+        *(ROOT / ".github" / "scripts").glob("*.py"),
+    ]
+    return all(pyz_mtime >= p.stat().st_mtime for p in sources if p.is_file())
+
+
 def deploy_zipapp(target_path: Path, dry_run: bool) -> int:
     """Ship a single-file `tools/solocode.pyz` executable and its `.harness.lock`."""
     from tools import build_pyz
@@ -1714,7 +1734,7 @@ def deploy_zipapp(target_path: Path, dry_run: bool) -> int:
         return 0
 
     dst_pyz.parent.mkdir(parents=True, exist_ok=True)
-    if prebuilt.is_file():
+    if _prebuilt_pyz_is_fresh(prebuilt):
         shutil.copy2(prebuilt, dst_pyz)
         source_note = "prebuilt"
     else:
@@ -1729,12 +1749,15 @@ def deploy_zipapp(target_path: Path, dry_run: bool) -> int:
 
     lock_text = (
         "# Solo-Code Harness Manifest (zipapp profile)\n"
-        f'harness = "solo-code"\n'
+        "[harness]\n"
+        'name = "solo-code"\n'
         f'version = "{_harness_version()}"\n'
-        f'profile = "zipapp"\n'
+        'mode = "zipapp"\n'
+        'profile = "zipapp"\n'
         f'generated_at = "{datetime.now(timezone.utc).isoformat()}"\n'
-        f'shared_paths = ["tools/solocode.pyz"]\n'
-        f'content_fingerprint = "sha256:{digest}"\n'
+        f'content_fingerprint = "sha256:{digest}"\n\n'
+        "[shared_files]\n"
+        'paths = ["tools/solocode.pyz"]\n'
     )
     (target_path / ".harness.lock").write_text(
         lock_text, encoding="utf-8", newline="\n"
@@ -1792,11 +1815,25 @@ def deploy(
 
     dirs = _dirs_for_engine(engine)
 
+    old_lock = target_path / ".harness.lock"
+    old_version = None
+    if old_lock.is_file():
+        old_version = lock_value(
+            old_lock.read_text(encoding="utf-8", errors="replace"),
+            "harness",
+            "version",
+        )
+    new_version = _harness_version()
+
     mode = "DRY RUN" if dry_run else "LIVE"
     print(f"=== Solo-Code Harness Deploy ({mode}) ===")
-    print(f"  Source : {ROOT}")
-    print(f"  Target : {target_path}")
-    print(f"  Engine : {engine}")
+    print(f"  Source  : {ROOT}")
+    print(f"  Target  : {target_path}")
+    print(f"  Engine  : {engine}")
+    if old_version:
+        print(f"  Upgrade : {old_version} -> {new_version}")
+    else:
+        print(f"  Fresh deploy: {new_version}")
     print()
 
     print("--- Root Files ---")
@@ -1861,6 +1898,16 @@ def deploy(
         print(f"    cd {target_path}")
         print("    python .github/scripts/security_scan.py .")
         print("    python .github/scripts/checklist.py .")
+        if not any(
+            (target_path / rel).is_file()
+            for rel in (
+                "PRINCIPLES.md",
+                "docs/PRINCIPLES.md",
+                "GOALS.md",
+                "docs/GOALS.md",
+            )
+        ):
+            print("    python tools/decision_check.py init .")
 
         replaced = []
         if not dry_run:

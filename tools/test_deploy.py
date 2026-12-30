@@ -2215,3 +2215,51 @@ def test_deploy_script_entrypoint_and_sys_path_guard(monkeypatch):
 
     assert exc.value.code == 0
     assert str(deploy.ROOT) in sys.path
+
+
+def test_idempotent_copy_preserves_mtime_and_reports_skip(tmp_path: Path):
+    import os
+    import time
+
+    src = tmp_path / "src.txt"
+    dst = tmp_path / "dst.txt"
+    src.write_text("identical\n", encoding="utf-8")
+    dst.write_text("identical\n", encoding="utf-8")
+    old_time = time.time() - 3600
+    os.utime(dst, (old_time, old_time))
+    before_mtime = dst.stat().st_mtime_ns
+
+    status = deploy.copy_file(src, dst, dry_run=False, base=tmp_path)
+    assert "[SKIP]" in status
+    assert "unchanged" in status
+    assert dst.stat().st_mtime_ns == before_mtime
+
+
+def test_deploy_zipapp_lock_format_copilot_cleanup_and_upgrade_banner(
+    tmp_path: Path, capsys
+):
+    assert "tools/decision_check.py" in deploy.GOVERNANCE_PROFILE_FILES
+    assert ".copilot" in deploy.RETIRED_ARTIFACTS["exclusive_dirs"]
+
+    zip_target = tmp_path / "zip_proj"
+    zip_target.mkdir()
+    assert deploy.deploy_zipapp(zip_target, dry_run=False) == 0
+    lock_text = (zip_target / ".harness.lock").read_text(encoding="utf-8")
+    assert "[harness]" in lock_text
+    assert "[shared_files]" in lock_text
+    assert deploy.lock_shared_paths(lock_text) == ["tools/solocode.pyz"]
+    assert deploy.lock_value(lock_text, "harness", "mode") == "zipapp"
+
+    # Full deploy upgrade banner + .copilot cleanup + decision-check init hint
+    full_target = tmp_path / "full_proj"
+    full_target.mkdir()
+    (full_target / ".copilot").mkdir()
+    (full_target / ".copilot" / "legacy.md").write_text("old", encoding="utf-8")
+    (full_target / ".harness.lock").write_text(
+        '[harness]\nversion = "4.5.1"\n', encoding="utf-8"
+    )
+    assert deploy.deploy(str(full_target), engine="kilo", assume_yes=True) == 0
+    out = capsys.readouterr().out
+    assert "Upgrade : 4.5.1 ->" in out
+    assert "decision_check.py init ." in out
+    assert not (full_target / ".copilot").exists()

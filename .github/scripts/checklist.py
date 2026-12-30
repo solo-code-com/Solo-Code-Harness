@@ -312,13 +312,22 @@ def decision_check(project_path: Path) -> dict | None:
             [sys.executable, str(script), "check", str(project_path)],
             timeout=60,
         )
-    pyz = project_path / ".solocode" / "dist" / "solocode.pyz"
-    if pyz.is_file():
-        return run_check(
-            "Decision Check",
-            [sys.executable, str(pyz), "decision-check", "check", str(project_path)],
-            timeout=60,
-        )
+    for pyz in (
+        project_path / "tools" / "solocode.pyz",
+        project_path / ".solocode" / "dist" / "solocode.pyz",
+    ):
+        if pyz.is_file():
+            return run_check(
+                "Decision Check",
+                [
+                    sys.executable,
+                    str(pyz),
+                    "decision-check",
+                    "check",
+                    str(project_path),
+                ],
+                timeout=60,
+            )
     try:
         dc_mod = importlib.import_module("tools.decision_check")
     except ImportError:

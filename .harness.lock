@@ -9,14 +9,14 @@
 # [shared_files] mới là harness; file khác ở đó là CODE DỰ ÁN.
 
 [harness]
-version = "5.1.0"
+version = "5.1.1"
 source = "solo-code-io/solo-code-cli"
-generated_at = "2026-12-30T11:28:54Z"
+generated_at = "2026-12-30T11:44:18Z"
 mode = "root"
-content_fingerprint = "sha256:cadf77f925c3b3fc9785da97fab7c6e51817ecf845fbc1ef5e16044ec28a928a"
+content_fingerprint = "sha256:5e89a73b3ae7db683921e402bdcf3dd4aad35872bff2fe233efc720d7b391b76"
 # sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
 
-# --- ENGINE STATUS (v5.1.0) ---
+# --- ENGINE STATUS (v5.1.1) ---
 # .opencode/  -> first-class primary agent engine, now targeting OpenCode v2
 #                (@opencode/cli + @opencode/plugin; the v1 line opencode-ai /
 #                @opencode-ai/plugin is retired). tools/opencode_engine.py

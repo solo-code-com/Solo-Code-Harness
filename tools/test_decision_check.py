@@ -383,3 +383,13 @@ def test_checklist_decision_check_opt_in(tmp_path: pathlib.Path) -> None:
         assert res_pyz is not None
         assert res_pyz["passed"] is True
         assert "1 principles, 1 goals" in res_pyz["output"]
+
+        # Fallback 0: tools/solocode.pyz takes precedence over .solocode/dist/solocode.pyz
+        tools_pyz = tmp_path / "tools" / "solocode.pyz"
+        tools_pyz.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(pyz_src, tools_pyz)
+        pyz_dst.unlink()
+        res_tools_pyz = mod.decision_check(tmp_path)
+        assert res_tools_pyz is not None
+        assert res_tools_pyz["passed"] is True
+        assert "1 principles, 1 goals" in res_tools_pyz["output"]

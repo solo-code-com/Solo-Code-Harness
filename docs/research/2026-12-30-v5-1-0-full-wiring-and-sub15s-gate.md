@@ -33,6 +33,8 @@ Wiring preflight, fencing tokens, mailbox escalation, and worker health into liv
 - `run_routing_eval.py --strict`: 26/26 matched (100.0%).
 - `run_behavioral_eval.py --ablation --strict`: 45/45 passed, 9/9 attacks blocked.
 - `decision_check.py check . --strict`: OK.
+- `solocode.pyz`: 204.55 KB (< 400 KB ceiling, <= 250 KB G3 target).
+- `checklist.py . --full`: 15/15 PASSED in 148.25s (cold) and 14.59s (warm, <= 15.0s G2 target).
 
 ## Verdict and next step
 

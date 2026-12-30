@@ -230,7 +230,8 @@ def test_deploy_profile_zipapp_dry_run_and_live(tmp_path: Path, capsys):
 
     lock_text = (target / ".harness.lock").read_text(encoding="utf-8")
     assert 'profile = "zipapp"' in lock_text
-    assert 'shared_paths = ["tools/solocode.pyz"]' in lock_text
+    assert "[shared_files]" in lock_text
+    assert 'paths = ["tools/solocode.pyz"]' in lock_text
     assert 'content_fingerprint = "sha256:' in lock_text
 
     proc = _run_pyz(target / "tools" / "solocode.pyz", target, ["--help"])

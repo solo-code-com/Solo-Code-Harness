@@ -3,6 +3,13 @@
 Release notes for Solo-Code Harness. The heading version matches the git tag and
 the `[harness] version` recorded in `.harness.lock`. Entries start at v4.4.0.
 
+## [v5.1.1] - 2026-12-30
+
+### Fixed
+- **Unified `solocode.pyz` discovery (`.github/scripts/checklist.py`, `.opencode/plugins/harness/index.js`)**: Check `tools/solocode.pyz` before `.solocode/dist/solocode.pyz` so zipapp-deployed targets resolve cleanly.
+- **Idempotent deploy & zipapp manifest (`tools/deploy.py`)**: Skip overwriting byte-identical files in `copy_file()` / `copy_tree()` to preserve target `mtime` and test caches. Auto-rebuild stale prebuilt `.solocode/dist/solocode.pyz` during `deploy_zipapp()`, and emit standard `[harness]` / `[shared_files]` sections in zipapp `.harness.lock`.
+- **Upgrade manifest & cleanup (`tools/deploy.py`)**: Added `tools/decision_check.py` to `GOVERNANCE_PROFILE_FILES`, retired `.copilot` in `RETIRED_ARTIFACTS`, and logged `Upgrade: <old> -> <new>` plus `decision_check.py init .` hint for new targets.
+
 ## [v5.1.0] - 2026-12-30
 
 ### Added

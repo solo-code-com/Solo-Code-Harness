@@ -646,6 +646,9 @@ def test_context_hook_injects_pending_mailbox_once_per_session(tmp_path):
         json.dumps({"id": "mb-1", "status": "pending", "question": "Proceed?"}),
         encoding="utf-8",
     )
+    # Also verify tools/solocode.pyz path is supported in plugin source
+    plugin_text = PLUGIN.read_text(encoding="utf-8")
+    assert '"tools", "solocode.pyz"' in plugin_text
     runner = tmp_path / "mb_check.mjs"
     runner.write_text(
         "import { pathToFileURL } from 'node:url';\n"
