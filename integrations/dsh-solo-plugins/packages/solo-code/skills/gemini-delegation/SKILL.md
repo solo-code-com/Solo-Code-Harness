@@ -1,6 +1,6 @@
 ---
 name: gemini-delegation
-description: Routes read-heavy work, broad scoped changes, and independent review to Gemini through the Antigravity headless CLI, selecting gemini-3.8-flash high/medium/low by task complexity. Use GUI inbox/outbox handoff only when a rendered UI needs human verification.
+description: Routes read-heavy work, broad scoped changes, and independent review to Gemini through the Antigravity headless CLI, selecting gemini-helium-medium or gemini-helium-high by task complexity (default resolved from tools/config/gemini-roles.json or SOLOCODE_MODEL_ANTIGRAVITY). Use GUI inbox/outbox handoff only when a rendered UI needs human verification.
 ---
 
 # Gemini/Antigravity Delegation — Headless Worker
@@ -120,13 +120,13 @@ gate.
 
 ```powershell
 # Read-only task
-python tools/antigravity_delegate.py "<task>" --model gemini-3.8-flash-medium
+python tools/antigravity_delegate.py "<task>" --model gemini-helium-medium
 
 # Read-only task that needs tools (greps, tests, git status), no write scope
-python tools/antigravity_delegate.py "<task>" --allow-tools --model gemini-3.8-flash-medium
+python tools/antigravity_delegate.py "<task>" --allow-tools --model gemini-helium-medium
 
 # Write task: narrow directory scope and explicit auto approval
-python tools/antigravity_delegate.py "<task>" --allow-dir src --auto-approve --model gemini-3.8-flash-high
+python tools/antigravity_delegate.py "<task>" --allow-dir src --auto-approve --model gemini-helium-high
 ```
 
 ### Tool permissions and silent failures
@@ -149,9 +149,9 @@ draw the same account quota, so spend the cheapest level that fits:
 
 | Complexity | Model id | Use for |
 |---|---|---|
-| Low | `gemini-3.8-flash-low` | Mechanical, single-file, little reasoning |
-| Medium (default) | `gemini-3.8-flash-medium` | Multi-file summarize/compare, scoped refactor |
-| High | `gemini-3.8-flash-high` | Independent design review, subtle bug hunt |
+| Low | `gemini-helium-low` | Mechanical, single-file, little reasoning |
+| Medium (default) | `gemini-helium-medium` | Multi-file summarize/compare, scoped refactor |
+| High | `gemini-helium-high` | Independent design review, subtle bug hunt |
 
 ### Authentication, quota, and account rotation
 

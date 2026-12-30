@@ -41,7 +41,7 @@
                 | **Deep code work** — implement the brief | **DeepSeek V4.1 Flash via OpenCode CLI**, or **via Kilo CLI** when the OpenCode path is unstable | OpenCode: `python tools/opencode_delegate.py "<the brief>" --model opencode-go/deepseek-v4.1-flash` · Kilo: `python tools/kilo_cli_delegate.py "<the brief>" --model opencode-go/deepseek/deepseek-v4.1-flash` (same model, full upstream id, and the Kilo server must be running: `python tools/kilo_server_manager.py ensure`) |
                 | **A brief-shaped change, one file or one precise edit** — fastest path, and the worker can run the tests itself | **DeepSeek V4.1 Flash over the provider's own API** (no CLI in the middle) | `python tools/model_api.py --prompt-file <brief> --tools read,command --allow-program python3,ruff --sandbox wsl --transcript <file>` — measured: a trivial prompt 2.3s, a one-file change 22s, a two-command self-verification 10.9s inside the WSL fence; **the orchestrator applies and verifies the result**, and `--sandbox wsl` runs each command in namespaces where only the workspace is writable. Limits: keep the prompt under ~35K tokens (a 38K prompt drew HTTP 503 from the provider's gateway), and the returned diff may need a manual apply. |
                 | DeepSeek-native heavier runs | **dsh** | `python tools/dsh_delegate.py "<brief>"` (needs its environment set up) |
-                | **Fast / light work** — lookups, one-liners, "just check this": its tokens are free | **Gemini 3.8 Flash via Antigravity CLI** | `python tools/antigravity_delegate.py "<task>" --model gemini-3.8-flash-medium` |
+                | **Fast / light work** — lookups, one-liners, "just check this": its tokens are free | **Gemini Helium via Antigravity CLI** | `python tools/antigravity_delegate.py "<task>" --model gemini-helium-medium` |
                 | Architecture, product, security decision | **Here** | Judgment is not delegable |
 
                 The loop: **the orchestrator** receives and splits → **Codex writes the brief** → **DeepSeek
@@ -54,7 +54,7 @@
 
                 The OpenCode wrapper also reaches the DeepSeek **strong** tier with
                 `--model opencode-go/deepseek-v4-pro`. Pick the Antigravity tier by complexity:
-                `gemini-3.8-flash-low` (mechanical), `medium` (default multi-file), `high` (hard
+                `gemini-helium-low` (mechanical), `medium` (default multi-file, via `tools/config/gemini-roles.json` or `SOLOCODE_MODEL_ANTIGRAVITY`), `high` (hard
                 reasoning).
 
                 A live `dsh` run still needs its environment set up: `CI=true`, a one-time
