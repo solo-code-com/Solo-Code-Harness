@@ -75,8 +75,10 @@ REPO_TREE_SKIP = (
     ".harness-tmp/",
     ".pytest_cache/",
     ".ruff_cache/",
+    ".solocode/",
     ".venv/",
     "__pycache__/",
+    ".coverage",
     ".pyc",
 )
 
@@ -151,7 +153,10 @@ def repo_tree_key(root: Path | None = None) -> str | None:
                 or f"/{pattern}" in normalized
             )
             if pattern.endswith("/")
-            else normalized.endswith(pattern)
+            else (
+                normalized.endswith(pattern)
+                or Path(normalized).name.startswith(".coverage")
+            )
             for pattern in REPO_TREE_SKIP
         ):
             continue

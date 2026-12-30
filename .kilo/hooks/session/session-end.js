@@ -212,6 +212,31 @@ process.stdin.on('end', () => {
     if (trimmedOutputs > 0) {
       process.stderr.write(`[Solo-Code] ℹ ${trimmedOutputs} tool outputs were trimmed to save context. Full data in .kilo/state/tool-outputs/\n\n`);
     }
+
+    try {
+      const evolveScript = path.join(process.cwd(), 'tools', 'evolve_loop.py');
+      if (fs.existsSync(evolveScript)) {
+        const res = spawnSync(
+          process.env.PYTHON || 'python',
+          [evolveScript, '--dry-run', '--json', '--root', process.cwd()],
+          {
+            encoding: 'utf8',
+            cwd: process.cwd(),
+            timeout: 3000,
+            windowsHide: true,
+            shell: process.platform === 'win32',
+          }
+        );
+        if (res.status === 0 && res.stdout) {
+          const data = JSON.parse(res.stdout);
+          if (data.recurring_count > 0 && Array.isArray(data.created) && data.created.length > 0) {
+            process.stderr.write(
+              `[Solo-Code] ℹ ${data.created.length} recurring failure(s) ready for quarantine — run solocode.pyz evolve\n\n`
+            );
+          }
+        }
+      }
+    } catch {}
   } catch (err) {
     process.stderr.write(`[SessionEnd] Warning: ${err.message}\n`);
   }

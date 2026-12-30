@@ -171,3 +171,61 @@ def test_cli_json_file_and_stdout(tmp_path: Path, capsys):
     assert log_miner.main(["--root", str(tmp_path), "--json", "-"]) == 0
     stdout_json = json.loads(capsys.readouterr().out)
     assert stdout_json["total_runs"] == 0
+
+
+def test_skill_ablation_without_logs(tmp_path: Path):
+    _write_pricing(tmp_path)
+    skill_dir = tmp_path / ".kilo" / "skill" / "heavy-unused"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("X" * 4400, encoding="utf-8")
+
+    report = log_miner.mine(tmp_path)
+    ablation = report["skill_ablation"]
+    assert ablation["total_skills"] == 1
+    assert ablation["observed_runs"] == 0
+    assert len(ablation["unused"]) == 1
+    assert len(ablation["heavy_unused"]) == 1
+    assert ablation["heavy_unused"][0]["est_tokens"] == 1100
+    assert all(r["category"] != "skill-ablation" for r in report["recommendations"])
+
+
+def test_skill_ablation_with_logs_and_markdown(tmp_path: Path):
+    _write_pricing(tmp_path)
+    for sid, size in (
+        ("used-skill", 4400),
+        ("heavy-unused", 5000),
+        ("light-unused", 400),
+    ):
+        d = tmp_path / ".kilo" / "skill" / sid
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text("A" * size, encoding="utf-8")
+    (tmp_path / ".kilo" / "skill-index.json").write_text(
+        json.dumps(
+            {
+                "skills": [
+                    {"id": "used-skill", "description": "used"},
+                    {"id": "heavy-unused", "description": "heavy"},
+                    {"id": "light-unused", "description": "light"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    solocode = tmp_path / ".solocode"
+    solocode.mkdir(parents=True)
+    (solocode / "route-decisions.jsonl").write_text(
+        json.dumps({"skills": ["used-skill"]}) + "\n",
+        encoding="utf-8",
+    )
+
+    report = log_miner.mine(tmp_path)
+    ablation = report["skill_ablation"]
+    assert ablation["total_skills"] == 3
+    assert ablation["observed_runs"] == 1
+    assert [s["id"] for s in ablation["active"]] == ["used-skill"]
+    assert [s["id"] for s in ablation["heavy_unused"]] == ["heavy-unused"]
+    assert any(r["category"] == "skill-ablation" for r in report["recommendations"])
+
+    md = log_miner.format_markdown(report)
+    assert "## Skill Ablation" in md
+    assert "`heavy-unused`" in md

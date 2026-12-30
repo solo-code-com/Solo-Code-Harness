@@ -21,7 +21,7 @@
 // appended after that wildcard is the one exception: the small-edit paths below.
 
 import { execFileSync } from "node:child_process"
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
 import { compactionPlan, readPack } from "./handoff-reader.js"
@@ -269,6 +269,51 @@ export default {
             if (plan.inject && Array.isArray(event?.system)) {
               event.system.push({ type: "text", text: plan.inject })
             }
+            if (Array.isArray(event?.system)) {
+              try {
+                const mbDir = join(directory, STATE_DIR, "mailbox")
+                if (existsSync(mbDir)) {
+                  const pendingIds = []
+                  for (const name of readdirSync(mbDir).sort()) {
+                    if (!name.endsWith(".json")) continue
+                    try {
+                      const item = JSON.parse(readFileSync(join(mbDir, name), "utf8"))
+                      if (item?.status === "pending" && item?.id) pendingIds.push(item.id)
+                    } catch {}
+                  }
+                  if (pendingIds.length > 0) {
+                    const preview = pendingIds.slice(0, 3).join(", ")
+                    event.system.push({
+                      type: "text",
+                      text: `<mailbox>${pendingIds.length} pending: ${preview} — run solocode.pyz mailbox list</mailbox>`,
+                    })
+                  }
+                }
+              } catch {}
+              try {
+                const dirty = git(directory, ["status", "--porcelain"]).split("\n").filter(Boolean).length
+                if (dirty > 0) {
+                  const pyz = join(directory, STATE_DIR, "dist", "solocode.pyz")
+                  const script = join(directory, "tools", "context_pack.py")
+                  const argv = existsSync(pyz)
+                    ? [pyz, "context-pack", "--preflight", "--root", directory]
+                    : existsSync(script)
+                      ? [script, "--preflight", "--root", directory]
+                      : null
+                  if (argv) {
+                    const out = execFileSync(process.env.PYTHON || "python", argv, {
+                      cwd: directory,
+                      encoding: "utf8",
+                      timeout: 2000,
+                      stdio: ["ignore", "pipe", "ignore"],
+                    }).trim()
+                    if (out.startsWith("<preflight-brief")) {
+                      event.system.push({ type: "text", text: out })
+                    }
+                  }
+                }
+              } catch {}
+            }
           } catch (error) {
             note(directory, "handoff hook unavailable: " + error)
           }
@@ -315,6 +360,51 @@ export default {
             const plan = compactionPlan(pack, branch, sha)
             if (plan.inject && Array.isArray(event?.system)) {
               event.system.push({ type: "text", text: plan.inject })
+            }
+            if (Array.isArray(event?.system)) {
+              try {
+                const mbDir = join(directory, STATE_DIR, "mailbox")
+                if (existsSync(mbDir)) {
+                  const pendingIds = []
+                  for (const name of readdirSync(mbDir).sort()) {
+                    if (!name.endsWith(".json")) continue
+                    try {
+                      const item = JSON.parse(readFileSync(join(mbDir, name), "utf8"))
+                      if (item?.status === "pending" && item?.id) pendingIds.push(item.id)
+                    } catch {}
+                  }
+                  if (pendingIds.length > 0) {
+                    const preview = pendingIds.slice(0, 3).join(", ")
+                    event.system.push({
+                      type: "text",
+                      text: `<mailbox>${pendingIds.length} pending: ${preview} — run solocode.pyz mailbox list</mailbox>`,
+                    })
+                  }
+                }
+              } catch {}
+              try {
+                const dirty = git(directory, ["status", "--porcelain"]).split("\n").filter(Boolean).length
+                if (dirty > 0) {
+                  const pyz = join(directory, STATE_DIR, "dist", "solocode.pyz")
+                  const script = join(directory, "tools", "context_pack.py")
+                  const argv = existsSync(pyz)
+                    ? [pyz, "context-pack", "--preflight", "--root", directory]
+                    : existsSync(script)
+                      ? [script, "--preflight", "--root", directory]
+                      : null
+                  if (argv) {
+                    const out = execFileSync(process.env.PYTHON || "python", argv, {
+                      cwd: directory,
+                      encoding: "utf8",
+                      timeout: 2000,
+                      stdio: ["ignore", "pipe", "ignore"],
+                    }).trim()
+                    if (out.startsWith("<preflight-brief")) {
+                      event.system.push({ type: "text", text: out })
+                    }
+                  }
+                }
+              } catch {}
             }
             if (plan.writeFallback) {
               const checkpoint = {

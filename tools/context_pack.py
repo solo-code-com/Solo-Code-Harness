@@ -41,6 +41,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -701,6 +702,281 @@ def _stamp(args: argparse.Namespace, root: Path) -> int:
     return 0
 
 
+DEFAULT_PREFLIGHT_MAX_TOKENS = 150
+
+_PREFLIGHT_FIELD_RE = re.compile(
+    r"^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?\*\*([^*:\n]+):\*\*(.*)$",
+    re.MULTILINE,
+)
+
+
+def _find_doc(root: Path, name: str) -> Path | None:
+    for cand in (root / name, root / "docs" / name):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _preflight_verdicts(root: Path, target_tokens: set[str]) -> list[dict[str, str]]:
+    """Return up to 2 reject/adapt research notes matching target tokens."""
+    if not target_tokens:
+        return []
+    matches: list[tuple[int, str, dict[str, str]]] = []
+    for folder in (root / "docs" / "research", root / "research"):
+        if not folder.is_dir():
+            continue
+        for note in sorted(folder.glob("*.md"), reverse=True):
+            try:
+                text = note.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            verdict = ""
+            for key, val in _PREFLIGHT_FIELD_RE.findall(text):
+                if key == "Verdict":
+                    verdict = val.strip().lower()
+                    break
+            if verdict not in ("reject", "adapt"):
+                continue
+            overlap = len(target_tokens & _tokens(text))
+            if overlap <= 0:
+                continue
+            title = note.stem
+            for line in text.splitlines():
+                if line.startswith("# "):
+                    title = line[2:].strip()
+                    break
+            reason = ""
+            in_verdict_sec = False
+            for line in text.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("## "):
+                    in_verdict_sec = stripped[3:].strip().lower().startswith("verdict")
+                    continue
+                if in_verdict_sec and stripped and not stripped.startswith("#"):
+                    reason = stripped
+                    break
+            if not reason:
+                for line in text.splitlines():
+                    s = line.strip()
+                    if (
+                        s
+                        and not s.startswith("#")
+                        and "**Verdict:**" not in s
+                        and not _PREFLIGHT_FIELD_RE.match(s)
+                    ):
+                        reason = s
+                        break
+            matches.append(
+                (
+                    overlap,
+                    note.name,
+                    {
+                        "title": title,
+                        "verdict": verdict,
+                        "reason": _truncate(reason, 120),
+                    },
+                )
+            )
+    matches.sort(key=lambda item: (-item[0], item[1]))
+    return [item[2] for item in matches[:2]]
+
+
+def _preflight_principles_and_goals(
+    root: Path, target_tokens: set[str]
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Return up to 2 principles and 1 goal (+guardrail) matching target tokens."""
+    principles: list[dict[str, str]] = []
+    p_path = _find_doc(root, "PRINCIPLES.md")
+    if p_path is not None and target_tokens:
+        try:
+            text = p_path.read_text(encoding="utf-8", errors="replace")
+            scored_p: list[tuple[int, int, dict[str, str]]] = []
+            parts = re.split(r"^## +(P\d+[^\n]*)$", text, flags=re.MULTILINE)
+            for idx, i in enumerate(range(1, len(parts), 2)):
+                head = parts[i].strip()
+                body = parts[i + 1] if i + 1 < len(parts) else ""
+                overlap = len(target_tokens & _tokens(head + " " + body))
+                if overlap > 0:
+                    pid = head.split()[0]
+                    rule = ""
+                    for key, val in _PREFLIGHT_FIELD_RE.findall(body):
+                        if key == "Rule":
+                            rule = val.strip()
+                            break
+                    scored_p.append(
+                        (
+                            overlap,
+                            idx,
+                            {"id": pid, "head": head, "rule": _truncate(rule, 120)},
+                        )
+                    )
+            scored_p.sort(key=lambda item: (-item[0], item[1]))
+            principles = [item[2] for item in scored_p[:2]]
+        except OSError:
+            pass
+
+    goals: list[dict[str, str]] = []
+    g_path = _find_doc(root, "GOALS.md")
+    if g_path is not None and target_tokens:
+        try:
+            text = g_path.read_text(encoding="utf-8", errors="replace")
+            scored_g: list[tuple[int, int, dict[str, str]]] = []
+            parts = re.split(r"^### +(G\d+[^\n]*)$", text, flags=re.MULTILINE)
+            for idx, i in enumerate(range(1, len(parts), 2)):
+                head = parts[i].strip()
+                body = parts[i + 1] if i + 1 < len(parts) else ""
+                overlap = len(target_tokens & _tokens(head + " " + body))
+                if overlap > 0:
+                    gid = head.split()[0]
+                    clean_head = (
+                        re.sub(rf"^{re.escape(gid)}\s*(?:[—\-:]\s*)?", "", head).strip()
+                        or head
+                    )
+                    guardrail = ""
+                    for key, val in _PREFLIGHT_FIELD_RE.findall(body):
+                        if key == "Guardrail":
+                            guardrail = val.strip()
+                            break
+                    scored_g.append(
+                        (
+                            overlap,
+                            idx,
+                            {
+                                "id": gid,
+                                "head": clean_head,
+                                "guardrail": _truncate(guardrail, 100),
+                            },
+                        )
+                    )
+            scored_g.sort(key=lambda item: (-item[0], item[1]))
+            goals = [item[2] for item in scored_g[:1]]
+        except OSError:
+            pass
+
+    return principles, goals
+
+
+def _preflight_failures(
+    root: Path, targets: list[str], target_tokens: set[str]
+) -> list[str]:
+    """Return up to 2 recent failure signatures mentioning target files or tokens."""
+    if not target_tokens and not targets:
+        return []
+    needles = {Path(t).stem.lower() for t in targets if t} | target_tokens
+    seen: list[str] = []
+
+    def _record(sig: str) -> None:
+        clean = _truncate(" ".join(sig.split()), 100)
+        if clean and clean not in seen:
+            seen.append(clean)
+
+    def _is_recovery_hint(line: str) -> bool:
+        low = line.lower()
+        return "circuit_breaker.py reset" in low or low.startswith(
+            ("`python ", "python tools/", "reset ")
+        )
+
+    report = root / ".solocode" / "TASK_FAILURE_REPORT.md"
+    if report.is_file():
+        try:
+            for line in reversed(
+                report.read_text(encoding="utf-8", errors="replace").splitlines()
+            ):
+                s = line.strip()
+                if (
+                    s
+                    and not s.startswith("#")
+                    and not _is_recovery_hint(s.lstrip("-* "))
+                    and (needles & _tokens(s))
+                ):
+                    _record(s.lstrip("-* "))
+                    if len(seen) >= 2:
+                        return seen
+        except OSError:
+            pass
+
+    solocode_dir = root / ".solocode"
+    if solocode_dir.is_dir():
+        for path in sorted(solocode_dir.glob("*-usage.jsonl"), reverse=True):
+            try:
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for raw in reversed(lines):
+                if not raw.strip():
+                    continue
+                try:
+                    row = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                err = row.get("error") or row.get("error_signature") or ""
+                if not isinstance(err, str) or not err.strip():
+                    continue
+                if needles & _tokens(err + " " + str(row.get("target") or "")):
+                    _record(err)
+                    if len(seen) >= 2:
+                        return seen
+    return seen
+
+
+def build_preflight(
+    root: Path, targets: list[str], max_tokens: int = DEFAULT_PREFLIGHT_MAX_TOKENS
+) -> dict[str, Any]:
+    """Build a read-only preflight brief cross-referencing verdicts, P/G, and failures."""
+    clean_targets = [t.strip() for t in targets if isinstance(t, str) and t.strip()]
+    target_tokens = _tokens(" ".join(clean_targets))
+    verdicts = _preflight_verdicts(root, target_tokens)
+    principles, goals = _preflight_principles_and_goals(root, target_tokens)
+    failures = _preflight_failures(root, clean_targets, target_tokens)
+    return {
+        "targets": clean_targets,
+        "max_tokens": max(1, int(max_tokens)),
+        "verdicts": verdicts,
+        "principles": principles,
+        "goals": goals,
+        "failures": failures,
+    }
+
+
+def render_preflight(
+    brief: dict[str, Any], max_tokens: int = DEFAULT_PREFLIGHT_MAX_TOKENS
+) -> str:
+    """Render a compact <preflight-brief> block capped at max_tokens * 4 chars."""
+    verdicts = brief.get("verdicts") or []
+    principles = brief.get("principles") or []
+    goals = brief.get("goals") or []
+    failures = brief.get("failures") or []
+    if not (verdicts or principles or goals or failures):
+        return ""
+
+    char_cap = max(32, int(max_tokens) * 4)
+    targets_attr = ",".join(str(t) for t in (brief.get("targets") or [])[:4])
+    header = f'<preflight-brief targets="{targets_attr}">'
+    footer = "</preflight-brief>"
+
+    lines: list[str] = []
+    for v in verdicts:
+        lines.append(f"verdict[{v['verdict']}]: {v['title']} — {v['reason']}")
+    for p in principles:
+        lines.append(f"{p['id']}: {p['rule'] or p['head']}")
+    for g in goals:
+        guard = f" (guardrail: {g['guardrail']})" if g.get("guardrail") else ""
+        lines.append(f"{g['id']}: {g['head']}{guard}")
+    for f in failures:
+        lines.append(f"failure: {f}")
+
+    body = "\n".join(lines)
+    full = f"{header}\n{body}\n{footer}"
+    if len(full) <= char_cap:
+        return full
+
+    budget = max(0, char_cap - len(header) - len(footer) - 2)
+    clipped = _truncate(body, budget)
+    return f"{header}\n{clipped}\n{footer}"[:char_cap]
+
+
 def _cli_parser() -> argparse.ArgumentParser:
     """The argument parser for the render/read/write/stamp CLI."""
     parser = argparse.ArgumentParser(
@@ -720,11 +996,18 @@ def _cli_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="write a pack for the changed files (repeat --targets to name them)",
     )
+    mode.add_argument(
+        "--preflight",
+        action="store_true",
+        help="print a compact preflight brief for --targets (or changed files)",
+    )
     parser.add_argument(
         "path", nargs="?", default=None, help="input path (default: the checkpoint)"
     )
     parser.add_argument(
-        "--root", default=str(ROOT), help="repo root used for git state"
+        "--root",
+        default=str(ROOT if ROOT.is_dir() else Path.cwd()),
+        help="repo root used for git state",
     )
     parser.add_argument("--spec", default=None, help="JSON spec for --write")
     parser.add_argument("--path", dest="out_path", default=None, help="output path")
@@ -754,6 +1037,13 @@ def _cli_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="render a minimal token-saving handoff block with --render",
     )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=DEFAULT_PREFLIGHT_MAX_TOKENS,
+        metavar="N",
+        help="token budget for --preflight (default: 150)",
+    )
     return parser
 
 
@@ -766,7 +1056,24 @@ def main(argv: list[str] | None = None) -> int:
     if args.max_chars < 1:
         print("--max-chars must be >= 1", file=sys.stderr)
         return 1
+    if args.max_tokens < 1:
+        print("--max-tokens must be >= 1", file=sys.stderr)
+        return 1
     root = Path(args.root)
+    if args.preflight:
+        try:
+            targets = (
+                [v.strip() for v in args.targets if v.strip()]
+                if args.targets
+                else _changed_paths(root)
+            )
+            brief = build_preflight(root, targets, max_tokens=args.max_tokens)
+            rendered = render_preflight(brief, max_tokens=args.max_tokens)
+            if rendered:
+                print(rendered)
+        except Exception:  # noqa: BLE001 — preflight must never break a session
+            return 0
+        return 0
     if args.render:
         path = Path(args.path) if args.path else _checkpoint_path(root)
         try:

@@ -1126,3 +1126,104 @@ def test_cli_render_compact_flag(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "t: tools/a.py check" in out
     assert "decisions:" not in out
+
+
+def test_preflight_matches_reject_note_principles_goals_and_failures(tmp_path, capsys):
+    research = tmp_path / "docs" / "research"
+    research.mkdir(parents=True)
+    (research / "2026-12-20-context-pack-cache.md").write_text(
+        "# Research: context_pack cache\n\n"
+        "- **Date:** 2026-12-20\n"
+        "- **Verdict:** reject\n\n"
+        "## Verdict and next step\n\n"
+        "Rejected global memoization in context_pack because stale keys caused false greens.\n",
+        encoding="utf-8",
+    )
+    (research / "2026-12-21-unrelated-adopt.md").write_text(
+        "# Research: billing\n\n- **Verdict:** adopt\n\nAdopted billing.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "docs" / "PRINCIPLES.md").write_text(
+        "# Design Principles\n\n"
+        "## P6 — Token Budget Discipline\n\n"
+        "**Rule:** When context_pack overhead grows, compact handoffs.\n"
+        "**Because:** keeps prompt tokens low.\n"
+        "**Example:** context_pack compact.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "docs" / "GOALS.md").write_text(
+        "# Project Goals\n\n## Project goals\n\n"
+        "### G3 — Lightweight Distribution\n\n"
+        "- **Metric:** context_pack pyz size\n"
+        "- **Baseline:** 158 KB (measured 2026-12-30)\n"
+        "- **Target:** <= 170 KB by v4.7.0\n"
+        "- **Guardrail:** 0 third-party imports in context_pack\n"
+        "- **Method:** build_pyz.py --check\n",
+        encoding="utf-8",
+    )
+    solocode = tmp_path / ".solocode"
+    solocode.mkdir()
+    (solocode / "opencode-usage.jsonl").write_text(
+        json.dumps(
+            {"target": "tools/context_pack.py", "error": "ValueError in context_pack"}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    brief = context_pack.build_preflight(tmp_path, ["tools/context_pack.py"])
+    assert len(brief["verdicts"]) == 1
+    assert brief["verdicts"][0]["verdict"] == "reject"
+    assert [p["id"] for p in brief["principles"]] == ["P6"]
+    assert [g["id"] for g in brief["goals"]] == ["G3"]
+    assert len(brief["failures"]) == 1
+
+    rendered = context_pack.render_preflight(brief, max_tokens=150)
+    assert rendered.startswith("<preflight-brief")
+    assert rendered.endswith("</preflight-brief>")
+    assert len(rendered) <= 150 * 4
+    assert "verdict[reject]" in rendered
+    assert "P6:" in rendered
+    assert "G3:" in rendered
+
+    assert (
+        context_pack.main(
+            [
+                "--preflight",
+                "--targets",
+                "tools/context_pack.py",
+                "--root",
+                str(tmp_path),
+            ]
+        )
+        == 0
+    )
+    cli_out = capsys.readouterr().out
+    assert "<preflight-brief" in cli_out
+    assert len(cli_out.strip()) <= 150 * 4
+
+
+def test_preflight_respects_hard_cap_and_missing_files(tmp_path, capsys):
+    # Missing files -> empty output, exit 0, no crash
+    brief = context_pack.build_preflight(tmp_path, ["tools/missing.py"])
+    assert context_pack.render_preflight(brief) == ""
+    assert (
+        context_pack.main(
+            ["--preflight", "--targets", "tools/missing.py", "--root", str(tmp_path)]
+        )
+        == 0
+    )
+    assert capsys.readouterr().out == ""
+
+    # Hard cap <= max_tokens * 4 chars even with long inputs
+    (tmp_path / "PRINCIPLES.md").write_text(
+        "# P\n\n## P1 — Long Principle\n\n"
+        f"**Rule:** context_pack {'word ' * 100}\n**Because:** x\n**Example:** y\n",
+        encoding="utf-8",
+    )
+    long_brief = context_pack.build_preflight(
+        tmp_path, ["tools/context_pack.py"], max_tokens=40
+    )
+    rendered = context_pack.render_preflight(long_brief, max_tokens=40)
+    assert len(rendered) <= 40 * 4
+    assert rendered.endswith("</preflight-brief>")

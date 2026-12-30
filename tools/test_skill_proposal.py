@@ -625,3 +625,37 @@ def test_cli_main_promote_json_and_error_paths(tmp_path: Path, capsys) -> None:
     with pytest.raises(SystemExit) as excinfo:
         sp.main(["bogus-command"])
     assert excinfo.value.code == 1
+
+
+def test_ab_check_and_promote_regression_gate(tmp_path: Path, capsys):
+    sp = _load_tool()
+    skill_text = (
+        "---\nname: helper-skill\ndescription: Helps helper tasks.\n---\n# Helper\n"
+    )
+    canary = [sys.executable, "-c", "import sys; sys.exit(0)"]
+    sp.propose(
+        tmp_path,
+        slug="helper-skill",
+        skill_text=skill_text,
+        canary=canary,
+        rationale="why",
+    )
+
+    rc = sp.main(["--root", str(tmp_path), "--json", "ab-check", "helper-skill"])
+    assert rc == 0
+    ab = json.loads(capsys.readouterr().out)
+    assert ab["passed"] is True
+    assert ab["token_delta"] == round(len(skill_text) / 4.0, 1)
+
+    # Inject a negative routing_delta in proposal.json -> promote refuses unless --force
+    p_dir = tmp_path / ".solocode" / "skill-proposals" / "helper-skill"
+    manifest = json.loads((p_dir / "proposal.json").read_text(encoding="utf-8"))
+    manifest["ab_eval"]["routing_delta"] = -0.1
+    manifest["ab_eval"]["passed"] = False
+    (p_dir / "proposal.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    assert sp.main(["--root", str(tmp_path), "promote", "helper-skill"]) == 2
+    assert "[REFUSED]" in capsys.readouterr().err
+
+    assert sp.main(["--root", str(tmp_path), "promote", "helper-skill", "--force"]) == 0
+    capsys.readouterr()

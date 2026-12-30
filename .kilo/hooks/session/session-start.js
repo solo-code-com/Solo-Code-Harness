@@ -148,6 +148,25 @@ function logSessionStart(gitInfo, pkgManager) {
     `  Package manager: ${pkgManager.name} ${pkgManager.version}\n` +
     `  CWD: ${process.cwd()}\n\n`
   );
+
+  try {
+    const mbDir = path.join(process.cwd(), '.solocode', 'mailbox');
+    if (fs.existsSync(mbDir)) {
+      const pending = fs
+        .readdirSync(mbDir)
+        .filter(f => f.endsWith('.json'))
+        .filter(f => {
+          try {
+            return JSON.parse(fs.readFileSync(path.join(mbDir, f), 'utf8')).status === 'pending';
+          } catch {
+            return false;
+          }
+        });
+      if (pending.length > 0) {
+        process.stderr.write(`  [Mailbox] ${pending.length} pending decision(s) — run solocode.pyz mailbox list\n\n`);
+      }
+    }
+  } catch {}
 }
 
 // ---------------------------------------------------------------------------

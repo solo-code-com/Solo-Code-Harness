@@ -17,6 +17,7 @@ import importlib
 import json
 import subprocess
 import sys
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -537,6 +538,38 @@ def prepend_handoff(brief: str, handoff: str | None, *, load_prefix, emit) -> st
     return brief
 
 
+def inject_preflight_brief(
+    prompt: str,
+    root: Path,
+    targets: Sequence[str] | None = None,
+    max_tokens: int = 150,
+) -> str:
+    """Inject a compact <preflight-brief> after STRICT_GUARDRAIL when targets are given."""
+    clean_targets = [
+        t.strip() for t in (targets or []) if isinstance(t, str) and t.strip()
+    ]
+    if not clean_targets:
+        return prompt
+    try:
+        from tools import context_pack
+
+        brief = context_pack.build_preflight(
+            Path(root), clean_targets, max_tokens=max_tokens
+        )
+        rendered = context_pack.render_preflight(brief, max_tokens=max_tokens)
+    except Exception:  # noqa: BLE001 - preflight injection must never break delegation
+        return prompt
+    if not rendered:
+        return prompt
+    if STRICT_GUARDRAIL in prompt:
+        updated = prompt.replace(
+            STRICT_GUARDRAIL, STRICT_GUARDRAIL + rendered + "\n", 1
+        )
+    else:
+        updated = rendered + "\n" + prompt
+    return updated if len(updated) <= MAX_PROMPT_CHARS else prompt
+
+
 def build_final_prompt(
     brief: str,
     *,
@@ -546,6 +579,8 @@ def build_final_prompt(
     max_prompt_chars: int,
     emit,
     emit_guard=None,
+    preflight_root: Path | None = None,
+    preflight_targets: Sequence[str] | None = None,
 ) -> str | None:
     """Prepend the handoff, then the wrapper's guardrail; None when too long.
 
@@ -554,6 +589,8 @@ def build_final_prompt(
     """
     task = prepend_handoff(brief, handoff, load_prefix=load_prefix, emit=emit)
     prompt = apply_guardrail(task)
+    if preflight_root is not None and preflight_targets:
+        prompt = inject_preflight_brief(prompt, preflight_root, preflight_targets)
     if len(prompt) > max_prompt_chars:
         guard_emit = emit_guard if emit_guard is not None else emit
         added = (
@@ -661,6 +698,94 @@ def release_directory_lock(
         state.release_directory_lock(key, engine=engine, session_id=session_id)
 
 
+def acquire_fenced_lock_guarded(
+    *,
+    load_shared_state,
+    key: str,
+    engine: str,
+    model: str | None,
+    session_id: str,
+    reason: str,
+    emit,
+    label: str,
+    missing_module_allows: bool = False,
+) -> tuple[bool, int | None]:
+    """Take the directory lock and return (acquired, fence_token)."""
+    try:
+        module = load_shared_state()
+    except ImportError:
+        if missing_module_allows:
+            return True, None
+        raise
+    try:
+        with module.SharedState() as state:
+            if hasattr(state, "acquire_fenced_lock"):
+                dir_key = (
+                    module._directory_lock_path(key)
+                    if hasattr(module, "_directory_lock_path")
+                    else key
+                )
+                token = state.acquire_fenced_lock(
+                    dir_key,
+                    engine=engine,
+                    model=model,
+                    session_id=session_id,
+                    reason=reason,
+                )
+                return (token is not None), token
+            ok = bool(
+                state.acquire_directory_lock(
+                    key,
+                    engine=engine,
+                    model=model,
+                    session_id=session_id,
+                    reason=reason,
+                )
+            )
+            return ok, None
+    except Exception as exc:  # noqa: BLE001 - a broken lock service must deny
+        emit(
+            f"{label}: lock service failed ({type(exc).__name__}); "
+            "refusing to write without a lock"
+        )
+        return False, None
+
+
+def verify_fence_guarded(
+    *,
+    load_shared_state,
+    key: str,
+    token: int | None,
+    engine: str,
+    emit,
+    label: str,
+    missing_module_allows: bool = False,
+) -> bool:
+    """Verify the held lock's fence token (fail-closed on DB errors or stale tokens)."""
+    if token is None:
+        return True
+    try:
+        module = load_shared_state()
+    except ImportError:
+        return missing_module_allows
+    try:
+        with module.SharedState() as state:
+            if not hasattr(state, "verify_fence_token"):
+                return True
+            dir_key = (
+                module._directory_lock_path(key)
+                if hasattr(module, "_directory_lock_path")
+                else key
+            )
+            ok = bool(state.verify_fence_token(dir_key, token, engine=engine))
+            if not ok:
+                emit(f"{label}: fence token {token} is stale or lost for {key}")
+            return ok
+    except Exception as exc:  # noqa: BLE001 - fail-closed
+        emit(f"{label}: fence verification failed ({type(exc).__name__})")
+        return False
+
+
 def acquire_lock_guarded(
     *,
     load_shared_state,
@@ -673,36 +798,19 @@ def acquire_lock_guarded(
     label: str,
     missing_module_allows: bool = False,
 ) -> bool:
-    """Take the directory lock; a missing lock module may pass, a broken one refuses.
-
-    A missing module means this checkout has no lock service, and the run may
-    proceed. A module that exists but fails is different: the database may be
-    corrupt or contended, so the run is refused rather than allowed to write
-    unserialised.
-    """
-    try:
-        module = load_shared_state()
-    except ImportError:
-        if missing_module_allows:
-            return True
-        raise
-    try:
-        with module.SharedState() as state:
-            return bool(
-                state.acquire_directory_lock(
-                    key,
-                    engine=engine,
-                    model=model,
-                    session_id=session_id,
-                    reason=reason,
-                )
-            )
-    except Exception as exc:  # noqa: BLE001 - a broken lock service must deny
-        emit(
-            f"{label}: lock service failed ({type(exc).__name__}); "
-            "refusing to write without a lock"
-        )
-        return False
+    """Take the directory lock; a missing lock module may pass, a broken one refuses."""
+    ok, _token = acquire_fenced_lock_guarded(
+        load_shared_state=load_shared_state,
+        key=key,
+        engine=engine,
+        model=model,
+        session_id=session_id,
+        reason=reason,
+        emit=emit,
+        label=label,
+        missing_module_allows=missing_module_allows,
+    )
+    return ok
 
 
 def release_lock_guarded(

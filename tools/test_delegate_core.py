@@ -1442,3 +1442,64 @@ def test_report_run_usage_with_and_without_cache_and_cost():
     messages.clear()
     core.report_run_usage({"session_id": None}, 0.5, emit=messages.append)
     assert messages == ["session=None  elapsed=0.5s"]
+
+
+def test_inject_preflight_brief_and_fenced_lock_guarded(tmp_path):
+    (tmp_path / "PRINCIPLES.md").write_text(
+        "# Design Principles\n\n## P1 — Fail Closed\n\n"
+        "**Rule:** When router fails, fail closed.\n**Because:** safety.\n**Example:** router.\n",
+        encoding="utf-8",
+    )
+    base_prompt = core.STRICT_GUARDRAIL + "Fix tools/router.py"
+    injected = core.inject_preflight_brief(base_prompt, tmp_path, ["tools/router.py"])
+    assert "<preflight-brief" in injected
+    assert injected.index(core.STRICT_GUARDRAIL) < injected.index("<preflight-brief")
+
+    # Fail-safe when no targets or missing files
+    assert core.inject_preflight_brief("hello", tmp_path, None) == "hello"
+    assert (
+        core.inject_preflight_brief("hello", tmp_path, ["nonexistent.xyz"]) == "hello"
+    )
+
+    # Fenced lock + verification
+    import types
+
+    from tools import shared_state
+
+    fake_module = types.SimpleNamespace(
+        SharedState=lambda: shared_state.SharedState(tmp_path / "state.db")
+    )
+
+    ok, token = core.acquire_fenced_lock_guarded(
+        load_shared_state=lambda: fake_module,
+        key="tools/router.py",
+        engine="opencode",
+        model="deepseek",
+        session_id="s1",
+        reason="test",
+        emit=lambda _m: None,
+        label="test",
+    )
+    assert ok is True and isinstance(token, int) and token > 0
+    assert (
+        core.verify_fence_guarded(
+            load_shared_state=lambda: fake_module,
+            key="tools/router.py",
+            token=token,
+            engine="opencode",
+            emit=lambda _m: None,
+            label="test",
+        )
+        is True
+    )
+    assert (
+        core.verify_fence_guarded(
+            load_shared_state=lambda: fake_module,
+            key="tools/router.py",
+            token=token + 99,
+            engine="opencode",
+            emit=lambda _m: None,
+            label="test",
+        )
+        is False
+    )

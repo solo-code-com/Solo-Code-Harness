@@ -5,12 +5,12 @@
 > Kilo Code, OpenCode and the Antigravity IDE. The point is not to run a program. The point is that
 > an agent working in your repo cannot quietly do the wrong thing.
 
-Version `4.5.0` ships as `solo-code-harness` (`pyproject.toml`). The specification keeps its own
+Version `5.1.0` ships as `solo-code-harness` (`pyproject.toml`). The specification keeps its own
 document version (`SPEC.md`, currently `4.4.0`) — two axes, not drift.
 
 ---
 
-## Architecture Overview (`v4.5.0`)
+## Architecture Overview (`v5.1.0`)
 
 Solo-Code Harness (`g-harness`) is a **100% Python `stdlib-only`** (`SPEC §4`) governance, security, and multi-agent delegation harness. All runtime gates, caching, security auditing, and single-file packaging run without external runtime dependencies.
 
@@ -27,14 +27,21 @@ Solo-Code Harness (`g-harness`) is a **100% Python `stdlib-only`** (`SPEC §4`) 
 | Metric | Baseline | `v4.5.0` | Improvement |
 | :--- | ---: | ---: | :--- |
 | `coverage_gate.py` (full suite) | 471.4s *(orig)* / 69.0s *(xdist)* | **4.59s** *(warm, 103/103 reused, 0.00pp delta)* | **-99.0%** *(~102×)* |
-| `checklist.py . --full` (14 gates) | 457.0s *(orig)* / 78.0s | **16s** *(14/14 PASS)* | **-96.5%** *(~28×)* |
+| `checklist.py . --full` (15 gates) | 457.0s *(orig)* / 78.0s | **14.59s** *(warm, 15/15 PASS)* | **-96.8%** *(~31×)* |
 | Warm delegation overhead | ~9.39s | **~0.28s** | **-97.0%** |
 | `guard_hook` Write (1.1 MB payload) | 214.5ms | **2.89ms** | **-98.7%** |
 | `.solocode/restore/` storage | 128.6 MB *(12,012 files)* | **3.83 MB** *(737 `.z` CAS blobs)* | **-97.0%** |
 | Prompt & handoff size | `STRICT_GUARDRAIL`: 1,418 chars<br>`render_handoff`: 1,717 chars | **743 chars** *(-47.6%)*<br>**235 chars** *(`--compact`, -86.3%)* | Direct token savings per run |
 | Test coverage | Prod: 81.70% / Overall: 90.76% | **Prod: 95.15%** / **Overall: 97.08%** | **+13.45pp** prod *(0 new `# pragma`)* |
 | Security mutation & parity | 37 Node mismatches, 63 bypasses | **99.44% Kill Rate** *(179/180, 0 survived)*<br>**0** mismatches, **0** bypasses, **0** overblocks | Verified across 600 fuzz payloads |
-| Single-file `solocode.pyz` deploy | ~80 `.py` files copied to `tools/` | **148.94 KB** *(1 file)* / **11 ms** deploy | 34 bundled components, 0 `PYTHONPATH` |
+| Single-file `solocode.pyz` deploy | ~80 `.py` files copied to `tools/` | **204.55 KB** *(1 file)* / **11 ms** deploy | 44 bundled components, 0 `PYTHONPATH` |
+
+### What's New in `v4.6.0` – `v5.1.0`
+
+- **Elemental Decide Loop (`v4.6.0`):** Added `tools/decision_check.py` and the Decide Loop skills (57 total). Added opt-in `Decision Check` to `checklist.py`.
+- **Context Pre-flight & Skill Ablation (`v4.7.0`):** Added `context_pack.py --preflight` (`<= 150` tokens). Added `audit_skill_ablation()` in `log_miner.py`.
+- **Adaptive Hybrid Router (`v4.8.0`):** Upgraded `router.py` to `RULES_VERSION = "v3"` (26/26 on `run_routing_eval.py --strict`). Added `--adaptive` health fallback.
+- **Autonomous Closed Loop (`v5.0.0` – `v5.1.0`):** Added fencing tokens (`shared_state.py`), `tools/mailbox.py`, and `tools/evolve_loop.py`. Added `skill_proposal.py ab-check` and sub-15s warm checklist (`14.59s`).
 
 ---
 
@@ -487,11 +494,11 @@ Repository: <https://github.com/solo-code-com/Solo-Code-Harness> (MIT).
 > Antigravity IDE. Mục tiêu không phải chạy một chương trình, mà là để agent làm việc trong repo của
 > bạn không thể âm thầm làm điều sai.
 
-Phiên bản **`4.5.0`** được phân phối dưới tên `solo-code-harness` (`pyproject.toml`).
+Phiên bản **`5.1.0`** được phân phối dưới tên `solo-code-harness` (`pyproject.toml`).
 
 ---
 
-## Tổng quan kiến trúc (`v4.5.0`)
+## Tổng quan kiến trúc (`v5.1.0`)
 
 Solo-Code Harness (`g-harness`) là lớp quản trị, bảo mật và điều phối đa agent **100% Python `stdlib-only`** (`SPEC §4`). Mọi cổng kiểm chứng, cache, kiểm toán bảo mật và đóng gói đơn file đều chạy mà không cần phụ thuộc ngoài.
 
@@ -508,14 +515,21 @@ Solo-Code Harness (`g-harness`) là lớp quản trị, bảo mật và điều 
 | Chỉ số | Baseline | `v4.5.0` | Cải thiện |
 | :--- | ---: | ---: | :--- |
 | `coverage_gate.py` (full suite) | 471.4s *(gốc)* / 69.0s *(xdist)* | **4.59s** *(warm, 103/103 tái dùng, lệch 0.00pp)* | **-99.0%** *(~102×)* |
-| `checklist.py . --full` (14 cổng) | 457.0s *(gốc)* / 78.0s | **16s** *(14/14 PASS)* | **-96.5%** *(~28×)* |
+| `checklist.py . --full` (15 cổng) | 457.0s *(gốc)* / 78.0s | **14.59s** *(warm, 15/15 PASS)* | **-96.8%** *(~31×)* |
 | Overhead delegation (warm) | ~9.39s | **~0.28s** | **-97.0%** |
 | `guard_hook` Write (payload 1.1 MB) | 214.5ms | **2.89ms** | **-98.7%** |
 | Dung lượng `.solocode/restore/` | 128.6 MB *(12,012 file)* | **3.83 MB** *(737 blob CAS `.z`)* | **-97.0%** |
 | Kích thước prompt & handoff | `STRICT_GUARDRAIL`: 1,418 chars<br>`render_handoff`: 1,717 chars | **743 chars** *(-47.6%)*<br>**235 chars** *(`--compact`, -86.3%)* | Tiết kiệm token trực tiếp mỗi lượt |
 | Độ phủ kiểm thử | Prod: 81.70% / Overall: 90.76% | **Prod: 95.15%** / **Overall: 97.08%** | **+13.45pp** prod *(0 `# pragma` mới)* |
 | Đột biến bảo mật & parity | 37 lệch Node, 63 bypass | **99.44% Kill Rate** *(179/180, 0 sống sót)*<br>**0** lệch, **0** bypass, **0** overblock | Kiểm chứng trên 600 payload fuzz |
-| Deploy `solocode.pyz` đơn file | ~80 file `.py` chép vào `tools/` | **148.94 KB** *(1 file)* / **11 ms** deploy | 34 thành phần đóng gói, 0 `PYTHONPATH` |
+| Deploy `solocode.pyz` đơn file | ~80 file `.py` chép vào `tools/` | **204.55 KB** *(1 file)* / **11 ms** deploy | 44 thành phần đóng gói, 0 `PYTHONPATH` |
+
+### Điểm mới từ `v4.6.0` – `v5.1.0`
+
+- **Elemental Decide Loop (`v4.6.0`):** Thêm `tools/decision_check.py` và bộ ba kỹ năng ra quyết định (tổng 57 skills). Thêm cổng opt-in `Decision Check`.
+- **Context Pre-flight & Skill Ablation (`v4.7.0`):** Thêm `context_pack.py --preflight` (`<= 150` tokens). Thêm `audit_skill_ablation()` trong `log_miner.py`.
+- **Adaptive Hybrid Router (`v4.8.0`):** Nâng `router.py` lên `RULES_VERSION = "v3"` (26/26 trên `run_routing_eval.py --strict`). Thêm `--adaptive` chuyển worker dự phòng.
+- **Autonomous Closed Loop (`v5.0.0` – `v5.1.0`):** Thêm fencing tokens (`shared_state.py`), `tools/mailbox.py`, và `tools/evolve_loop.py`. Thêm `ab-check`, nối hook OpenCode/Kilo, và warm checklist `14.59s`.
 
 ---
 
@@ -585,7 +599,7 @@ Mỗi dòng nêu một năng lực đang có trong cây mã này. Cột Bề m�
 | Nhóm | Năng lực | Bề mặt |
 |---|---|---|
 | Phân loại | Yêu cầu được xếp loại việc, người làm, model và ngân sách trước khi code di chuyển. | `tools/router.py` |
-| Chọn skill | Skill được chấm điểm mỗi lượt, nên 54 thân skill không nạp cùng lúc. | `tools/skill_router.py` |
+| Chọn skill | Skill được chấm điểm mỗi lượt, nên 57 thân skill không nạp cùng lúc. | `tools/skill_router.py` |
 | Chọn test | Tra ngược phụ thuộc để thu hẹp về các module test bị ảnh hưởng. | `tools/affected_tests.py` |
 | Điều phối | Agent chính chia việc, viết brief, giao việc và xác minh. Nó không được sửa file. | `solocode-orchestrator` |
 | Làn DeepSeek | Worker mặc định chạy DeepSeek V4.1 Flash qua OpenCode CLI, có chuỗi model và làn Kilo dự phòng. | `tools/opencode_delegate.py` |

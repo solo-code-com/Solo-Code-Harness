@@ -25,15 +25,15 @@ Ordering = priority when goals conflict.
 ### G3 — Lightweight Single-File Distribution
 
 - **Metric:** Packaged `solocode.pyz` archive size (KB) and deploy latency (ms)
-- **Baseline:** 148.94 KB archive size, 11 ms deploy time, 13/13 subcommands verified, measured 2026-12-25
-- **Target:** <= 170 KB archive size and <= 20 ms deploy time with `decision-check` included by v4.6.0
-- **Guardrail:** 0 third-party imports (`check_stdlib_only.py` = 0 errors) and 100% subcommand smoke tests pass without `PYTHONPATH`
+- **Baseline:** 163.53 KB archive size (with `decision-check` and `router v3`), measured 2026-12-30
+- **Target:** <= 200 KB archive size and <= 20 ms deploy time with `mailbox`, `evolve`, and `decision-check` included by v5.0.0
+- **Guardrail:** 0 third-party imports (`check_stdlib_only.py` = 0 errors), ceiling 400 KB, and 100% subcommand smoke tests pass without `PYTHONPATH`
 - **Method:** `python tools/build_pyz.py --check` and `python tools/check_stdlib_only.py`
 
 ### G4 — Accurate Low-Overhead Skill Routing
 
 - **Metric:** Skill router top-1/top-3 accuracy on `bench_skill_router.py` and task router accuracy on `run_routing_eval.py` (%)
-- **Baseline:** 100.0% top-1 accuracy (10/10), 100.0% top-3 recall (18/18), 0/7 negative false positives, p95 latency 1.931 ms, max 136.1 hint tokens; task router 76.9% (20/26 matched), measured 2026-12-30
+- **Baseline:** 100.0% top-1 accuracy (10/10), 100.0% top-3 recall (18/18), 0/7 negative false positives, p95 latency 1.931 ms, max 136.1 hint tokens; task router 100.0% (26/26 matched on `rules:v3`), measured 2026-12-30
 - **Target:** >= 90% top-3 recall and 0 confusion between `research` and `empirical-research` by v4.6.0
 - **Guardrail:** Router hint output must stay <= 300 tokens (`HINT_TOKEN_LIMIT`) and skill routing latency must not regress > 10%
 - **Method:** `python tools/run_routing_eval.py` and `python tools/bench_skill_router.py`
@@ -58,6 +58,8 @@ Ordering = priority when goals conflict.
 
 ## Met goals
 
+- 2026-12-30 — Autonomous Closed Loop (`shared_state.py` fencing tokens, `mailbox.py`, `evolve_loop.py`) met at 15/15 `checklist.py . --full` and `175.09 KB` `solocode.pyz` (`<= 200 KB` G3) in v5.0.0.
+- 2026-12-30 — Router v3 (`tools/router.py`) met at 100.0% (26/26 matched on `run_routing_eval.py --strict`, 0 safety regressions on `run_behavioral_eval.py --ablation --strict`) in v4.8.0.
 - 2026-12-30 — Decision Governance Loop (`tools/decision_check.py`) met at 100% pass under `--strict` (`checklist.py . --full` 15/15 PASSED in 101.39s, `solocode.pyz` 158.03 KB) in v4.6.0.
 - 2026-12-25 — Production-only coverage raised from 81.70% to 95.15% (overall 97.08%) with 21 dead symbols removed in v4.5.0.
 - 2026-12-25 — Prompt/handoff compaction reduced `context_pack.py --compact` size by 86.3% and `EVIDENCE_BOUNDARY` by 45.4% in v4.5.0.

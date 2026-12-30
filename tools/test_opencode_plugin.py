@@ -635,3 +635,44 @@ def test_context_hook_without_a_session_id_injects_nothing(tmp_path):
     _write_pack(tmp_path, branch, sha)
     blocks = _run_handoff(tmp_path, [{"agent": GATED_AGENT}])
     assert blocks == [[]]
+
+
+def test_context_hook_injects_pending_mailbox_once_per_session(tmp_path):
+    _require_node()
+    _init_repo(tmp_path)
+    mb_dir = tmp_path / ".solocode" / "mailbox"
+    mb_dir.mkdir(parents=True)
+    (mb_dir / "mb-1.json").write_text(
+        json.dumps({"id": "mb-1", "status": "pending", "question": "Proceed?"}),
+        encoding="utf-8",
+    )
+    runner = tmp_path / "mb_check.mjs"
+    runner.write_text(
+        "import { pathToFileURL } from 'node:url';\n"
+        "const mod = await import(pathToFileURL(process.argv[3]).href);\n"
+        "const hooks = [];\n"
+        "await mod.default.setup({\n"
+        "  location: { directory: process.argv[2] },\n"
+        "  agent: { transform: () => {} },\n"
+        "  session: { hook: (name, fn) => { if (name === 'context') hooks.push(fn); } },\n"
+        "});\n"
+        "const runs = [];\n"
+        "for (const sid of ['ses_mb', 'ses_mb']) {\n"
+        "  const ev = { sessionID: sid, agent: 'solocode-orchestrator', system: [], messages: [] };\n"
+        "  for (const h of hooks) await h(ev);\n"
+        "  runs.push(ev.system.map((x) => x.text));\n"
+        "}\n"
+        "console.log(JSON.stringify(runs));\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(  # noqa: S603
+        ["node", str(runner), str(tmp_path), str(PLUGIN)],
+        capture_output=True,
+        text=True,
+        cwd=str(tmp_path),
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    runs = json.loads(proc.stdout)
+    assert any("<mailbox>1 pending: mb-1" in t for t in runs[0])
+    assert not any("<mailbox>" in t for t in runs[1])

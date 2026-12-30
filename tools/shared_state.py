@@ -145,15 +145,21 @@ CREATE TABLE IF NOT EXISTS session_log (
 );
 CREATE INDEX IF NOT EXISTS idx_session_log_ts ON session_log(timestamp DESC);
 CREATE TABLE IF NOT EXISTS active_locks (
-    path       TEXT PRIMARY KEY,
-    engine     TEXT NOT NULL,
-    model      TEXT NOT NULL,
-    session_id TEXT,
-    locked_at  TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    reason     TEXT,
-    pid        INTEGER
+    path        TEXT PRIMARY KEY,
+    engine      TEXT NOT NULL,
+    model       TEXT NOT NULL,
+    session_id  TEXT,
+    locked_at   TEXT NOT NULL,
+    expires_at  TEXT NOT NULL,
+    reason      TEXT,
+    pid         INTEGER,
+    fence_token INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS fence_sequence (
+    id            INTEGER PRIMARY KEY CHECK (id = 1),
+    current_token INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO fence_sequence (id, current_token) VALUES (1, 0);
 CREATE TABLE IF NOT EXISTS admission_leases (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     lane       TEXT NOT NULL,
@@ -212,6 +218,13 @@ class SharedState:
                     self._conn.execute(
                         "ALTER TABLE active_locks ADD COLUMN pid INTEGER"
                     )
+                if "fence_token" not in cols:
+                    self._conn.execute(
+                        "ALTER TABLE active_locks ADD COLUMN fence_token INTEGER NOT NULL DEFAULT 0"
+                    )
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO fence_sequence (id, current_token) VALUES (1, 0)"
+                )
                 log_cols = {
                     row[1]
                     for row in self._conn.execute(
@@ -354,7 +367,7 @@ class SharedState:
 
     # ── File Locking ─────────────────────────────────────────
 
-    def acquire_lock(
+    def _acquire_lock_with_token(
         self,
         path: str,
         *,
@@ -362,8 +375,8 @@ class SharedState:
         model: str,
         session_id: str = "",
         reason: str = "",
-    ) -> bool:
-        """Atomically acquire a lock. Returns False if another engine already holds it."""
+    ) -> int | None:
+        """Atomically acquire a lock and return its monotonic fence token, or None on conflict."""
         path = _normalise_lock_path(path)
         now = datetime.now(timezone.utc)
         expires = now + timedelta(hours=LOCK_TIMEOUT_HOURS)
@@ -378,16 +391,28 @@ class SharedState:
                 and _lock_paths_conflict(path, existing)
                 for existing, owner, owner_session in rows
             ):
-                return False  # Held by a different engine — conflict
+                return None  # Held by a different engine — conflict
+            self._conn.execute(
+                "INSERT OR IGNORE INTO fence_sequence (id, current_token) VALUES (1, 0)"
+            )
+            self._conn.execute(
+                "UPDATE fence_sequence SET current_token = current_token + 1 WHERE id = 1"
+            )
+            token_row = self._conn.execute(
+                "SELECT current_token FROM fence_sequence WHERE id = 1"
+            ).fetchone()
+            token = int(token_row[0]) if token_row else 1
             self._conn.execute(
                 """
-                INSERT INTO active_locks (path, engine, model, session_id, locked_at, expires_at, reason, pid)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO active_locks (
+                    path, engine, model, session_id, locked_at, expires_at, reason, pid, fence_token
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(path) DO UPDATE SET
                     engine = excluded.engine, model = excluded.model,
                     session_id = excluded.session_id, locked_at = excluded.locked_at,
                     expires_at = excluded.expires_at, reason = excluded.reason,
-                    pid = excluded.pid
+                    pid = excluded.pid, fence_token = excluded.fence_token
                 """,
                 (
                     path,
@@ -398,9 +423,82 @@ class SharedState:
                     expires.isoformat(),
                     reason,
                     os.getpid(),
+                    token,
                 ),
             )
-            return True
+            return token
+
+    def acquire_lock(
+        self,
+        path: str,
+        *,
+        engine: str,
+        model: str,
+        session_id: str = "",
+        reason: str = "",
+    ) -> bool:
+        """Atomically acquire a lock. Returns False if another engine already holds it."""
+        return (
+            self._acquire_lock_with_token(
+                path,
+                engine=engine,
+                model=model,
+                session_id=session_id,
+                reason=reason,
+            )
+            is not None
+        )
+
+    def acquire_fenced_lock(
+        self,
+        path: str,
+        *,
+        engine: str,
+        model: str,
+        session_id: str = "",
+        reason: str = "",
+    ) -> int | None:
+        """Acquire a lock and return its positive monotonic fence token, or None."""
+        return self._acquire_lock_with_token(
+            path,
+            engine=engine,
+            model=model,
+            session_id=session_id,
+            reason=reason,
+        )
+
+    def verify_fence_token(
+        self, path: str, token: int, engine: str | None = None
+    ) -> bool:
+        """Return True iff `path` holds an active lock with matching `token` (and `engine`)."""
+        if not isinstance(token, int) or isinstance(token, bool) or token <= 0:
+            return False
+        norm = _normalise_lock_path(path)
+        with self._transaction():
+            self._expire_locks()
+            self._reclaim_dead_holders()
+            row = self._conn.execute(
+                "SELECT engine, fence_token FROM active_locks WHERE path = ?",
+                (norm,),
+            ).fetchone()
+        if row is None:
+            return False
+        owner_engine, stored_token = row[0], int(row[1])
+        if stored_token != token:
+            return False
+        return engine is None or owner_engine == engine
+
+    def get_fence_token(self, path: str) -> int | None:
+        """Return the current active fence token for `path`, or None if unlocked."""
+        norm = _normalise_lock_path(path)
+        with self._transaction():
+            self._expire_locks()
+            self._reclaim_dead_holders()
+            row = self._conn.execute(
+                "SELECT fence_token FROM active_locks WHERE path = ?",
+                (norm,),
+            ).fetchone()
+        return int(row[0]) if row is not None else None
 
     def acquire_directory_lock(
         self,

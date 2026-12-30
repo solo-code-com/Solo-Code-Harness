@@ -786,6 +786,8 @@ def main(argv: list[str] | None = None) -> int:
         ),
         max_prompt_chars=MAX_PROMPT_CHARS,
         emit=_stderr,
+        preflight_root=ROOT,
+        preflight_targets=getattr(args, "targets", None),
     )
     if prompt is None:
         return 2

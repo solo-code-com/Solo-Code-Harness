@@ -1439,6 +1439,8 @@ def _run(argv: list[str] | None = None, lease_box: dict[str, int] | None = None)
         apply_guardrail=lambda task: task if args.no_guardrail else GUARDRAIL + task,
         max_prompt_chars=MAX_PROMPT_CHARS,
         emit=_stderr,
+        preflight_root=ROOT,
+        preflight_targets=getattr(args, "targets", None),
     )
     if prompt is None:
         return 2

@@ -585,3 +585,68 @@ def test_the_conftest_fixture_isolates_every_module_object(tmp_path):
     if bare is packaged:  # pragma: no cover - single-object layout
         return
     assert bare.DB_PATH.parent == session_dir
+
+
+def test_fencing_tokens_monotonic_verification_and_migration(tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "legacy.db"
+    # Simulate a legacy DB without fence_token column or fence_sequence table
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE session_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL,
+            engine TEXT NOT NULL,
+            model TEXT NOT NULL,
+            session_id TEXT,
+            summary TEXT NOT NULL
+        );
+        CREATE TABLE active_locks (
+            path TEXT PRIMARY KEY,
+            engine TEXT NOT NULL,
+            model TEXT NOT NULL,
+            session_id TEXT,
+            locked_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            reason TEXT,
+            pid INTEGER
+        );
+        """
+    )
+    conn.close()
+
+    with SharedState(db_path) as state:
+        t1 = state.acquire_fenced_lock(
+            "tools/a.py", engine="opencode", model="deepseek"
+        )
+        assert t1 == 1
+        assert state.get_fence_token("tools/a.py") == 1
+        assert state.verify_fence_token("tools/a.py", 1, engine="opencode") is True
+        assert state.verify_fence_token("tools/a.py", 1, engine="kilo") is False
+        assert state.verify_fence_token("tools/a.py", 0) is False
+
+        # Conflict returns None
+        assert (
+            state.acquire_fenced_lock("tools/a.py", engine="kilo", model="deepseek")
+            is None
+        )
+
+        # Release -> old token is rejected; next acquire gets strictly higher token
+        state.release_lock("tools/a.py", engine="opencode")
+        assert state.verify_fence_token("tools/a.py", 1) is False
+        assert state.get_fence_token("tools/a.py") is None
+
+        t2 = state.acquire_fenced_lock("tools/a.py", engine="kilo", model="deepseek")
+        assert t2 is not None and t2 > t1
+        assert state.verify_fence_token("tools/a.py", t1) is False
+        assert state.verify_fence_token("tools/a.py", t2, engine="kilo") is True
+
+        # Expired lock invalidates token (fail-closed)
+        state._conn.execute(
+            "UPDATE active_locks SET expires_at = '2000-01-01T00:00:00+00:00' WHERE path = ?",
+            (shared_state._normalise_lock_path("tools/a.py"),),
+        )
+        assert state.verify_fence_token("tools/a.py", t2) is False
+        assert state.get_fence_token("tools/a.py") is None

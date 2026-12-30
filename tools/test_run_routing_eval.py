@@ -53,7 +53,7 @@ def _row(**overrides) -> dict:
 
 def _disagreeing_row() -> dict:
     """A label the rule table must refuse: destructive is the first rule."""
-    return _row(id="question-delete", task="how do I delete a file safely?")
+    return _row(id="question-delete", task="delete the build directory")
 
 
 def _write(path: Path, rows: list) -> Path:
@@ -126,7 +126,7 @@ def test_the_shipped_dataset_loads_and_runs(capsys):
 
     out = capsys.readouterr().out
     assert code == 0
-    assert "router evidence: rules:v2" in out
+    assert "router evidence: rules:v3" in out
     assert "accuracy" in out.splitlines()[-1]
 
 

@@ -424,3 +424,49 @@ def test_known_model_ids_excludes_an_entry_without_a_family(tmp_path, monkeypatc
 def test_known_model_ids_deepseek_lane_is_unchanged():
     """The DeepSeek catalogue is the OpenCode catalog, not the pricing file."""
     assert dispatch.known_model_ids("deepseek") == dispatch._deepseek_ids()
+
+
+def test_plan_demotes_unhealthy_arm_and_records_health_warning(monkeypatch):
+    fleet = {
+        "families": {
+            "opencode": {
+                "enabled": True,
+                "kind": "cli",
+                "command": "opencode {model} {task}",
+                "models": {"code": "opencode-go/deepseek-v4.1-flash"},
+            },
+            "kilo": {
+                "enabled": True,
+                "kind": "cli",
+                "command": "kilo {model} {task}",
+                "models": {"code": "opencode-go/deepseek-v4.1-flash"},
+            },
+        },
+        "preference": {"code": ["opencode", "kilo"]},
+    }
+    monkeypatch.setattr(
+        dispatch,
+        "_read_worker_health",
+        lambda: {
+            "cli:opencode": {
+                "runs": 4,
+                "errors": 3,
+                "error_rate": 0.75,
+                "tripped": False,
+            },
+            "cli:kilo": {"runs": 4, "errors": 0, "error_rate": 0.0, "tripped": False},
+        },
+    )
+    monkeypatch.setattr(dispatch, "ROOT", Path(__file__).resolve().parent.parent)
+    result = dispatch.plan(
+        "implement feature x",
+        ["opencode", "kilo"],
+        fleet,
+        {"off": []},
+        {},
+        "low",
+        None,
+    )
+    assert result["family"] == "kilo"
+    assert len(result["health_warnings"]) == 1
+    assert "opencode:unhealthy" in result["health_warnings"][0]

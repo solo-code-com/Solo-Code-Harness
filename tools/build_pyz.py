@@ -44,6 +44,8 @@ ENTRY_TOOL_MODULES = (
     "log_miner.py",
     "context_pack.py",
     "decision_check.py",
+    "mailbox.py",
+    "evolve_loop.py",
 )
 
 EXCLUDED_TOOL_FILES = frozenset(

@@ -242,6 +242,27 @@ def check_and_record_failure(
             output_path=report_path,
             trip_reason=trip_reason,
         )
+        try:
+            from tools import mailbox
+
+            mb_root = report_path.parent.parent
+            existing = mailbox.list_items(mb_root, status="pending")
+            if not any(item.get("task_key") == task_id for item in existing):
+                mailbox.post_item(
+                    mb_root,
+                    question=(
+                        f"Circuit breaker tripped ({trip_reason}) on '{task_id}'; "
+                        f"see {report_path.name}. How should we proceed?"
+                    ),
+                    options=["retry-other-worker", "manual-fix", "cancel-task"],
+                    evidence=(
+                        f"{trip_reason} after {total_attempts} failures; "
+                        f"report={report_path.name}"
+                    ),
+                    task_key=task_id,
+                )
+        except Exception as exc:  # noqa: BLE001 - mailbox escalation must never break breaker
+            print(f"[circuit_breaker] mailbox warning: {exc}", file=sys.stderr)
         msg = (
             f"CIRCUIT BREAKER TRIPPED ({trip_reason}) after {total_attempts} failures. "
             f"Report written to {report_path.name}."

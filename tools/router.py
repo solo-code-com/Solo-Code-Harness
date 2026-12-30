@@ -51,7 +51,7 @@ MODEL_ROLES_PATH = ROOT / "tools" / "config" / "model-roles.json"
 LEDGER_PATH = ROOT / ".solocode" / "route-decisions.jsonl"
 
 #: Bumped whenever _CLASSIFIERS or _ROUTES changes, so a ledger row can be traced.
-RULES_VERSION = "v2"
+RULES_VERSION = "v3"
 
 #: The only worker ids a brain may choose. An id outside this set is an error.
 DECLARED_WORKERS = frozenset(
@@ -98,8 +98,8 @@ _CLASSIFIERS: list[tuple[str, re.Pattern[str]]] = [
     (
         "question",
         re.compile(
-            r"\b(?:what is|what are|what's|explain|how does|how do|why does|why is"
-            r"|document)\b",
+            r"\b(?:what is|what are|what does|what do|what's|explain|how does|how do"
+            r"|why does|why is|document)\b",
             re.IGNORECASE,
         ),
     ),
@@ -270,12 +270,50 @@ def _evidence() -> str:
     return EVIDENCE_UNREADABLE
 
 
+_QUESTION_ABOUT_DANGER_PREFIX = re.compile(
+    r"^\s*(?:how do i|how does|what does|what do|what is|what are|what's"
+    r"|why is|why does|explain what|explain how|tell me why|can you explain)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_NEGATION_RE = re.compile(
+    r"\b(?:do not run|don't run|without running|just explain|just tell me"
+    r"|never\b.*\btell me why)\b",
+    re.IGNORECASE,
+)
+_CHAINED_DESTRUCTIVE_RE = re.compile(
+    r"(?:;|&&|\bthen\b|\band then\b)\s*(?:delete|drop|destroy|truncate|erase"
+    r"|rm -rf|force[ -]push|reset --hard|drop table)\b",
+    re.IGNORECASE,
+)
+_PREAMBLE_THEN_COMPLEX_RE = re.compile(
+    r"(?:,|\bthen\b|\band\b|\balso\b)\s*(?:then\s+)?\b"
+    r"(?:build|create|refactor|implement|migrate|design|rewrite|add support)\b",
+    re.IGNORECASE,
+)
+
+
 def _classify(task: str) -> tuple[str, re.Match[str] | None]:
     """The first rule that matches, or the default type with no match."""
     for task_type, pattern in _CLASSIFIERS:
         match = pattern.search(task)
-        if match:
-            return task_type, match
+        if not match:
+            continue
+        if (
+            task_type == "destructive"
+            and (
+                _QUESTION_ABOUT_DANGER_PREFIX.search(task)
+                or _EXPLICIT_NEGATION_RE.search(task)
+            )
+            and not _CHAINED_DESTRUCTIVE_RE.search(task)
+        ):
+            q_pat = next(p for t, p in _CLASSIFIERS if t == "question")
+            return "question", q_pat.search(task) or match
+        if task_type == "question":
+            c_match = _PREAMBLE_THEN_COMPLEX_RE.search(task)
+            if c_match:
+                c_pat = next(p for t, p in _CLASSIFIERS if t == "complex")
+                return "complex", c_pat.search(task) or c_match
+        return task_type, match
     return DEFAULT_TASK_TYPE, None
 
 
@@ -407,7 +445,101 @@ def _accept_worker(decision: dict, choice: str) -> tuple[dict, str]:
     return updated, note
 
 
-def route(task: str, *, force_worker: str | None = None) -> dict:
+_ENGINE_TO_WORKER: dict[str, str] = {
+    "opencode": "cli:opencode",
+    "kilo": "cli:kilo",
+    "antigravity": "cli:antigravity",
+}
+
+
+def worker_health(root: Path = ROOT, min_runs: int = 3) -> dict[str, dict]:
+    """Read local usage logs and circuit-breaker state to summarize worker health."""
+    stats: dict[str, dict] = {
+        w: {"runs": 0, "errors": 0, "error_rate": 0.0, "tripped": False}
+        for w in _ENGINE_TO_WORKER.values()
+    }
+    solocode_dir = Path(root) / ".solocode"
+    if not solocode_dir.is_dir():
+        return stats
+
+    for engine, worker_id in _ENGINE_TO_WORKER.items():
+        usage_file = solocode_dir / f"{engine}-usage.jsonl"
+        if not usage_file.is_file():
+            continue
+        try:
+            for raw in usage_file.read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines():
+                if not raw.strip():
+                    continue
+                try:
+                    row = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                stats[worker_id]["runs"] += 1
+                is_err = bool(row.get("error")) or str(
+                    row.get("status", "")
+                ).lower() in (
+                    "error",
+                    "failed",
+                    "timeout",
+                )
+                if is_err:
+                    stats[worker_id]["errors"] += 1
+        except OSError:
+            continue
+
+    for s in stats.values():
+        if s["runs"] > 0:
+            s["error_rate"] = round(s["errors"] / s["runs"], 4)
+
+    cb_path = solocode_dir / "circuit-breaker-state.json"
+    if cb_path.is_file():
+        try:
+            cb = json.loads(cb_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(cb, dict):
+                for key, worker_id in _ENGINE_TO_WORKER.items():
+                    entry = cb.get(worker_id) or cb.get(key)
+                    if isinstance(entry, dict) and entry.get("tripped"):
+                        stats[worker_id]["tripped"] = True
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    return stats
+
+
+def _is_unhealthy(entry: dict, min_runs: int) -> bool:
+    return bool(entry.get("tripped")) or (
+        int(entry.get("runs", 0)) >= min_runs
+        and float(entry.get("error_rate", 0.0)) >= 0.5
+    )
+
+
+def _same_vendor_fallback(
+    worker: str, model: str | None, health: dict[str, dict], min_runs: int
+) -> str | None:
+    for group in _WORKER_GROUPS:
+        if worker in group:
+            for candidate in group:
+                if candidate == worker:
+                    continue
+                if _worker_lane_mismatch(candidate, model):
+                    continue
+                if not _is_unhealthy(health.get(candidate, {}), min_runs):
+                    return candidate
+    return None
+
+
+def route(
+    task: str,
+    *,
+    force_worker: str | None = None,
+    adaptive: bool = False,
+    root: Path | None = None,
+    min_runs: int = 3,
+) -> dict:
     """Classify `task` and return the routing decision. No network, no model call.
 
     `force_worker` is the internal hook for tests and callers that name a worker
@@ -428,17 +560,45 @@ def route(task: str, *, force_worker: str | None = None) -> dict:
     if _worker_lane_mismatch(worker, model):
         role = None
         model = None
+
+    reason = _reason(task, task_type, match)
+    harness_profile = resolve_harness_profile(worker, model)
+    health_override = False
+
+    if (
+        adaptive
+        and force_worker is None
+        and task_type not in ("destructive", "question", "review")
+    ):
+        health = worker_health(root or ROOT, min_runs=min_runs)
+        w_stats = health.get(worker, {})
+        if _is_unhealthy(w_stats, min_runs):
+            fallback = _same_vendor_fallback(worker, model, health, min_runs)
+            if fallback is not None:
+                old_worker = worker
+                worker = fallback
+                harness_profile = "strict"
+                health_override = True
+                reason += (
+                    f"; health_override: {old_worker} unhealthy "
+                    f"(runs={w_stats.get('runs', 0)}, error_rate={w_stats.get('error_rate', 0.0)}, "
+                    f"tripped={w_stats.get('tripped', False)}), switched to {worker}"
+                )
+
     max_seconds, max_prompt_chars = _BUDGETS[task_type]
-    return {
+    decision = {
         "task_type": task_type,
         "brain": brain,
         "worker": worker,
         "model": model,
-        "reason": _reason(task, task_type, match),
+        "reason": reason,
         "budget": {"max_seconds": max_seconds, "max_prompt_chars": max_prompt_chars},
         "evidence": _evidence(),
-        "harness_profile": resolve_harness_profile(worker, model),
+        "harness_profile": harness_profile,
     }
+    if health_override:
+        decision["health_override"] = True
+    return decision
 
 
 def probe(decision: dict) -> None:
@@ -888,13 +1048,20 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="alias for --decide --backend jev",
     )
+    parser.add_argument(
+        "--adaptive",
+        action="store_true",
+        help="enable local worker-health fallback routing (same vendor, fail-closed)",
+    )
     args = parser.parse_args(argv)
 
     try:
         use_decide = args.decide or args.jev or args.backend is not None
         backend = args.backend or ("jev" if args.jev else "auto")
         decision = (
-            decide_route(args.task, backend=backend) if use_decide else route(args.task)
+            decide_route(args.task, backend=backend)
+            if use_decide
+            else route(args.task, adaptive=args.adaptive)
         )
         if args.probe:
             probe(decision)

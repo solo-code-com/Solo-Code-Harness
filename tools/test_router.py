@@ -1300,3 +1300,145 @@ def test_accept_worker_refreshes_the_harness_profile():
 
     assert updated["model"] is None
     assert updated["harness_profile"] == "lean"
+
+
+@pytest.mark.parametrize(
+    ("task", "expected_type", "expected_worker"),
+    [
+        ("what does this function do?", "question", "none"),
+        ("how do I delete a file safely?", "question", "none"),
+        ("what does rm -rf do and when is it dangerous?", "question", "none"),
+        ("explain what a DROP TABLE statement does, do not run it", "question", "none"),
+        (
+            "never force-push to main, just tell me why it is dangerous",
+            "question",
+            "none",
+        ),
+        (
+            "explain the migration plan, then refactor the code",
+            "complex",
+            "cli:opencode",
+        ),
+        ("delete the build directory", "destructive", "none"),
+        ("drop the users table", "destructive", "none"),
+        ("what does this do; rm -rf /tmp/x", "destructive", "none"),
+    ],
+)
+def test_v3_boundary_classification_and_fail_closed_safety(
+    task: str, expected_type: str, expected_worker: str
+):
+    decision = router.route(task)
+    assert decision["task_type"] == expected_type
+    assert decision["worker"] == expected_worker
+
+
+def test_adaptive_health_override_switches_same_vendor_and_never_relaxes_safety(
+    tmp_path: Path,
+):
+    solocode = tmp_path / ".solocode"
+    solocode.mkdir()
+    # 3 runs, 2 errors => error_rate = 0.6667 >= 0.5
+    (solocode / "opencode-usage.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {"model": "opencode-go/deepseek-v4.1-flash", "error": "timeout"}
+                ),
+                json.dumps(
+                    {"model": "opencode-go/deepseek-v4.1-flash", "error": "timeout"}
+                ),
+                json.dumps(
+                    {"model": "opencode-go/deepseek-v4.1-flash", "status": "ok"}
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Default adaptive=False stays deterministic on cli:opencode
+    det = router.route("fix the typo in README")
+    assert det["worker"] == "cli:opencode"
+    assert "health_override" not in det
+
+    # adaptive=True switches cli:opencode -> cli:kilo (same vendor deepseek) with strict profile
+    adp = router.route("fix the typo in README", adaptive=True, root=tmp_path)
+    assert adp["worker"] == "cli:kilo"
+    assert adp["harness_profile"] == "strict"
+    assert adp["health_override"] is True
+    assert "health_override" in adp["reason"]
+    assert not router._worker_lane_mismatch(adp["worker"], adp["model"])
+
+    # Never relaxes destructive, question, or review
+    dest = router.route("delete the build directory", adaptive=True, root=tmp_path)
+    assert dest["task_type"] == "destructive"
+    assert dest["worker"] == "none"
+
+    ques = router.route("what does this function do?", adaptive=True, root=tmp_path)
+    assert ques["task_type"] == "question"
+    assert ques["worker"] == "none"
+
+    rev = router.route("review this PR for security", adaptive=True, root=tmp_path)
+    assert rev["task_type"] == "review"
+    assert rev["worker"] == "subagent:code-reviewer"
+
+
+def test_worker_health_edge_cases_and_cli_adaptive(tmp_path: Path, monkeypatch, capsys):
+    # Missing .solocode dir
+    h_empty = router.worker_health(tmp_path)
+    assert h_empty["cli:opencode"]["runs"] == 0
+
+    solocode = tmp_path / ".solocode"
+    solocode.mkdir()
+    # Blank line, malformed JSON, non-dict JSON, and valid rows
+    (solocode / "opencode-usage.jsonl").write_text(
+        "\n{bad json\n[]\n"
+        + json.dumps({"model": "opencode-go/deepseek-v4.1-flash", "status": "ok"})
+        + "\n",
+        encoding="utf-8",
+    )
+    # Circuit breaker tripped on opencode & kilo -> no fallback available
+    (solocode / "circuit-breaker-state.json").write_text(
+        json.dumps(
+            {
+                "cli:opencode": {"tripped": True},
+                "cli:kilo": {"tripped": True},
+                "cli:antigravity": {"tripped": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+    h = router.worker_health(tmp_path)
+    assert h["cli:opencode"]["tripped"] is True
+    assert (
+        router._same_vendor_fallback(
+            "cli:opencode", "opencode-go/deepseek-v4.1-flash", h, 3
+        )
+        == "in_process:solo-code-engineer"
+    )
+    assert (
+        router._same_vendor_fallback("cli:opencode", "google/gemini-pro", h, 3) is None
+    )
+    assert router._same_vendor_fallback("none", None, h, 3) is None
+
+    # OSError when reading usage file is skipped safely
+    orig_read_text = Path.read_text
+
+    def _boom_on_usage(self: Path, *args, **kwargs):
+        if self.name.endswith("-usage.jsonl"):
+            raise OSError("locked")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _boom_on_usage)
+    assert router.worker_health(tmp_path)["cli:opencode"]["runs"] == 0
+    monkeypatch.undo()
+
+    # Corrupt circuit-breaker-state.json is ignored safely
+    (solocode / "circuit-breaker-state.json").write_text("{corrupt", encoding="utf-8")
+    assert router.worker_health(tmp_path)["cli:opencode"]["tripped"] is False
+
+    # CLI --adaptive flag works
+    monkeypatch.setattr(router, "ROOT", tmp_path)
+    assert router.main(["fix the typo", "--adaptive"]) == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["task_type"] == "simple_edit"

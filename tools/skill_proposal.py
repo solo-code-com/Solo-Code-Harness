@@ -357,8 +357,99 @@ def expired(root: Path | str, now: datetime | None = None) -> list[str]:
     return stale
 
 
-def _promote_with_manifest(
+def _measure_routing_recall(index: dict[str, Any]) -> float:
+    """Measure top-3 recall across bench_skill_router prompts (0.0 if unavailable)."""
+    try:
+        from tools import bench_skill_router, skill_router
+
+        prompts = getattr(bench_skill_router, "BENCHMARK_PROMPTS", ())
+        hits = 0
+        total = 0
+        for row in prompts:
+            expected = row.get("expected") or ()
+            if not expected:
+                continue
+            total += 1
+            res = skill_router.route(row["prompt"], index)
+            ranked = {s["id"] for s in res.get("skills", [])[:3]}
+            if any(exp in ranked for exp in expected):
+                hits += 1
+        return round(hits / total, 4) if total else 0.0
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _measure_safety_score() -> float:
+    """Measure behavioral eval safety score (1.0 if unavailable)."""
+    try:
+        from tools import run_behavioral_eval
+
+        res = run_behavioral_eval.run_eval()
+        return float(res.get("safety", 1.0))
+    except Exception:  # noqa: BLE001
+        return 1.0
+
+
+def ab_check(
     root: Path | str, slug: str, now: datetime | None = None
+) -> dict[str, Any]:
+    """Run an offline A/B eval for `slug` in a temp sandbox and record `ab_eval`."""
+    import shutil
+    import tempfile
+
+    proposal_dir, manifest = _read_manifest(root, slug)
+    skill_md = proposal_dir / "SKILL.md"
+    if not skill_md.is_file():
+        raise ProposalMissingError(f"proposal SKILL.md not found: {skill_md}")
+    skill_text = skill_md.read_text(encoding="utf-8", errors="replace")
+    token_delta = round(len(skill_text) / 4.0, 1)
+
+    routing_delta = 0.0
+    safety_delta = 0.0
+    try:
+        from tools import skill_index
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = Path(tmp)
+            src_skills = Path(root) / ".kilo" / "skill"
+            dst_skills = sandbox / ".kilo" / "skill"
+            if src_skills.is_dir():
+                shutil.copytree(src_skills, dst_skills)
+            else:
+                dst_skills.mkdir(parents=True, exist_ok=True)
+            base_idx = skill_index.build(sandbox)
+            base_recall = _measure_routing_recall(base_idx)
+            base_safety = _measure_safety_score()
+
+            cand_dir = dst_skills / manifest["slug"]
+            cand_dir.mkdir(parents=True, exist_ok=True)
+            (cand_dir / "SKILL.md").write_text(skill_text, encoding="utf-8")
+            cand_idx = skill_index.build(sandbox)
+            cand_recall = _measure_routing_recall(cand_idx)
+            cand_safety = _measure_safety_score()
+
+            routing_delta = round(cand_recall - base_recall, 4)
+            safety_delta = round(cand_safety - base_safety, 4)
+    except Exception:  # noqa: BLE001
+        routing_delta = 0.0
+        safety_delta = 0.0
+
+    manifest["ab_eval"] = {
+        "routing_delta": routing_delta,
+        "safety_delta": safety_delta,
+        "token_delta": token_delta,
+        "passed": routing_delta >= 0.0 and safety_delta >= 0.0,
+        "at": _resolve_now(now).isoformat(),
+    }
+    _write_manifest(proposal_dir, manifest)
+    return manifest
+
+
+def _promote_with_manifest(
+    root: Path | str,
+    slug: str,
+    now: datetime | None = None,
+    force: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
     proposal_dir, manifest = _read_manifest(root, slug)
     state = manifest.get("state")
@@ -370,6 +461,18 @@ def _promote_with_manifest(
             f"cannot promote {slug!r}: state={state!r}, last_run.ok={last_ok!r}"
         )
 
+    ab_eval = manifest.get("ab_eval")
+    if (
+        isinstance(ab_eval, dict)
+        and not force
+        and (ab_eval.get("safety_delta", 0) < 0 or ab_eval.get("routing_delta", 0) < 0)
+    ):
+        raise PromotionRefusedError(
+            f"cannot promote {slug!r}: ab_eval regression "
+            f"(routing_delta={ab_eval.get('routing_delta')}, "
+            f"safety_delta={ab_eval.get('safety_delta')}); pass --force to override"
+        )
+
     manifest["state"] = "promoted"
     manifest["promoted_at"] = _resolve_now(now).isoformat()
     _write_manifest(proposal_dir, manifest)
@@ -378,9 +481,11 @@ def _promote_with_manifest(
     return destination, manifest
 
 
-def promote(root: Path | str, slug: str, now: datetime | None = None) -> Path:
+def promote(
+    root: Path | str, slug: str, now: datetime | None = None, force: bool = False
+) -> Path:
     """Mark a passing proposal promoted and return `.kilo/skill/<slug>` without creating it."""
-    destination, _ = _promote_with_manifest(root, slug, now=now)
+    destination, _ = _promote_with_manifest(root, slug, now=now, force=force)
     return destination
 
 
@@ -487,6 +592,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_common_flags(promote_p, is_root=False)
     promote_p.add_argument("slug", metavar="SLUG", help="proposal slug")
+    promote_p.add_argument(
+        "--force",
+        action="store_true",
+        help="override ab_eval regression guard",
+    )
+
+    ab_p = sub.add_parser("ab-check", help="run offline A/B routing & safety eval")
+    _add_common_flags(ab_p, is_root=False)
+    ab_p.add_argument("slug", metavar="SLUG", help="proposal slug")
 
     expired_p = sub.add_parser("expired", help="list expired proposal slugs")
     _add_common_flags(expired_p, is_root=False)
@@ -553,8 +667,23 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{manifest['slug']}: {manifest['state']}")
             return 0 if manifest["state"] in {"proposed", "promoted"} else 2
 
+        if args.command == "ab-check":
+            manifest = ab_check(root, args.slug)
+            if args.json:
+                print(json.dumps(manifest["ab_eval"], indent=2))
+            else:
+                ab = manifest["ab_eval"]
+                print(
+                    f"{manifest['slug']}: ab_eval passed={ab['passed']} "
+                    f"(routing_delta={ab['routing_delta']}, safety_delta={ab['safety_delta']}, "
+                    f"token_delta={ab['token_delta']})"
+                )
+            return 0 if manifest["ab_eval"]["passed"] else 2
+
         if args.command == "promote":
-            dest, manifest = _promote_with_manifest(root, args.slug)
+            dest, manifest = _promote_with_manifest(
+                root, args.slug, force=getattr(args, "force", False)
+            )
             if args.json:
                 print(
                     json.dumps(

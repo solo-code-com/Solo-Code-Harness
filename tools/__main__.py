@@ -35,6 +35,16 @@ SUBCOMMANDS: dict[str, tuple[str, str, bool]] = {
         "Check PRINCIPLES.md, GOALS.md, and research verdicts.",
         True,
     ),
+    "mailbox": (
+        "tools.mailbox",
+        "Manage Needs-Input Mailbox items (.solocode/mailbox/).",
+        True,
+    ),
+    "evolve": (
+        "tools.evolve_loop",
+        "Scan recurring failures and draft quarantined proposals.",
+        True,
+    ),
     "security-scan": (
         "_github_scripts.security_scan",
         "Scan files for secrets and risks.",
@@ -68,7 +78,7 @@ def _version_string() -> str:
                 return val.strip()
     except ImportError:
         pass
-    return "4.6.0"
+    return "5.1.0"
 
 
 def main(argv: Sequence[str] | None = None) -> int:

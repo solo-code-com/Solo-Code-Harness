@@ -24,14 +24,19 @@ CREATE TABLE IF NOT EXISTS session_log (
 CREATE INDEX IF NOT EXISTS idx_session_log_ts ON session_log(timestamp DESC);
 
 CREATE TABLE IF NOT EXISTS active_locks (
-    path       TEXT PRIMARY KEY,
-    engine     TEXT NOT NULL,
-    model      TEXT NOT NULL,
-    session_id TEXT,
-    locked_at  TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    reason     TEXT,
-    pid        INTEGER
+    path        TEXT PRIMARY KEY,
+    engine      TEXT NOT NULL,
+    model       TEXT NOT NULL,
+    session_id  TEXT,
+    locked_at   TEXT NOT NULL,
+    expires_at  TEXT NOT NULL,
+    reason      TEXT,
+    pid         INTEGER,
+    fence_token INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS fence_sequence (
+    id            INTEGER PRIMARY KEY CHECK (id = 1),
+    current_token INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS admission_leases (

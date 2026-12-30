@@ -3,6 +3,39 @@
 Release notes for Solo-Code Harness. The heading version matches the git tag and
 the `[harness] version` recorded in `.harness.lock`. Entries start at v4.4.0.
 
+## [v5.1.0] - 2026-12-30
+
+### Added
+- **Last-mile runtime wiring (`tools/_delegate_core.py`, `tools/free_delegate.py`, `tools/circuit_breaker.py`, `tools/dispatch.py`)**: Added `inject_preflight_brief()` (called by `opencode_delegate.py`, `kilo_cli_delegate.py`, `antigravity_delegate.py` when targets are given), `acquire_fenced_lock_guarded()` / `verify_fence_guarded()` in `free_delegate.py`, `circuit_breaker.py` → `mailbox.py` escalation on trip (deduped by `task_key`), and worker-health demotion in `dispatch.plan()`.
+- **OpenCode v2 & Kilo session hooks parity (`.opencode/plugins/harness/index.js`, `.kilo/hooks/session/session-start.js`, `session-end.js`)**: Injected pending `<mailbox>` counts and dirty-tree `<preflight-brief>` once per orchestrator session; surfaced pending mailbox in `session-start.js` and `evolve_loop.py --dry-run` hints in `session-end.js`.
+- **Skill A/B Eval (`tools/skill_proposal.py`)**: Added offline sandbox `ab-check <slug>` measuring `routing_delta`, `safety_delta`, and `token_delta`, and gated `promote` against regressions (unless `--force`).
+
+### Fixed
+- **Warm test cache (`tools/test_cache.py`)**: Excluded `.solocode/` and `.coverage*` runtime artifacts from the repo-tree cache key so warm `checklist.py . --full` reuses cached test fragments without false-green risk.
+
+## [v5.0.0] - 2026-12-30
+
+### Added
+- **Monotonic Fencing Tokens (`tools/shared_state.py`, `tools/shared_state_schema.sql`)**: Added `fence_sequence` table and `active_locks.fence_token` column (with automatic `ALTER TABLE` migration for legacy DBs), plus `acquire_fenced_lock()`, `verify_fence_token()`, and `get_fence_token()` (fail-closed per `P1`).
+- **Needs-Input Mailbox (`tools/mailbox.py`, `tools/test_mailbox.py`)**: Added local-only `.solocode/mailbox/` queue (`post`, `list`, `answer`, `dismiss`, `summary`) with path-traversal protection and immutable `answered` records.
+- **Self-Healing Loop (`tools/evolve_loop.py`, `tools/test_evolve_loop.py`)**: Added `scan_recurring_failures()` and `draft_proposals()` to draft quarantined skill proposals via `skill_proposal.propose()` and escalate severe failures to `mailbox` without ever calling `promote()` or modifying `.kilo/` (`P7`).
+- **Zipapp CLI integration (`tools/__main__.py`, `tools/build_pyz.py`)**: Exposed `solocode.pyz mailbox` and `solocode.pyz evolve` subcommands.
+
+## [v4.8.0] - 2026-12-30
+
+### Added
+- **Adaptive Hybrid Router (`tools/router.py` `RULES_VERSION = "v3"`)**: Added read-only `worker_health(root, min_runs=3)` and `route(..., adaptive=True, root=...)` / `--adaptive` CLI flag. Automatically shifts unhealthy workers (`error_rate >= 0.5` or tripped circuit breaker) to same-vendor fallbacks (`cli:opencode` → `cli:kilo`) with `harness_profile="strict"`, while never relaxing `destructive`, `question`, or `review`.
+
+### Changed
+- **Router v3 classification accuracy (`tools/router.py`)**: Expanded `question` triggers (`what does`/`what do`), distinguished informational/negated danger questions from imperative destructive commands, and prioritized sequential complex actions after explanation preambles (`20/26` → `26/26` = `100.0%` on `run_routing_eval.py --strict`).
+- **Pre-flight polish (`tools/context_pack.py`)**: Switched pre-flight truncation to word-boundary `_truncate()`, removed duplicate `G<n>` ID prefixes, and filtered recovery command hints out of `TASK_FAILURE_REPORT.md` matches.
+
+## [v4.7.0] - 2026-12-30
+
+### Added
+- **Context Pre-flight (`tools/context_pack.py --preflight`)**: Added read-only `build_preflight()` and `render_preflight()` cross-referencing reject/adapt research notes, top matching `P<n>`/`G<n>` rules, and recent failure signatures under a strict `--max-tokens` cap (default `150` tokens / `600` chars). Works directly via `solocode.pyz context-pack --preflight`.
+- **Skill Ablation Report (`tools/log_miner.py`)**: Added read-only `audit_skill_ablation()` measuring installed skill token footprints vs. telemetry usage (`active`, `unused`, `heavy_unused >= 1000 est_tokens`), surfaced in `mine()`, `format_markdown()` (`## Skill Ablation`), and `"skill-ablation"` recommendations without auto-deleting skills (`P7`).
+
 ## [v4.6.0] - 2026-12-30
 
 ### Added

@@ -913,3 +913,32 @@ def test_key_for_dynamic_import_uses_repo_tree_key_without_memoization(tmp_path)
 
     assert k1 is not None and k2 is not None
     assert k1 != k2
+
+
+def test_runtime_solocode_and_coverage_do_not_bust_repo_tree_key_while_prod_edit_does(
+    tmp_path,
+):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    prod = tools / "mod.py"
+    prod.write_text("VALUE = 1\n", encoding="utf-8")
+    test_file = tools / "test_mod.py"
+    test_file.write_text(
+        "from tools import mod\ndef test_x(): assert mod.VALUE == 1\n", encoding="utf-8"
+    )
+
+    # Runtime artifacts under .solocode/ and .coverage must not change repo_tree_key
+    k1 = test_cache.repo_tree_key(root=tmp_path)
+    (tmp_path / ".solocode" / "test-cache").mkdir(parents=True)
+    (tmp_path / ".solocode" / "test-cache" / "entry.json").write_text(
+        "{}", encoding="utf-8"
+    )
+    (tmp_path / ".coverage.123").write_text("data", encoding="utf-8")
+    k2 = test_cache.repo_tree_key(root=tmp_path)
+    assert k1 == k2
+
+    # Editing a production module must always invalidate key_for(test_file)
+    tk1 = test_cache.key_for(test_file, root=tmp_path)
+    prod.write_text("VALUE = 2\n", encoding="utf-8")
+    tk2 = test_cache.key_for(test_file, root=tmp_path)
+    assert tk1 != tk2

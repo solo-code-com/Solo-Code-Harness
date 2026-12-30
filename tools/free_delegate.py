@@ -363,6 +363,53 @@ def _lock_key(directory: Path) -> str:
     return _core.lock_key(directory, ROOT)
 
 
+def acquire_fenced_lock(
+    directory: Path, platform: str, model: str, session_id: str = ""
+) -> tuple[bool, int | None]:
+    """Take the shared-state directory lock and return (acquired, fence_token)."""
+    return _core.acquire_fenced_lock_guarded(
+        load_shared_state=lambda: _load_sibling("shared_state"),
+        key=_lock_key(directory),
+        engine=f"free-{platform}",
+        model=model,
+        session_id=session_id,
+        reason="FreeModel headless write delegation",
+        emit=_stderr,
+        label="free_delegate",
+        missing_module_allows=True,
+    )
+
+
+def _current_fence_token(directory: Path) -> int | None:
+    try:
+        mod = _load_sibling("shared_state")
+        with mod.SharedState() as state:
+            if hasattr(state, "get_fence_token"):
+                key = _lock_key(directory)
+                dir_key = (
+                    mod._directory_lock_path(key)
+                    if hasattr(mod, "_directory_lock_path")
+                    else key
+                )
+                return state.get_fence_token(dir_key)
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def verify_fence(directory: Path, platform: str, token: int | None) -> bool:
+    """Verify the active lock's fence token before accepting a write run."""
+    return _core.verify_fence_guarded(
+        load_shared_state=lambda: _load_sibling("shared_state"),
+        key=_lock_key(directory),
+        token=token,
+        engine=f"free-{platform}",
+        emit=_stderr,
+        label="free_delegate",
+        missing_module_allows=True,
+    )
+
+
 def acquire_lock(
     directory: Path, platform: str, model: str, session_id: str = ""
 ) -> bool:
@@ -629,6 +676,7 @@ def delegate(args: argparse.Namespace) -> int:
     # each other as the same holder and the second overwrites the first lock.
     run_token = f"free-{args.platform}-{os.getpid()}-{os.urandom(3).hex()}"
     locked = False
+    fence_token: int | None = None
     lease = None
     if write:
         lease = acquire_admission()
@@ -644,6 +692,7 @@ def delegate(args: argparse.Namespace) -> int:
                 f"(exit {LOCK_EXIT_CODE}); run again when it is free"
             )
             return LOCK_EXIT_CODE
+        fence_token = _current_fence_token(directory)
         locked = True
     try:
         before = snapshot_root() if write or args.enforce_scope else None
@@ -653,6 +702,11 @@ def delegate(args: argparse.Namespace) -> int:
                 f"verify anything; refusing to start (exit {SCOPE_EXIT_CODE})"
             )
             return SCOPE_EXIT_CODE
+        if locked and not verify_fence(directory, args.platform, fence_token):
+            _stderr(
+                f"free_delegate: fence token lost during run (exit {LOCK_EXIT_CODE})"
+            )
+            return LOCK_EXIT_CODE
         run_id = capture(directory) if (write and args.restore_on_failure) else None
         if run_id:
             _stderr(
@@ -781,6 +835,11 @@ def delegate(args: argparse.Namespace) -> int:
         if scope_failed:
             _stderr(f"scope: {scope_note}")
             return SCOPE_EXIT_CODE
+        if locked and not verify_fence(directory, args.platform, fence_token):
+            _stderr(
+                f"free_delegate: fence token lost during run (exit {LOCK_EXIT_CODE})"
+            )
+            return LOCK_EXIT_CODE
         if scope_violated:
             _stderr(f"scope: {scope_note}")
             if run_id and args.restore_on_failure:
@@ -793,6 +852,11 @@ def delegate(args: argparse.Namespace) -> int:
                     f"({', '.join(outside[:5])})"
                 )
             return SCOPE_EXIT_CODE
+        if locked and not verify_fence(directory, args.platform, fence_token):
+            _stderr(
+                f"free_delegate: fence token lost during run (exit {LOCK_EXIT_CODE})"
+            )
+            return LOCK_EXIT_CODE
         if outside:
             _stderr(f"scope: {scope_note}")
 

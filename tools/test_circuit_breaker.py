@@ -337,3 +337,48 @@ def test_cli_forwards_failure_count_and_max_total_attempts(tmp_path: Path, monke
     assert "max_total_attempts" in report_text
 
     circuit_breaker.main(["reset", "--task", task_id])
+
+
+def test_circuit_breaker_posts_mailbox_item_without_duplicates(tmp_path, monkeypatch):
+    from tools import mailbox
+
+    state_file = tmp_path / ".solocode" / "cb.json"
+    report_file = tmp_path / ".solocode" / "TASK_FAILURE_REPORT.md"
+    task_id = "task-mb-1"
+    monkeypatch.setattr(circuit_breaker, "DEFAULT_STATE_FILE", state_file)
+
+    for _ in range(3):
+        code = circuit_breaker.main(
+            [
+                "check",
+                "--task",
+                task_id,
+                "--error",
+                "same error",
+                "--max-attempts",
+                "3",
+                "--report-path",
+                str(report_file),
+            ]
+        )
+    assert code == circuit_breaker.CIRCUIT_BREAKER_EXIT_CODE
+    items = mailbox.list_items(tmp_path, status="pending")
+    assert len(items) == 1
+    assert items[0]["task_key"] == task_id
+    assert items[0]["options"] == ["retry-other-worker", "manual-fix", "cancel-task"]
+
+    # Another failure for the same task_key must not create a duplicate pending item
+    circuit_breaker.main(
+        [
+            "check",
+            "--task",
+            task_id,
+            "--error",
+            "same error",
+            "--max-attempts",
+            "3",
+            "--report-path",
+            str(report_file),
+        ]
+    )
+    assert len(mailbox.list_items(tmp_path, status="pending")) == 1

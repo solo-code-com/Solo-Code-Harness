@@ -18,6 +18,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import math
 import re
@@ -384,6 +385,155 @@ def _read_failure_ledger_summary(root: Path) -> dict[str, Any] | None:
     return None
 
 
+def _parse_iso_timestamp(value: Any) -> datetime.datetime | None:
+    """Parse an ISO-8601 timestamp into UTC datetime, or return None."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(datetime.timezone.utc)
+
+
+def _installed_skills(root: Path) -> list[dict[str, Any]]:
+    """Load installed skill ids and sizes from skill-index.json or .kilo/skill/."""
+    skills: dict[str, dict[str, Any]] = {}
+    index_path = root / ".kilo" / "skill-index.json"
+    if index_path.is_file():
+        try:
+            data = json.loads(index_path.read_text(encoding="utf-8", errors="replace"))
+            entries = data.get("skills", []) if isinstance(data, dict) else []
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                sid = str(entry.get("id") or "").strip()
+                if not sid:
+                    continue
+                skill_md = root / ".kilo" / "skill" / sid / "SKILL.md"
+                if skill_md.is_file():
+                    chars = len(skill_md.read_text(encoding="utf-8", errors="replace"))
+                else:
+                    chars = len(str(entry.get("description") or ""))
+                skills[sid] = {
+                    "id": sid,
+                    "chars": chars,
+                    "est_tokens": est_tokens(chars),
+                }
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    if not skills:
+        skill_dir = root / ".kilo" / "skill"
+        if skill_dir.is_dir():
+            for path in sorted(skill_dir.glob("*/SKILL.md")):
+                sid = path.parent.name
+                chars = len(path.read_text(encoding="utf-8", errors="replace"))
+                skills[sid] = {
+                    "id": sid,
+                    "chars": chars,
+                    "est_tokens": est_tokens(chars),
+                }
+    return [skills[k] for k in sorted(skills)]
+
+
+def audit_skill_ablation(
+    root: Path = ROOT,
+    stale_days: int = 60,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Audit installed skill usage vs token size from local telemetry (read-only)."""
+    import datetime as _dt
+
+    installed = _installed_skills(root)
+    known_ids = {s["id"] for s in installed}
+    cutoff = (now or _dt.datetime.now(_dt.timezone.utc)) - _dt.timedelta(
+        days=stale_days
+    )
+
+    counts: Counter[str] = Counter()
+    last_seen: dict[str, _dt.datetime] = {}
+    observed_runs = 0
+
+    telemetry_files: list[Path] = []
+    solocode_dir = root / ".solocode"
+    if solocode_dir.is_dir():
+        telemetry_files.extend(discover_usage_files(solocode_dir))
+        route_log = solocode_dir / "route-decisions.jsonl"
+        if route_log.is_file():
+            telemetry_files.append(route_log)
+    gov_log = root / ".kilo" / "logs" / "governance-events.jsonl"
+    if gov_log.is_file():
+        telemetry_files.append(gov_log)
+
+    for path in telemetry_files:
+        rows, _bad = _read_jsonl(path)
+        for row in rows:
+            observed_runs += 1
+            ts = _parse_iso_timestamp(
+                row.get("timestamp") or row.get("ts") or row.get("at")
+            )
+            if ts is not None and ts < cutoff:
+                continue
+            mentioned: set[str] = set()
+            for key in ("skill", "skill_id"):
+                val = row.get(key)
+                if isinstance(val, str) and val in known_ids:
+                    mentioned.add(val)
+            for key in ("skills", "recommended_skills", "selected_skills"):
+                vals = row.get(key)
+                if isinstance(vals, list):
+                    for v in vals:
+                        if isinstance(v, str) and v in known_ids:
+                            mentioned.add(v)
+                        elif (
+                            isinstance(v, dict) and str(v.get("id") or "") in known_ids
+                        ):
+                            mentioned.add(str(v["id"]))
+            if not mentioned:
+                blob = json.dumps(row, ensure_ascii=False)
+                for sid in known_ids:
+                    if sid in blob:
+                        mentioned.add(sid)
+            for sid in mentioned:
+                counts[sid] += 1
+                if ts is not None and (sid not in last_seen or ts > last_seen[sid]):
+                    last_seen[sid] = ts
+
+    active: list[dict[str, Any]] = []
+    unused: list[dict[str, Any]] = []
+    for item in installed:
+        sid = item["id"]
+        uses = counts.get(sid, 0)
+        entry = {
+            **item,
+            "uses": uses,
+            "last_seen": last_seen[sid].isoformat() if sid in last_seen else None,
+        }
+        if uses > 0:
+            active.append(entry)
+        else:
+            unused.append(entry)
+
+    heavy_unused = sorted(
+        (u for u in unused if u["est_tokens"] >= 1000),
+        key=lambda u: (-u["est_tokens"], u["id"]),
+    )
+    return {
+        "stale_days": stale_days,
+        "total_skills": len(installed),
+        "observed_runs": observed_runs,
+        "active": active,
+        "unused": unused,
+        "heavy_unused": heavy_unused,
+    }
+
+
 def _build_recommendations(report: dict[str, Any]) -> list[dict[str, str]]:
     """Produce data-backed optimization recommendations from the mined stats."""
     recs: list[dict[str, str]] = []
@@ -443,6 +593,23 @@ def _build_recommendations(report: dict[str, Any]) -> list[dict[str, str]]:
                 "target": "prompt_prefix",
                 "evidence": f"cache_hit_ratio={ratio:.2%} across {report.get('total_runs', 0)} runs",
                 "action": "Keep static system/guardrail prefixes stable and compact for higher KV cache hits.",
+            }
+        )
+
+    ablation = report.get("skill_ablation", {})
+    heavy_unused = ablation.get("heavy_unused", [])
+    if ablation.get("observed_runs", 0) > 0 and heavy_unused:
+        top_heavy = heavy_unused[0]
+        recs.append(
+            {
+                "category": "skill-ablation",
+                "target": str(top_heavy["id"]),
+                "evidence": (
+                    f"{len(heavy_unused)} heavy unused skill(s) (>=1000 est_tokens) over "
+                    f"{ablation['observed_runs']} observed runs; top `{top_heavy['id']}` = "
+                    f"{top_heavy['est_tokens']} est_tokens"
+                ),
+                "action": "Review heavy unused skills for pruning or lazy-loading (P7: never auto-delete).",
             }
         )
     return recs
@@ -641,6 +808,7 @@ def mine(root: Path = ROOT) -> dict[str, Any]:
         },
         "failure_ledger": _read_failure_ledger_summary(root),
         "static_context": audit_static_context(root),
+        "skill_ablation": audit_skill_ablation(root),
     }
     report["recommendations"] = _build_recommendations(report)
     return report
@@ -693,6 +861,22 @@ def format_markdown(report: dict[str, Any]) -> str:
         for item in ctx_items[:10]:
             lines.append(
                 f"| `{item['name']}` | {item['chars']} | {item['est_tokens']} |"
+            )
+
+    heavy_unused = report.get("skill_ablation", {}).get("heavy_unused", [])
+    if heavy_unused:
+        lines.extend(
+            [
+                "",
+                "## Skill Ablation",
+                "",
+                "| Skill | Chars | Est. Tokens | Uses |",
+                "|---|---:|---:|---:|",
+            ]
+        )
+        for item in heavy_unused[:10]:
+            lines.append(
+                f"| `{item['id']}` | {item['chars']} | {item['est_tokens']} | {item['uses']} |"
             )
 
     recs = report.get("recommendations", [])

@@ -329,6 +329,22 @@ def order_preference(role, pref, last_write):
     return [f for f in pref if f != last_write] + [f for f in pref if f == last_write]
 
 
+_ARM_TO_WORKER = {
+    "opencode": "cli:opencode",
+    "kilo": "cli:kilo",
+    "antigravity": "cli:antigravity",
+}
+
+
+def _read_worker_health() -> dict[str, dict]:
+    try:
+        from tools import router
+
+        return router.worker_health(ROOT)
+    except Exception:  # noqa: BLE001 - fail-open to default arm ordering
+        return {}
+
+
 def plan(task, enabled, fleet, project, probe, cost, last_write, directory="."):
     role = classify(task)
     unknown = [a for a in enabled if a not in fleet["families"]]
@@ -341,6 +357,27 @@ def plan(task, enabled, fleet, project, probe, cost, last_write, directory="."):
     # Preference orders the fleet; it does not define membership. A family enabled
     # by name but absent from the list would otherwise be silently unreachable.
     pref += [c for c in enabled if c not in pref]
+
+    health = _read_worker_health()
+    health_warnings: list[str] = []
+    healthy_pref: list[str] = []
+    unhealthy_pref: list[str] = []
+    for cand in pref:
+        w_id = _ARM_TO_WORKER.get(cand)
+        w_stat = health.get(w_id, {}) if w_id else {}
+        is_unhealthy = bool(w_stat.get("tripped")) or (
+            int(w_stat.get("runs", 0)) >= 3
+            and float(w_stat.get("error_rate", 0.0)) >= 0.5
+        )
+        if is_unhealthy:
+            health_warnings.append(
+                f"{cand}:unhealthy(error_rate={w_stat.get('error_rate', 0.0)},tripped={w_stat.get('tripped', False)})"
+            )
+            unhealthy_pref.append(cand)
+        else:
+            healthy_pref.append(cand)
+    pref = healthy_pref + unhealthy_pref
+
     skipped: list[str] = []
 
     def note(entry: str) -> None:
@@ -410,6 +447,7 @@ def plan(task, enabled, fleet, project, probe, cost, last_write, directory="."):
         "fence": fence_state(fam, role, directory),
         "enabled": enabled,
         "skipped": skipped,
+        "health_warnings": health_warnings,
         "reason": f"role={role}; picked {fam_key}; cost={cost}; last_writer={last_write}; enabled={enabled}; skipped={skipped}",
     }
 
