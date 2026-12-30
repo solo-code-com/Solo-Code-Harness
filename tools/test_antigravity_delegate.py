@@ -1881,3 +1881,129 @@ def test_antigravity_recursion_guard_blocks_nested_calls(monkeypatch, tmp_path, 
     monkeypatch.setenv("SOLOCODE_DELEGATE_DEPTH", "invalid")
     assert antigravity_delegate.main(["task", "--target-dir", str(ws)]) == 2
     assert "recursion-guard" in capsys.readouterr().err
+
+
+def test_antigravity_record_receipt_and_sandbox_flag(monkeypatch, tmp_path):
+    import json
+
+    from tools import task_receipt
+
+    ws, _ = _wire_main(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        task_receipt, "DEFAULT_RECEIPT_DIR", ws / ".solocode" / "task-receipts"
+    )
+    seen_commands: list[list[str]] = []
+
+    class _FakeProc:
+        pid = 9001
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return ('{"type":"result","result":"DONE"}\n', "")
+
+    def _fake_popen(cmd, **_kw):
+        seen_commands.append(list(cmd))
+        return _FakeProc()
+
+    with monkeypatch.context() as m:
+        m.setattr(antigravity_delegate.subprocess, "Popen", _fake_popen)
+        _result, rc_cli = antigravity_delegate.run_agy_cli(
+            prompt="audit",
+            model="gemini-helium-medium",
+            target_dir=ws,
+            agy_binary="agy",
+            sandbox=True,
+        )
+    assert rc_cli == 0
+    assert "--sandbox" in seen_commands[0]
+
+    monkeypatch.setattr(
+        antigravity_delegate,
+        "run_agy_cli",
+        lambda **_kw: ({"text": "DONE", "error": None}, 0),
+    )
+    rc = antigravity_delegate.main(
+        [
+            "audit",
+            "--target-dir",
+            str(ws),
+            "--sandbox",
+            "--record-receipt",
+        ]
+    )
+    assert rc == 0
+    receipts = list((ws / ".solocode" / "task-receipts").glob("*.json"))
+    assert len(receipts) == 1
+    data = json.loads(receipts[0].read_text(encoding="utf-8"))
+    assert data["worker"] == "antigravity"
+    assert data["status"] == "ok"
+
+
+def test_antigravity_circuit_breaker_task_key_trip_quota_and_reset(
+    monkeypatch, tmp_path, capsys
+):
+    import json
+
+    from tools import circuit_breaker
+
+    ws, _ = _wire_main(monkeypatch, tmp_path)
+    state_file = tmp_path / "cb-state.json"
+    monkeypatch.setattr(circuit_breaker, "DEFAULT_STATE_FILE", state_file)
+
+    # 1. Quota error (exit 6) must NOT record a task failure
+    monkeypatch.setattr(
+        antigravity_delegate,
+        "run_agy_cli",
+        lambda **_kw: ({"text": "", "error": "quota exceeded 429"}, 1),
+    )
+    assert (
+        antigravity_delegate.main(
+            ["task", "--target-dir", str(ws), "--task-key", "k-quota"]
+        )
+        == 6
+    )
+    assert not state_file.exists() or not circuit_breaker.is_tripped(
+        "k-quota", state_file=state_file
+    )
+
+    # 2. Task failure records failure, and tripped breaker refuses before launch
+    monkeypatch.setattr(
+        antigravity_delegate,
+        "run_agy_cli",
+        lambda **_kw: ({"text": "", "error": "syntax error in module"}, 1),
+    )
+    assert (
+        antigravity_delegate.main(
+            ["task", "--target-dir", str(ws), "--task-key", "k-fail"]
+        )
+        == 2
+    )
+    assert state_file.is_file()
+
+    monkeypatch.setattr(
+        circuit_breaker,
+        "is_tripped",
+        lambda key, state_file=None: key == "k-tripped",
+    )
+    assert (
+        antigravity_delegate.main(
+            ["task", "--target-dir", str(ws), "--task-key", "k-tripped"]
+        )
+        == 2
+    )
+    assert "circuit breaker already tripped" in capsys.readouterr().err
+
+    # 3. Clean pass resets breaker
+    monkeypatch.setattr(
+        antigravity_delegate,
+        "run_agy_cli",
+        lambda **_kw: ({"text": "OK", "error": None}, 0),
+    )
+    assert (
+        antigravity_delegate.main(
+            ["task", "--target-dir", str(ws), "--task-key", "k-fail"]
+        )
+        == 0
+    )
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert "k-fail" not in state.get("tasks", {})

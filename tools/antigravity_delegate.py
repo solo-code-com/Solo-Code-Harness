@@ -440,6 +440,38 @@ def build_prompt(
     return policy + "Task:\n" + task
 
 
+def _record_circuit_failure(task_key: str, error_text: str) -> tuple[bool, int]:
+    """Record one task failure; return (tripped, failure_count)."""
+    try:
+        breaker = _load_sibling("circuit_breaker")
+        can_continue, count, message = breaker.check_and_record_failure(
+            task_key, error_text, state_file=breaker.DEFAULT_STATE_FILE
+        )
+    except Exception as exc:  # noqa: BLE001 - breaker must never break a run
+        _stderr(f"[circuit] unavailable ({type(exc).__name__})")
+        return False, 0
+    _stderr(f"[circuit] {message}")
+    return (not can_continue), count
+
+
+def _record_circuit_success(task_key: str) -> None:
+    """Reset the circuit breaker counter for `task_key` after a clean pass."""
+    try:
+        breaker = _load_sibling("circuit_breaker")
+        breaker.record_success(task_key, state_file=breaker.DEFAULT_STATE_FILE)
+    except Exception as exc:  # noqa: BLE001 - must never mask the run result
+        _stderr(f"[circuit] could not reset the counter ({type(exc).__name__})")
+
+
+def _is_circuit_tripped(task_key: str) -> bool:
+    """Return True when the circuit breaker is already tripped for `task_key`."""
+    try:
+        breaker = _load_sibling("circuit_breaker")
+        return bool(breaker.is_tripped(task_key, state_file=breaker.DEFAULT_STATE_FILE))
+    except Exception:  # noqa: BLE001 - fail-open if state file unreadable
+        return False
+
+
 def run_agy_cli(
     *,
     prompt: str,
@@ -447,6 +479,7 @@ def run_agy_cli(
     target_dir: Path,
     agy_binary: str,
     skip_permissions: bool = False,
+    sandbox: bool = False,
     timeout_s: int = DEFAULT_TIMEOUT_SECONDS,
     conversation: str | None = None,
     continue_latest: bool = False,
@@ -469,6 +502,8 @@ def run_agy_cli(
         command.append("--continue")
     if skip_permissions:
         command.append("--dangerously-skip-permissions")
+    if sandbox:
+        command.append("--sandbox")
     _allowed, next_depth, _ = _core.check_delegate_depth(os.environ)
     child_env = _core.child_delegate_env(next_depth)
     try:
@@ -732,6 +767,20 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Resume agy's most recent conversation instead of starting fresh",
     )
+    parser.add_argument(
+        "--sandbox",
+        action="store_true",
+        help="Pass --sandbox to agy for terminal restrictions",
+    )
+    parser.add_argument(
+        "--task-key",
+        help="Stable id the circuit breaker counts this brief under",
+    )
+    parser.add_argument(
+        "--record-receipt",
+        action="store_true",
+        help="Write a signed-off task receipt under .solocode/task-receipts/",
+    )
     args = parser.parse_args(argv)
     if not args.model:
         args.model = resolve_default_model()
@@ -863,6 +912,16 @@ def main(argv: list[str] | None = None) -> int:
             "[control-path] refused: prompt names a blocked command (" + _blocked + ")"
         )
         return 2
+    if args.task_key:
+        task_key = args.task_key
+        _stderr(f"[circuit] task key override: {task_key}")
+    else:
+        task_key = _load_sibling("circuit_breaker").task_key(
+            args.prompt, str(target_dir)
+        )
+    if _is_circuit_tripped(task_key):
+        _stderr(f"[circuit] refused: circuit breaker already tripped for {task_key}")
+        return 2
     session_id = f"antigravity-{os.getpid()}-{time.monotonic_ns()}"
     locked = False
     lease = None
@@ -947,6 +1006,7 @@ def main(argv: list[str] | None = None) -> int:
             target_dir=target_dir,
             agy_binary=agy_binary,
             skip_permissions=args.auto_approve or args.allow_tools,
+            sandbox=args.sandbox,
             timeout_s=args.timeout,
             conversation=args.conversation,
             continue_latest=args.continue_latest,
@@ -1050,6 +1110,19 @@ def main(argv: list[str] | None = None) -> int:
         )
         if code:
             return code
+        if getattr(args, "record_receipt", False):
+            _core.record_receipt(
+                load_sibling=_load_sibling,
+                task=prompt,
+                worker="antigravity",
+                model=args.model,
+                allowed_directory=allowed_relative or str(target_dir),
+                status="error"
+                if (result.get("error") or not result.get("text"))
+                else "ok",
+                run_id=run_id,
+                emit=_stderr,
+            )
         if result.get("denied_actions"):
             names = ", ".join(
                 str(entry.get("action") or entry.get("display_name") or "unknown")
@@ -1070,6 +1143,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return exit_code if exit_code == 124 else 6
         if result.get("error"):
+            _record_circuit_failure(task_key, str(result["error"]))
             _core.revert_on_failure(
                 restore,
                 ROOT,
@@ -1082,6 +1156,7 @@ def main(argv: list[str] | None = None) -> int:
         if not result.get("text"):
             _stderr("worker produced no output and reported no error")
             return exit_code if exit_code == 124 else 2
+        _record_circuit_success(task_key)
         _stderr(
             f"model={args.model} elapsed={time.monotonic() - started:.1f}s exit={exit_code}"
         )
