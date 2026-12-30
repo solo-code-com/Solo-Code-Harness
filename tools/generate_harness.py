@@ -64,6 +64,15 @@ def _load_opencode_engine():
     return opencode_engine
 
 
+def _load_gemini_engine():
+    """Import the sibling gemini_engine module (tools/ may not be on sys.path)."""
+    if str(TOOLS_DIR) not in sys.path:
+        sys.path.insert(0, str(TOOLS_DIR))
+    import gemini_engine
+
+    return gemini_engine
+
+
 def _load_mirror_manifest():
     """Import the sibling mirror_manifest module (tools/ may not be on sys.path)."""
     if str(TOOLS_DIR) not in sys.path:
@@ -289,95 +298,23 @@ def sync_instruction_mirrors(
     kilo_root: Path, root: Path, owned: set[Path] | None = None
 ) -> int:
     """Copy .kilo/instruction/*.md to the .gemini/ mirror."""
-    synced = _sync_mirror_dir(
-        kilo_root / "instruction",
-        [
-            root / ".gemini" / "antigravity" / "instruction",
-        ],
-        root,
-        owned,
-    )
-    print(f"Instruction mirrors synced: {synced}")
-    return synced
+    return _load_gemini_engine().generate_instructions(kilo_root, root, owned)
 
 
 def sync_skill_mirrors(
     kilo_root: Path, root: Path, owned: set[Path] | None = None
 ) -> int:
-    """Mirror every .kilo/skill/<name>/ tree into .gemini/antigravity/skills/.
-
-    A full copy, not a body splice. Gemini reads the same `name` and
-    `description` frontmatter Kilo does, and measured on 2026-12-01, 52 of the 54
-    .gemini skill files were already byte-identical to .kilo/. The two that were
-    not carried stale metadata -- one still named a retired model -- so
-    preserving the destination frontmatter preserved drift, and left the manifest
-    unable to check the frontmatter at all.
-    """
-    src_dir = kilo_root / "skill"
-    dst_dir = root / ".gemini" / "antigravity" / "skills"
-    if not src_dir.is_dir():
-        return 0
-    if not dst_dir.is_dir():
-        dst_dir.mkdir(parents=True, exist_ok=True)
-    mirrored = 0
-    expected: set[str] = set()
-    for skill_dir in sorted(p for p in src_dir.iterdir() if p.is_dir()):
-        expected.add(skill_dir.name)
-        paths = _load_skills_engine().copy_tree_if_changed(
-            skill_dir, dst_dir / skill_dir.name
-        )
-        if owned is not None:
-            owned.update(paths)
-        mirrored += 1
-    # A mirrored skill whose source was deleted is pruned, exactly as in
-    # skills_engine.generate: the manifest drops an entry no generator declares,
-    # and `strays()` then reported the leftover file on every run.
-    for existing in sorted(p for p in dst_dir.iterdir() if p.is_dir()):
-        if existing.name in expected:
-            continue
-        if _reparse(existing):
-            print(f"  [SKIP] {existing.name}/ (reparse point, not removing)")
-            continue
-        _rmtree(existing)
-        print(f"  [PRUNE] skills/{existing.name}/ (no source skill)")
-    print(f"Skill mirrors synced: {mirrored}")
-    return mirrored
+    """Mirror every .kilo/skill/<name>/ tree into .gemini/antigravity/skills/."""
+    return _load_gemini_engine().generate_skills(
+        kilo_root, root, owned, is_reparse=_reparse
+    )
 
 
 def sync_agent_mirrors(
     kilo_root: Path, root: Path, owned: set[Path] | None = None
 ) -> int:
     """Copy .kilo/agents/*.md into the .gemini/ mirror."""
-    src_dir = kilo_root / "agents"
-    if not src_dir.is_dir():
-        return 0
-    mirrors = [
-        root / ".gemini" / "antigravity" / "agents",
-    ]
-    synced = 0
-    sources = sorted(src_dir.glob("*.md"))
-    for dst_dir in mirrors:
-        if not dst_dir.is_dir():
-            dst_dir.mkdir(parents=True, exist_ok=True)
-        label = dst_dir.relative_to(root).as_posix()
-        for src in sources:
-            dst = dst_dir / src.name
-            if owned is not None:
-                owned.add(dst)
-            src_text = src.read_text(encoding="utf-8")
-            if dst.is_file() and dst.read_text(encoding="utf-8") == src_text:
-                continue
-            dst.write_text(src_text, encoding="utf-8", newline="\n")
-            print(f"  [SYNC] {label}/{src.name}")
-            synced += 1
-        expected = {src.name for src in sources}
-        for stale in sorted(dst_dir.glob("*.md")):
-            if stale.name in expected or not stale.is_file():
-                continue
-            stale.unlink()
-            print(f"  [PRUNE] {label}/{stale.name} (no source)")
-    print(f"Agent mirrors synced: {synced}")
-    return synced
+    return _load_gemini_engine().generate_agents(kilo_root, root, owned)
 
 
 def _generate(
@@ -423,12 +360,7 @@ def _generate(
         rc = rc or ag_rc
 
     if "gemini" in selected:
-        print("\n--- Agent mirrors (.gemini) ---")
-        sync_agent_mirrors(kilo_root, root, owned)
-        print("\n--- Instruction mirrors (.gemini) ---")
-        sync_instruction_mirrors(kilo_root, root, owned)
-        print("\n--- Skill mirrors (.gemini) ---")
-        sync_skill_mirrors(kilo_root, root, owned)
+        _load_gemini_engine().generate_all(kilo_root, root, owned=owned)
     return rc
 
 

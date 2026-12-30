@@ -1,37 +1,32 @@
 ---
-allowed-tools: Bash(git *), Bash(gh pr *), Bash(python .github/scripts/security_scan.py:*), Read, Grep
 description: Complete git workflow — commit, push, and create a pull request in one step
+mode: write
 ---
 
-## Context
-
-- Current branch: !`git branch --show-current`
-- Staged files: !`git diff --cached --name-only`
-- Unstaged changes: !`git diff --name-only`
-- Diff stats: !`git diff --stat HEAD`
-
-## Task
+# /commit-push-pr — Commit, Push, Create PR
 
 Complete workflow: stage → commit → push → pull request.
 
-### 1. Branch Check
-If on `main` or `master`, create a new feature branch.
-Branch naming: `feature/<slug>`, `fix/<slug>`, `refactor/<slug>` based on change type.
-Example: `feature/add-ralph-loop`, `fix/hook-stdin-crash`.
+## Workflow
 
-### 2. Commit
+### Step 1: Branch Check
+- If on `main` or `master`: create a new feature branch
+- Branch naming: `feature/<slug>`, `fix/<slug>`, `refactor/<slug>` based on change type
+- Example: `feature/add-ralph-loop`, `fix/hook-stdin-crash`
+
+### Step 2: Commit
 Follow the `/commit` workflow:
-- Analyze the diff, draft a conventional commit message
-- Confirm with the user
+- Analyze diff, draft conventional commit message
+- Confirm with user
 - Stage and commit
 
-### 3. Push
-Push to origin: `git push -u origin <branch-name>`.
-Handle authentication errors gracefully.
+### Step 3: Push
+- Push to origin: `git push -u origin <branch-name>`
+- Handle authentication errors gracefully
 
-### 4. Create Pull Request
+### Step 4: Create Pull Request
 Use `gh pr create`:
-- Title: same as the commit subject line
+- Title: same as commit subject line
 - Body template:
 
 ```markdown
@@ -52,19 +47,19 @@ Use `gh pr create`:
 - [ ] No debug statements left in production code
 ```
 
-### 5. Output
+### Step 5: Output
 - Branch name
 - Commit hash
 - PR URL
 
 ## Error Handling
-- If `gh` CLI is not installed: output the PR title and body for manual creation
-- If push fails (no remote): warn the user
-- If the PR already exists: show the existing PR URL
+- If `gh` CLI not installed: output the PR title + body for manual creation
+- If push fails (no remote): warn user
+- If PR already exists: show existing PR URL
 - Never force push to main/master
 
 ## What NOT to do
 - Never force push
-- Never skip hooks (`--no-verify`)
-- Never commit secrets, `.env` files, or credentials
-- Never modify CI/CD config (`.github/workflows/`)
+- Never skip hooks (--no-verify)
+- Never commit secrets, .env files, or credentials
+- Never modify CI/CD config (.github/workflows/)

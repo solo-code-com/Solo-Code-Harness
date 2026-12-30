@@ -215,10 +215,9 @@ def test_deploy_profile_zipapp_dry_run_and_live(tmp_path: Path, capsys):
     assert not (target / "tools" / "solocode.pyz").exists()
     assert "[DRY] tools/solocode.pyz" in capsys.readouterr().out
 
-    # Ensure prebuilt artifact exists so we measure deploy-only latency (< 1s).
+    # Ensure prebuilt artifact exists and is fresh so we measure deploy-only latency (< 1s).
     prebuilt = ROOT / ".solocode" / "dist" / "solocode.pyz"
-    if not prebuilt.is_file():
-        build_pyz.build_pyz(output=prebuilt)
+    build_pyz.build_pyz(output=prebuilt)
 
     started = time.perf_counter()
     assert deploy.deploy(str(target), assume_yes=True, profile="zipapp") == 0

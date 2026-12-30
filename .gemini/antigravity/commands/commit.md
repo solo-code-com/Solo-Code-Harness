@@ -1,46 +1,66 @@
 ---
-allowed-tools: Bash(git *), Bash(python .github/scripts/security_scan.py:*), Read, Grep
-description: Create a well-formed git commit with security scan
+description: Create a git commit with an automatically generated conventional commit message
+mode: write
 ---
 
-## Context
+# /commit — Git Commit
 
-- Current branch: !`git branch --show-current`
-- Staged files: !`git diff --cached --name-only`
-- Unstaged changes: !`git diff --name-only`
-- Diff stats: !`git diff --stat HEAD`
+Create a well-formed git commit from staged and unstaged changes.
 
-## Task
+## Workflow
 
-### 1. Stage Changes
-If nothing is staged, review the working tree and stage relevant files.
+1. **Analyze current state**
+   - Run `git status` for overview
+   - Run `git diff` for unstaged changes
+   - Run `git diff --cached` for staged changes
+   - Run `git log --oneline -5` for recent commit style
 
-### 2. Security Scan
-```bash
-python .github/scripts/security_scan.py .
+2. **Review changes**
+   - List each changed file with a 1-line summary
+   - Identify the primary category: feat, fix, refactor, docs, test, chore, perf, style
+   - Note any files that should NOT be committed (.env, credentials, large binaries)
+
+3. **Draft commit message**
+   - Format: `<type>(<scope>): <description>`
+   - Types: feat, fix, refactor, docs, test, chore, perf, style
+   - Description: imperative mood, ≤72 chars, explains WHY not WHAT
+   - Body (optional): bullet points for significant changes
+   - Footer: `Co-Authored-By: Solo-Code <admin@solo-code.com>`
+
+4. **Present for confirmation**
+   - Show the drafted message
+   - List files to be committed
+   - Ask user to confirm or edit
+
+5. **Stage and commit**
+   - Stage relevant files
+   - Create commit
+   - Show commit hash and status
+
+## What NOT to commit
+- Files matching `.env`, `.env.*`, `credentials.json`, `*.pem`, `*.key`
+- Files in `.gitignore`
+- Large binary files without explicit user approval
+- `node_modules/`, `.venv/`, `__pycache__/`, `dist/`, `build/`
+
+## Commit Style
+Match the existing commit style from `git log --oneline -5`. Examples:
+
 ```
-If secrets found → **BLOCK the commit** until resolved.
+feat(hooks): add continual-learning memory across sessions
 
-### 3. Review Diff
-Check for:
-- Debug statements (console.log, print, debugger)
-- Commented-out code
-- Hardcoded values that should be config
-- Missing error handling
-
-### 4. Commit
-```
-type: concise summary (max 72 chars)
-
-Optional body: 1-2 sentences explaining WHY.
+Fixes agent forgetting everything between sessions. Uses two-tier
+SQLite memory: global (~/.kilo/learnings/) and local (.kilo/learnings/db/).
+Auto-detects failure patterns and compacts old data.
 
 Co-Authored-By: Solo-Code <admin@solo-code.com>
 ```
 
-**Types:** feat, fix, refactor, docs, test, chore, perf
-
-### 5. Push (if requested)
-```bash
-git push origin <current-branch>
 ```
-Never force-push to main/master.
+fix(gate-guard): prevent false blocks on large stdin payloads
+
+Changed exit code from 2 (block) to 0 (allow) when hook input
+exceeds 1MB. Large Write/Edit tools were being blocked incorrectly.
+
+Co-Authored-By: Solo-Code <admin@solo-code.com>
+```

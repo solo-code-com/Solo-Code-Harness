@@ -1,46 +1,29 @@
 ---
-allowed-tools: Bash(python *), Bash(pytest *), Bash(ruff *), Read, Grep, Glob
-description: Run tests and verify code quality
+description: Generate and execute comprehensive tests for code changes.
+subtask: true
 ---
 
-## Context
+# /test — Test Generation & Execution
 
-- Current branch: !`git branch --show-current`
-- Changed files: !`git diff --name-only HEAD`
+## Sub-commands
+- `/test` — Run all tests
+- `/test [file/feature]` — Generate tests for specific target
+- `/test coverage` — Show coverage report
 
-## Task
+## Behavior
+### Generate Tests
+1. **Analyze the code** — Identify functions, edge cases, dependencies to mock
+2. **Generate test cases** — Happy path, error cases, edge cases
+3. **Write tests** — Use project's test framework, follow existing patterns
+4. **AAA Pattern** — Arrange → Act → Assert
 
-### 1. Lint
-```bash
-ruff check .
-```
-Fix any lint errors before proceeding.
+### Run Tests
+- Execute and report pass/fail counts
+- On failure: show expected vs actual, suggest fix
+- Run from project root
 
-### 2. Unit Tests
-```bash
-python -m pytest tools/ -q
-```
-All tests must pass.
-
-### 3. Integration Tests
-```bash
-python tools/test_integration.py
-```
-All gates must be green.
-
-### 4. Coverage Check
-Verify that changed code paths have test coverage:
-- Happy path tested?
-- Error path tested?
-- Edge cases tested?
-
-### Report Format
-```
-TEST RESULTS
-============
-Lint: PASS / FAIL
-Unit Tests: <N> passed, <M> failed
-Integration: <N> passed, <M> failed
-
-Verdict: ALL PASS / NEEDS FIXES
-```
+## Key Principles
+- Test behavior, not implementation
+- One assertion per test (when practical)
+- Descriptive test names: "should [expected] when [condition]"
+- Mock external dependencies

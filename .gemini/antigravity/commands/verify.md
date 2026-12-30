@@ -1,65 +1,22 @@
 ---
-allowed-tools: Bash(python *), Bash(ruff *), Bash(git *), Read, Grep
-description: Full project verification: all gates, tests, and structure checks
+description: Run verification to prove code works by executing it, not just inspecting.
+subtask: true
 ---
 
-## Context
+# /verify — Prove It Works
 
-- Current branch: !`git branch --show-current`
-- Last commit: !`git log --oneline -3`
+## Purpose
+Prove code changes work by running the application and observing behavior. Go beyond static analysis — actually execute.
 
-## Task
+## Behavior
+1. **Build** — Does it compile/build without errors?
+2. **Run** — Start the app. Does it launch?
+3. **Exercise** — Trigger the changed code path
+4. **Assert** — Verify the expected output/behavior
+5. **Edge cases** — Test boundaries (empty input, null, max values)
 
-Run full verification:
-
-### Gate 1: Security
-```bash
-python .github/scripts/security_scan.py .
-```
-
-### Gate 2: Lint
-```bash
-ruff check .
-```
-
-### Gate 3: Garden (Drift)
-```bash
-python tools/garden.py
-```
-
-### Gate 4: Integration Tests
-```bash
-python tools/test_integration.py
-```
-
-### Gate 5: Harness Tests
-```bash
-python -m pytest tools/ -q
-```
-
-### Gate 6: Eval Score
-```bash
-python .github/scripts/eval_harness.py .
-```
-
-### Gate 7: Debug Artifacts
-```bash
-grep -rE '(console\.log|print\(.*debug|debugger)' --include='*.py' --include='*.ts' --include='*.js' . | grep -v node_modules | grep -v '.venv' | grep -v '.git'
-```
-
-## Report Format
-```
-SOLO-CODE VERIFICATION
-======================
-Branch: <branch>
-
-[✓/✗] Gate 1: Security Scan
-[✓/✗] Gate 2: Lint
-[✓/✗] Gate 3: Garden
-[✓/✗] Gate 4: Integration
-[✓/✗] Gate 5: Harness Tests
-[✓/✗] Gate 6: Eval Score
-[✓/✗] Gate 7: Debug Artifacts
-
-VERDICT: ALL PASS / GATE <N> FAILED
-```
+## Rules
+- Never mark a task "done" without running the code
+- If the app can't be started, say so — don't guess
+- Check console/logs for errors even if UI looks fine
+- Compare behavior before and after the change

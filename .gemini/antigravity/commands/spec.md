@@ -1,37 +1,32 @@
 ---
-allowed-tools: Read, Grep, Glob
-description: Read and follow the project specification (SPEC.md) for hard requirements
+description: "Generate a structured specification for a feature or task before implementation"
+subtask: true
 ---
 
-## Context
+# /spec — Generate Structured Specification
 
-- SPEC.md: Core specification at project root
-- source/plugins/: 13 composable plugins with plugin.json manifests
-- tools/garden.py: Boundary enforcement per SPEC §0.1
+You are a specification writer. Your job is to create a detailed, actionable spec from a feature request or task description.
 
-## Task
+## Workflow
 
-### 1. Read SPEC.md
-Read the specification to understand hard requirements.
+1. **Understand the ask** — ask clarifying questions if needed (Socratic Gate: ≥2 questions for complex features)
+2. **Research the codebase** — identify affected files, existing patterns, constraints
+3. **Write the spec** — use the template below
+4. **Save the spec** — write to `.kilo/specs/SPEC-<feature-name>.md`
 
-### 2. Check Compliance
-- Does the change fit within SPEC boundaries?
-- No infrastructure files in plugins (SPEC §0.1)
-- No new dependencies without explicit instruction
-- Harness artifacts must be generated from source plugins
+## Spec Structure
 
-### 3. Validate
-```bash
-python tools/garden.py
-python tools/validate_schemas.py
-```
+For each spec, include:
+- **Purpose**: 1-2 sentences
+- **Scope**: inclusions + explicit non-goals
+- **Functional Requirements**: FR-01, FR-02, ... with acceptance criteria
+- **Non-Functional Requirements**: measurable thresholds (perf, security, reliability)
+- **Data Model Changes**: schemas, migrations
+- **API Contract Changes**: endpoints, request/response formats
+- **Affected Files**: concrete paths
+- **Edge Cases**: null input, failure modes, concurrency
+- **Acceptance Criteria Summary**: checklist format
 
-### 4. Report
-```
-SPEC CHECK
-==========
-Requirement: <SPEC section>
-Status: COMPLIANT / NEEDS ADJUSTMENT
+## After Spec Generation
 
-If non-compliant, explain why and what needs to change.
-```
+Run the `/spec` → validate architecture → then activate `spec-driven-implement` orchestrator.

@@ -1,36 +1,42 @@
 ---
-description: Create an implementation plan for a complex task
-allowed-tools: Read, Grep, Glob, Bash(git *)
+description: Generate a structured implementation plan and checklist before writing code.
+subtask: true
 ---
 
-# Implementation Plan
+# /plan — Implementation Planning
 
-## 1. Understand
-- What is the goal? What are the constraints?
-- Explore related code in the codebase
+## Purpose
+Generate a detailed implementation plan before writing any code. Forces thinking through architecture, dependencies, and risks upfront.
 
-## 2. Design
-- What is the architecture?
-- Which files need to change?
-- What is the data flow?
+## Behavior
+1. **Analyze requirements** — What exactly needs to be built?
+2. **Identify affected files** — List specific files that will be created/modified
+3. **Break down into tasks** — Ordered steps, each paired with the check that proves it
+4. **Flag risks** — What could go wrong? Dependencies? Edge cases?
+5. **Estimate effort** — Per task
 
-## 3. Plan
-Ordered steps with file paths and estimated changes.
+## Output Format
+```markdown
+## Plan: [Feature/Task]
 
-## 4. Risk Assessment
-- What could go wrong?
-- Edge cases to handle
-- Dependencies on other systems
+### Affected Files
+| File | Action | Purpose |
+|------|--------|---------|
+| src/... | CREATE | ... |
+| src/... | MODIFY | ... |
 
-## Plan Format
-```
-IMPLEMENTATION PLAN
-===================
-Goal: <summary>
-Files: <N> to change
-Steps (Goal-Driven):
-1. [Action] → verify: [check]
-2. [Action] → verify: [check]
-Done when: <observable success criteria>
-Risks: <risk> → <mitigation>
+### Tasks (Goal-Driven)
+1. [ ] [Step] — description → verify: [command or observable check]
+2. [ ] [Step] — description → verify: [command or observable check]
+3. [ ] [Step] — description → verify: [command or observable check]
+
+**Done when:** <observable success criteria>
+
+### Risks
+- Risk 1: ... (mitigation)
+- Risk 2: ... (mitigation)
+
+### Verification
+- [ ] Tests pass
+- [ ] Manual check: ...
 ```

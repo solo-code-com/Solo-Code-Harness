@@ -1,30 +1,32 @@
 ---
-allowed-tools: Read, Grep, Glob, Bash(git *)
-description: Brainstorm solutions with trade-off analysis
+description: Structured brainstorming for projects and features. Explores multiple options before implementation.
+subtask: true
 ---
 
-## Context
+# /brainstorm — Structured Idea Exploration
 
-- Project structure: core files at root, source plugins in `source/plugins/`
-- Current branch: !`git branch --show-current`
+## Purpose
+Activate BRAINSTORM mode for structured idea exploration. Use when you need to explore options before committing to an implementation.
 
-## Task
+## Behavior
+1. **Understand the goal** — What problem? Who is the user? What constraints?
+2. **Generate at least 3 options** — Each with pros, cons, and effort estimate
+3. **Compare and recommend** — Summarize tradeoffs, give recommendation with reasoning
+4. **No code** — This is about ideas, not implementation
 
-For the given problem, generate 2-3 distinct approaches. For each:
+## Output Format
+```markdown
+## Brainstorm: [Topic]
 
-### Approach N: <name>
-- **How it works**: 2-3 sentence summary
-- **Files changed**: list specific paths
-- **Pros**: 2-3 advantages
-- **Cons**: 2-3 disadvantages or risks
-- **Complexity**: Low / Medium / High
-- **Time estimate**: Small / Medium / Large
+### Option A: [Name]
+Pros: ... | Cons: ... | Effort: Low/Medium/High
 
-### Recommendation
-Pick one approach with reasoning. Consider:
-- Which is simplest to implement correctly?
-- Which introduces the least risk?
-- Which aligns best with existing patterns?
+### Option B: [Name]
+Pros: ... | Cons: ... | Effort: Low/Medium/High
 
-### Edge Cases
-List at least 3 edge cases the chosen approach must handle.
+### Option C: [Name]
+Pros: ... | Cons: ... | Effort: Low/Medium/High
+
+## Recommendation
+Option [X] because [reasoning]. What direction?
+```

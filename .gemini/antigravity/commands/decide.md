@@ -1,31 +1,27 @@
 ---
-allowed-tools: Read, Write, Edit, Bash(date *)
 description: Record a design or implementation decision in IMPLEMENT.md. Track deviations from the plan.
+subtask: true
 ---
 
-## Context
+# /decide — Record a Decision
 
-- Decision log: `IMPLEMENT.md` at the project root (append-only)
-- Today: !`date +%Y-%m-%d`
+## Purpose
+Capture a significant decision made during implementation. Appends to `IMPLEMENT.md` in the project root. Used to maintain an audit trail of why choices were made.
 
-## Task
-
-### Purpose
-Capture a significant decision made during implementation. Append it to `IMPLEMENT.md` in the project root, so the audit trail of why choices were made survives the session.
-
-### When to use
+## When to use
 - Choosing between two technical approaches (e.g., library A vs library B)
 - Deviating from the original plan documented in PLAN.md
 - Resolving an open question that arose during implementation
 - Documenting a trade-off that future maintainers need to understand
 
-### Behavior
-1. Identify the decision point and the options considered
-2. Record what was chosen, what was rejected, and why
-3. If this deviates from PLAN.md, note the deviation and update the plan
-4. Append the decision as a new entry in `IMPLEMENT.md`
+## Behavior
+1. Read `PRINCIPLES.md` / `GOALS.md` (at root or `docs/`) if present
+2. Identify the decision point and the options considered
+3. Record what was chosen, what was rejected, and why — citing relevant principle/goal IDs (`P<n>`, `G<n>`) in `**Decision:**`
+4. If this deviates from PLAN.md, note the deviation and update the plan
+5. Append the decision as a new entry in `IMPLEMENT.md`
 
-### Output format
+## Output format
 
 Appends to `IMPLEMENT.md`:
 
@@ -45,7 +41,7 @@ Appends to `IMPLEMENT.md`:
 [What follows from this decision]
 ```
 
-### Rules
+## Rules
 - IMPLEMENT.md is append-only — never edit past entries
 - Every decision must explain not just what, but why
 - If the decision contradicts the plan, update PLAN.md's milestones or scope

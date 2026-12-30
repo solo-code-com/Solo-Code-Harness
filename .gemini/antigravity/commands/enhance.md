@@ -1,33 +1,23 @@
 ---
-allowed-tools: Read, Edit, Grep, Glob, Bash(git *)
-description: Enhance existing code — add features, improve error handling, optimize
+description: Safely enhance or refactor existing code without breaking functionality.
+subtask: true
 ---
 
-## Context
+# /enhance — Safe Code Enhancement
 
-- Current branch: !`git branch --show-current`
-- Recent changes: !`git log --oneline -3`
+## Purpose
+Add features to or refactor existing code without regressions.
 
-## Task
+## Behavior
+1. **Understand current behavior** — Read the code. What does it do now?
+2. **Identify change points** — Exactly which lines need to change?
+3. **Make minimal changes** — Smallest diff that achieves the goal
+4. **Preserve existing tests** — All existing tests must still pass
+5. **Add new tests** — Cover the new behavior
+6. **Verify** — Run the full test suite
 
-### 1. Understand Current State
-- Read the target file(s) fully
-- Trace callers and callees
-- Identify existing patterns and conventions
-
-### 2. Plan Enhancement
-- What exactly changes?
-- What is the impact on callers?
-- What edge cases arise?
-
-### 3. Implement
-- Make focused, minimal edits
-- Read each file before editing
-- Match existing style exactly
-- Add error handling for new code paths
-
-### 4. Verify
-- Syntax is correct
-- Existing tests pass
-- New behavior works as expected
-- No regression in related functionality
+## Rules
+- Read before edit — always
+- Never rewrite the whole file — targeted edits only
+- If a refactor grows beyond 3 files, stop and propose a separate PR
+- Back up complex logic before simplifying
