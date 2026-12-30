@@ -1,0 +1,17 @@
+{
+  "solo-code-harness": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_to_file|write_file|replace_file_content|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python guard-adapter.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "solo-code-harness",
+  "displayName": "Solo-Code Harness",
+  "version": "5.1.1",
+  "description": "Opt-in Solo-Code safety guard and handoff adapter for Antigravity CLI."
+}

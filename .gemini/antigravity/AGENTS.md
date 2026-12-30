@@ -275,6 +275,18 @@ Run: `python .github/scripts/checklist.py .`
 
 ---
 
+## Opt-In Antigravity CLI Plugin
+
+The repo ships a validated Antigravity CLI plugin adapter at `.gemini/antigravity/plugin/` (`PreToolUse` guard adapter delegating to `tools/guard_hook.py`). Installing into `~/.gemini/antigravity-cli/` is strictly opt-in and never performed automatically by `deploy.py` or tests:
+
+```powershell
+.\antigravity-env.ps1 plugin validate .gemini/antigravity/plugin --strict --json
+.\antigravity-env.ps1 plugin install .gemini/antigravity/plugin
+.\antigravity-env.ps1 plugin enable solo-code-harness
+```
+
+---
+
 ## Language-Specific Rules
 
 Auto-loaded when editing files by extension. See `.gemini/antigravity/instruction/`:
@@ -313,7 +325,7 @@ Available for domain-specific work. See `.gemini/antigravity/agents/`:
 
 ## Model Guidance — Gemini / Antigravity IDE
 
-Gemini role defaults live in `tools/config/gemini-roles.json` and can be overridden via `SOLOCODE_MODEL_ANTIGRAVITY` (ready to migrate from `hydrogen` to `helium` via config once `antigravity_probe.py --json` confirms availability):
+Gemini role defaults live in `tools/config/gemini-roles.json` (default: `gemini-helium-medium` / `gemini-helium-high`) and can be overridden via `SOLOCODE_MODEL_ANTIGRAVITY`:
 
 ### 1. Strengths to Prioritize
 - **Repo-Wide Breadth & High Concurrency:** Leverage the 1M-token context window for repository-wide surveys, multi-file analysis (>5 files), architecture audits, and diff reviews.
@@ -324,6 +336,18 @@ Gemini role defaults live in `tools/config/gemini-roles.json` and can be overrid
 - **Strict Surgical Changes:** never rewrite an entire file. Always use `replace_file_content` with exact matching strings or `multi_replace_file_content` for non-contiguous edits.
 - **Demand Evidence:** Adhere strictly to the `| Claim | Command run | Output |` evidence rule. Never assume compilation or syntax correctness without running the actual gate script.
 - **Anti-Staleness Gate:** If an API or signature is uncertain, verify against `package.json`, `pyproject.toml`, or source imports before writing dependent logic.
+
+---
+
+## Opt-In Antigravity CLI Plugin
+
+The repo ships a validated Antigravity CLI plugin adapter at `.gemini/antigravity/plugin/` (`PreToolUse` guard adapter delegating to `tools/guard_hook.py`). Installing into `~/.gemini/antigravity-cli/` is strictly opt-in and never performed automatically by `deploy.py` or tests:
+
+```powershell
+.\antigravity-env.ps1 plugin validate .gemini/antigravity/plugin --strict --json
+.\antigravity-env.ps1 plugin install .gemini/antigravity/plugin
+.\antigravity-env.ps1 plugin enable solo-code-harness
+```
 
 ---
 
