@@ -51,7 +51,7 @@ MODEL_ROLES_PATH = ROOT / "tools" / "config" / "model-roles.json"
 LEDGER_PATH = ROOT / ".solocode" / "route-decisions.jsonl"
 
 #: Bumped whenever _CLASSIFIERS or _ROUTES changes, so a ledger row can be traced.
-RULES_VERSION = "v3"
+RULES_VERSION = "v4"
 
 #: The only worker ids a brain may choose. An id outside this set is an error.
 DECLARED_WORKERS = frozenset(
@@ -132,7 +132,7 @@ _ROUTES: dict[str, tuple[str, str, str | None]] = {
     "question": ("rules", "none", None),
     "simple_edit": ("rules", "cli:opencode", "default-executor"),
     "complex": ("rules", "cli:opencode", "default-executor"),
-    "review": ("rules", "subagent:code-reviewer", "independent-review"),
+    "review": ("rules", "cli:antigravity", None),
     "survey": ("rules", "cli:antigravity", None),
     "destructive": ("rules", "none", None),
 }
@@ -478,6 +478,8 @@ def worker_health(root: Path = ROOT, min_runs: int = 3) -> dict[str, dict]:
                     continue
                 if not isinstance(row, dict):
                     continue
+                if row.get("phase") == "start":
+                    continue
                 stats[worker_id]["runs"] += 1
                 is_err = bool(row.get("error")) or str(
                     row.get("status", "")
@@ -562,7 +564,9 @@ def route(
         model = None
 
     reason = _reason(task, task_type, match)
-    harness_profile = resolve_harness_profile(worker, model)
+    harness_profile = (
+        "strict" if task_type == "review" else resolve_harness_profile(worker, model)
+    )
     health_override = False
 
     if (

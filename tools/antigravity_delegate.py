@@ -50,10 +50,58 @@ try:
 except ImportError:  # pragma: no cover - script-dir import path
     import restore
 
-# Operator directive 2026-11-25: Hydrogen only, medium by default and high when
-# the answer must be trusted. The 3.8-flash ids are retired and are not a
-# fallback: a missing Hydrogen entitlement fails loudly instead.
-DEFAULT_MODEL = "gemini-4-hydrogen-medium"
+_FALLBACK_MODEL = "gemini-4-hydrogen-medium"
+_GEMINI_ROLES_PATH = ROOT / "tools" / "config" / "gemini-roles.json"
+
+
+def _load_gemini_roles() -> dict[str, Any]:
+    """Load tools/config/gemini-roles.json, or {} if missing/corrupt."""
+    try:
+        if _GEMINI_ROLES_PATH.is_file():
+            data = json.loads(_GEMINI_ROLES_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        pass
+    try:
+        try:
+            from tools import _common
+        except ImportError:  # pragma: no cover - script-dir import path
+            import _common
+
+        raw = _common.read_package_config("gemini-roles.json")
+        if raw:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return data
+    except (OSError, ValueError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def resolve_default_model(role: str | None = None) -> str:
+    """Resolve Gemini model: .env SOLOCODE_MODEL_ANTIGRAVITY -> gemini-roles.json -> fallback."""
+    try:
+        from tools import env_file
+
+        override = env_file.model_override("antigravity")
+        if isinstance(override, str) and override.strip():
+            return override.strip()
+    except Exception as exc:  # noqa: BLE001 - fall back to config
+        print(f"[antigravity] env_file override skipped: {exc}", file=sys.stderr)
+
+    roles_cfg = _load_gemini_roles()
+    if role:
+        role_model = (roles_cfg.get("roles") or {}).get(role)
+        if isinstance(role_model, str) and role_model.strip():
+            return role_model.strip()
+    default_id = roles_cfg.get("default")
+    if isinstance(default_id, str) and default_id.strip():
+        return default_id.strip()
+    return _FALLBACK_MODEL
+
+
+DEFAULT_MODEL = resolve_default_model()
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 DEFAULT_TIMEOUT_SECONDS = 600
 DIRECTORY_LOCK_ENGINE = "gemini"
@@ -421,6 +469,8 @@ def run_agy_cli(
         command.append("--continue")
     if skip_permissions:
         command.append("--dangerously-skip-permissions")
+    _allowed, next_depth, _ = _core.check_delegate_depth(os.environ)
+    child_env = _core.child_delegate_env(next_depth)
     try:
         process = subprocess.Popen(  # noqa: S603 -- binary is discovered or explicitly supplied by the caller
             command,
@@ -430,6 +480,7 @@ def run_agy_cli(
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=child_env,
             creationflags=_CREATE_NO_WINDOW,
         )
     except OSError as exc:  # no pid exists yet, so there is no session to record
@@ -579,7 +630,9 @@ def main(argv: list[str] | None = None) -> int:
         help="Prepend a fresh context handoff from PATH (default: the checkpoint)",
     )
     parser.add_argument(
-        "--model", default=DEFAULT_MODEL, help=f"Model ID (default: {DEFAULT_MODEL})"
+        "--model",
+        default=None,
+        help=f"Model ID (default: {DEFAULT_MODEL})",
     )
     parser.add_argument(
         "--target-dir",
@@ -680,10 +733,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Resume agy's most recent conversation instead of starting fresh",
     )
     args = parser.parse_args(argv)
+    if not args.model:
+        args.model = resolve_default_model()
 
     if _core.brief_too_long(
         args.prompt, max_prompt_chars=MAX_PROMPT_CHARS, emit=_stderr
     ):
+        return 2
+
+    allowed_depth, _next_depth, depth_reason = _core.check_delegate_depth()
+    if not allowed_depth:
+        _stderr(depth_reason)
         return 2
 
     if args.allow_dir and not args.auto_approve:

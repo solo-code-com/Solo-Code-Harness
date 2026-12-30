@@ -1,11 +1,11 @@
 ---
-description: CLI Worker Delegation — Antigravity orchestrator dispatches tasks to OpenCode, DeepSeek V4.1 Flash, and Codex
+description: CLI Worker Delegation — primary Antigravity session dispatches tasks to OpenCode/Kilo (DeepSeek V4.1 Flash) or Antigravity CLI
 mode: orchestrator
 ---
 
 # CLI Worker Delegation Orchestrator
 
-Antigravity acts as the central coordinator: planning, formulating self-contained briefs, fencing worker execution scopes, and rigorously verifying the resulting diffs and quality gates.
+When the user opens a primary session in Antigravity, it coordinates planning, self-contained briefs, directory locks, and verification gates. When running as a headless worker via `tools/antigravity_delegate.py`, do not recursively delegate back (`SOLOCODE_DELEGATE_DEPTH` enforces the depth cap).
 
 ## Phase 1: Task Decomposition & Briefing
 **Orchestrator**: Antigravity
@@ -16,17 +16,20 @@ Antigravity acts as the central coordinator: planning, formulating self-containe
 
 ## Phase 2: Worker Dispatch
 **Workers**:
-- **DeepSeek V4.1 Flash (Command Code / OpenCode Engine)** for narrow coding, mechanical edits, or test writing:
+- **DeepSeek V4.1 Flash (OpenCode / Kilo / Model API)** for coding, mechanical edits, or test writing:
   ```bash
-  # Targeted one-shot generation
-  python tools/model_api.py "<brief>" --model commandcode/deepseek/deepseek-v4.1-flash
+  # Headless OpenCode execution
+  python tools/opencode_delegate.py "<brief>" --model opencode-go/deepseek-v4.1-flash
 
-  # Headless execution
-  python tools/opencode_delegate.py "<brief>" --model commandcode/deepseek/deepseek-v4.1-flash
+  # Kilo fallback
+  python tools/kilo_cli_delegate.py "<brief>" --model opencode-go/deepseek-v4.1-flash
+
+  # Targeted one-shot generation
+  python tools/model_api.py "<brief>" --model opencode-go/deepseek-v4.1-flash
   ```
-- **Codex (GPT-6.2 Sol)** for independent logic review, security auditing, and design critique:
+- **Antigravity CLI (`agy.exe`)** for surveys and independent reviews (model resolved from `tools/config/gemini-roles.json` / `SOLOCODE_MODEL_ANTIGRAVITY`):
   ```bash
-  python tools/the Codex delegate (removed 2026-11-23) "<review brief>" --model gpt-6.2-sol --effort medium
+  python tools/antigravity_delegate.py "<review brief>"
   ```
 
 ## Phase 3: Verification & Quality Gates

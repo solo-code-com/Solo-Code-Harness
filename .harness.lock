@@ -11,9 +11,9 @@
 [harness]
 version = "5.1.1"
 source = "solo-code-io/solo-code-cli"
-generated_at = "2026-12-30T11:44:18Z"
+generated_at = "2026-12-30T16:21:51Z"
 mode = "root"
-content_fingerprint = "sha256:5e89a73b3ae7db683921e402bdcf3dd4aad35872bff2fe233efc720d7b391b76"
+content_fingerprint = "sha256:0bf32f1df9707db1db654900f8dbb0a48deafa2bef1fbb1b2f2b0204b9d2283a"
 # sha256 over the sorted (path, content) pairs of [shared_files]; BOM stripped, CRLF->LF.
 
 # --- ENGINE STATUS (v5.1.1) ---
@@ -101,6 +101,7 @@ paths = [
     "tools/compaction.py",
     "tools/config/coverage-budget.json",
     "tools/config/dispatch.json",
+    "tools/config/gemini-roles.json",
     "tools/config/historical-docs.txt",
     "tools/config/lint-budget.json",
     "tools/config/model-pricing.json",

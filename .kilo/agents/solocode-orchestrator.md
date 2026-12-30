@@ -62,7 +62,7 @@ pick the cheapest worker that can finish it, then verify the result.
 | **A brief-shaped change, one file or one precise edit** — fastest path, and the worker can run the tests itself | **DeepSeek V4.1 Flash over the provider's own API** (no CLI in the middle) | `python tools/model_api.py --prompt-file <brief> --tools read,command --allow-program python3,ruff --sandbox wsl --transcript <file>` — measured: a trivial prompt 2.3s, a one-file change 22s, a two-command self-verification 10.9s inside the WSL fence; **the orchestrator applies and verifies the result**, and `--sandbox wsl` runs each command in namespaces where only the workspace is writable. Limits: keep the prompt under ~35K tokens (a 38K prompt drew HTTP 503 from the provider's gateway), and the returned diff may need a manual apply. |
 | DeepSeek-native heavier runs | **dsh** | `python tools/dsh_delegate.py "<brief>"` (needs its environment set up) |
 | **Fast / light work** — lookups, one-liners, "just check this": hand it to the OpenCode CLI | **DeepSeek V4.1 Flash via OpenCode CLI** | `python tools/opencode_delegate.py "<task>" --model opencode-go/deepseek-v4.1-flash` |
-| **Independent review at the end of a batch** - one pass over the diff | **Gemini, in a manual review round** (free); escalate only when the diff touches auth, secrets, or its verdict contradicts a measured number | `python tools/review_pack.py --out <dir> --single-shot` writes the reviewer prompt; paste it into Gemini by hand and seal the answer with `python tools/review_receipt.py record` |
+| **Independent review at the end of a batch** - one pass over the diff | **Gemini via Antigravity CLI (`tools/antigravity_delegate.py`)**; escalate to strong tier when the diff touches auth, secrets, or contradicts a measured number | `python tools/antigravity_delegate.py "<brief>"` (model resolved from `tools/config/gemini-roles.json` / `SOLOCODE_MODEL_ANTIGRAVITY`), or manual fallback `python tools/review_pack.py --out <dir> --single-shot` + `python tools/review_receipt.py record` |
 | Architecture, product, security decision | **Here** | Judgment is not delegable |
 
 The loop: **the orchestrator** receives and splits → **a manual review round or a
@@ -75,12 +75,7 @@ keep it, the orchestrator does not), so a write attempt fails at the runtime ins
 at the honour system. DeepSeek takes the quick/light work over the OpenCode CLI,
 because it is the cheapest live lane.
 
-**Independent review is a manual round.** `python tools/review_pack.py --out <dir>
---single-shot` writes the reviewer prompt; paste it into Gemini by hand and seal the
-answer with `python tools/review_receipt.py record`. No CLI wrapper drives Gemini any
-more: `tools/antigravity_delegate.py` was removed on 2026-12-03. The automated second
-lane is `python tools/free_delegate.py` for Claude and ChatGPT, and it refuses a
-`tier=client` project unless `--allow-client-data` is passed.
+**Independent review routes through Antigravity CLI by default.** `python tools/antigravity_delegate.py "<brief>"` resolves its Gemini model from `SOLOCODE_MODEL_ANTIGRAVITY` or `tools/config/gemini-roles.json` (with escalation for high-risk diffs). `python tools/review_pack.py --out <dir> --single-shot` + `python tools/review_receipt.py record` remains available as the manual fallback. The automated second lane is `python tools/free_delegate.py` for Claude and ChatGPT, and it refuses a `tier=client` project unless `--allow-client-data` is passed.
 
 The OpenCode wrapper also reaches the DeepSeek **strong** tier with
 `--model opencode-go/deepseek-v4-pro`. Pick the tier by the work: `deepseek-v4.1-flash`

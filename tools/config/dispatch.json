@@ -32,7 +32,7 @@
       "models": {
         "code": "gemini-4-hydrogen-medium",
         "fast": "gemini-4-hydrogen-medium",
-        "review": "gemini-4-hydrogen-high",
+        "review": "gemini-4-hydrogen-medium",
         "discuss": "gemini-4-hydrogen-high"
       },
       "command": "python tools/antigravity_delegate.py \"{task}\" --allow-tools --model {model}{effort}",

@@ -55,6 +55,13 @@ from test_opencode_delegate_testkit import (  # noqa: E402
 from tools import opencode_delegate, shared_state  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _reset_delegate_depth(monkeypatch):
+    """Isolate tests from inherited SOLOCODE_DELEGATE_DEPTH in worker shells."""
+    monkeypatch.delenv("SOLOCODE_DELEGATE_DEPTH", raising=False)
+    monkeypatch.delenv("SOLOCODE_MAX_DELEGATE_DEPTH", raising=False)
+
+
 @pytest.mark.parametrize(
     ("filename", "platform", "wrapped", "expected"),
     [
@@ -1720,3 +1727,115 @@ def test_post_run_omits_changed_paths_when_the_after_snapshot_is_unavailable(
     assert opencode_delegate.main(_scope_argv(ws)) == 0
     assert len(calls) == 1
     assert "--changed" not in calls[0]
+
+
+def test_opencode_cross_engine_dir_lock_and_recursion_guard(
+    monkeypatch, tmp_path, capsys
+):
+    import types
+
+    from tools import shared_state
+
+    ws = tmp_path / "repo"
+    sub = ws / "src" / "app"
+    sub.mkdir(parents=True)
+    monkeypatch.setattr(opencode_delegate, "ROOT", ws)
+    _reach_the_wrapper(monkeypatch, tmp_path)
+
+    db_path = tmp_path / "lock.db"
+    fake_ss = types.SimpleNamespace(
+        SharedState=lambda: shared_state.SharedState(db_path)
+    )
+    monkeypatch.setattr(
+        opencode_delegate,
+        "_load_sibling",
+        lambda name: fake_ss
+        if name == "shared_state"
+        else __import__(f"tools.{name}", fromlist=[name]),
+    )
+    monkeypatch.setattr(
+        opencode_delegate, "run_opencode_cli", lambda **_kw: _ok_result()
+    )
+
+    # 1. Gemini holds dir lock on src/app -> opencode refuses with exit 3 & releases admission
+    with shared_state.SharedState(db_path) as st:
+        assert st.acquire_directory_lock(
+            "src/app", engine="gemini", model="m", session_id="g1", reason="r"
+        )
+    rc_locked = opencode_delegate.main(
+        ["fix", "--directory", str(sub), "--enforce-scope"]
+    )
+    assert rc_locked == 3
+    assert "write scope is already locked: src/app" in capsys.readouterr().err
+
+    with shared_state.SharedState(db_path) as st:
+        st.release_directory_lock("src/app", engine="gemini", session_id="g1")
+        row = st._conn.execute(
+            "SELECT COUNT(*) FROM admission_leases WHERE lane = 'opencode'"
+        ).fetchone()
+        assert row[0] == 0
+
+    # 2. Normal run acquires and releases dir lock cleanly in finally
+    assert (
+        opencode_delegate.main(["fix", "--directory", str(sub), "--enforce-scope"]) == 0
+    )
+    with shared_state.SharedState(db_path) as st:
+        assert st.get_active_locks() == []
+
+    # 3. Recursion guard blocks depth >= max with exit 2 (before worktree.create)
+    worktree_calls: list[str] = []
+    monkeypatch.setattr(
+        "tools.worktree.create",
+        lambda *_a, **_kw: worktree_calls.append("called"),
+    )
+    monkeypatch.setenv("SOLOCODE_DELEGATE_DEPTH", "1")
+    assert opencode_delegate.main(["fix", "--directory", str(sub), "--worktree"]) == 2
+    assert "recursion-guard" in capsys.readouterr().err
+    assert worktree_calls == []
+
+
+def test_main_releases_admission_lease_even_when_dir_lock_release_raises(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("SOLOCODE_DELEGATE_DEPTH", "0")
+    monkeypatch.setattr(opencode_delegate, "ROOT", tmp_path)
+    sub = tmp_path / "src" / "app"
+    sub.mkdir(parents=True)
+    db_path = tmp_path / ".solocode" / "shared-state.db"
+
+    class _FakeSSModule:
+        SharedState = staticmethod(lambda: shared_state.SharedState(db_path))
+
+    monkeypatch.setattr(opencode_delegate, "find_opencode_binary", lambda: "opencode")
+    monkeypatch.setattr(
+        opencode_delegate,
+        "_load_sibling",
+        lambda name: _FakeSSModule
+        if name == "shared_state"
+        else __import__(f"tools.{name}", fromlist=[name]),
+    )
+    monkeypatch.setattr(
+        opencode_delegate, "run_opencode_cli", lambda **_kw: _ok_result()
+    )
+
+    released_leases: list[str] = []
+    orig_release_lease = opencode_delegate._release_admission_lease
+
+    def _track_release(lease_id):
+        released_leases.append(lease_id)
+        return orig_release_lease(lease_id)
+
+    monkeypatch.setattr(opencode_delegate, "_release_admission_lease", _track_release)
+    monkeypatch.setattr(
+        opencode_delegate._core,
+        "release_directory_lock",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("sqlite locked")),
+    )
+
+    rc = opencode_delegate.main(["fix", "--directory", str(sub), "--enforce-scope"])
+    assert rc == 0
+    assert len(released_leases) == 1
+    assert (
+        "[dir-lock] release failed for src/app: sqlite locked"
+        in capsys.readouterr().err
+    )

@@ -138,13 +138,9 @@ Gemini through `agy`** alongside the OpenCode and Kilo CLI lanes. Four more fact
   `--target-dir` to the parent only works when that parent is small, because the wrapper
   snapshots the whole target.
 - A write into a control path (`tools/`, `.kilo/hooks/`, `.github/scripts/`, `AGENTS.md`)
-  is refused with exit 3 unless `--allow-control-paths` is passed. Pass it only when the
-  task is maintaining this harness.
-- Tier: `gemini-4-hydrogen-medium` is the floor; `-high` for review and any merge-gating
-  verdict. `-low` is for read-only lookups only, never for edits or behind
-  `--auto-approve`. If Hydrogen is unavailable the run fails rather than downgrading to a
-  retired id. A timeout is a budget failure, not a quality one: 600 s generation-only,
-  900 s with commands.
+  is refused with exit 3. `--allow-control-paths` is permitted in read-only mode only and
+  is rejected when combined with `--auto-approve`.
+- Tier: configured in `tools/config/gemini-roles.json` (overridable via `SOLOCODE_MODEL_ANTIGRAVITY`; ready to migrate `hydrogen` -> `helium` once `antigravity_probe.py --json` confirms availability). If the configured model is unavailable the run fails rather than downgrading to a retired id. A timeout is a budget failure, not a quality one: 600 s generation-only, 900 s with commands.
 
 GUI handoff for rendered UI: plan to `.gemini/antigravity/handoff/inbox/<slug>-plan.md`.
 Full guides: `.gemini/antigravity/orchestrators/cli-worker-delegation.md` and

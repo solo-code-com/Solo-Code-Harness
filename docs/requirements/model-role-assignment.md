@@ -16,7 +16,7 @@ runtime, silently.
 | Model | Lane | Wrapper | Vendor |
 |---|---|---|---|
 | DeepSeek | OpenCode CLI | `tools/opencode_delegate.py` | `opencode-go` |
-| Gemini | Antigravity CLI — retired 2026-12-03 | `tools/review_pack.py --single-shot` writes the review prompt; no CLI wrapper | Google Antigravity (an IDE; GUI handoff only) |
+| Gemini | Antigravity CLI (`agy.exe`) & GUI Handoff | `tools/antigravity_delegate.py` (CLI; default from `tools/config/gemini-roles.json`) + `.gemini/antigravity/handoff/` (GUI) | Google Antigravity |
 | ChatGPT | Codex CLI | `tools/free_delegate.py --platform chatgpt` | FreeModel |
 | Claude | Claude Code CLI | `tools/free_delegate.py --platform claude` | FreeModel |
 
@@ -202,3 +202,10 @@ falsifiable by a command, and a claim without one is not evidence.
 R3 is closed (measured 2026-11-30: a role moved to another legal DeepSeek id
 needs no test edit). R4 and R9 remain open. Do not report this requirement as met
 while either is.
+
+## Recorded Decision (2026-12-30): `review` -> `cli:antigravity` & `gemini-roles.json` (R2, R3, R6)
+
+- `tools/router.py` (`RULES_VERSION = "v4"`) routes `review` to `cli:antigravity` (with `harness_profile = "strict"`, while `survey` stays `"lean"`). `subagent:code-reviewer` remains in `DECLARED_WORKERS` for explicit `force_worker`.
+- Gemini lane defaults live in `tools/config/gemini-roles.json` (`review`/`survey` = `gemini-4-hydrogen-medium`, `escalation.review` = `gemini-4-hydrogen-high`), keeping `tools/config/model-roles.json` DeepSeek-only (R2).
+- `tools/antigravity_delegate.py` resolves `--model` -> `.env` `SOLOCODE_MODEL_ANTIGRAVITY` -> `gemini-roles.json` -> fallback, and `tools/antigravity_probe.py` reads `expected_models` from `gemini-roles.json`.
+- **Migration condition to `gemini-4-helium-medium`:** Only update `gemini-roles.json`, `dispatch.json`, and `model-pricing.json` after `python tools/antigravity_probe.py --json` (`agy.exe models`) confirms the account serves `gemini-4-helium-medium`.

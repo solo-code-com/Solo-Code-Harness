@@ -25,6 +25,7 @@ if str(ROOT) not in sys.path:
 
 from tools.antigravity_delegate import (  # noqa: E402
     DEFAULT_MODEL,
+    _load_gemini_roles,
     build_prompt,
     find_agy_binary,
 )
@@ -33,15 +34,16 @@ _CREATE_NO_WINDOW = (
     getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 )
 
-EXPECTED_MODELS = (
-    # Measured 2026-11-25: agy also serves a second family with four tiers,
-    # including xhigh. Kept here so a catalogue change is reported by this probe
-    # instead of surfacing as a failing run.
-    "gemini-4-hydrogen-low",
-    "gemini-4-hydrogen-medium",
-    "gemini-4-hydrogen-high",
-    "gemini-4-hydrogen-xhigh",
-)
+
+def _expected_models() -> tuple[str, ...]:
+    cfg = _load_gemini_roles()
+    items = cfg.get("expected_models")
+    if isinstance(items, list) and all(isinstance(x, str) and x.strip() for x in items):
+        return tuple(x.strip() for x in items)
+    return (DEFAULT_MODEL,)
+
+
+EXPECTED_MODELS = _expected_models()
 
 
 def parse_models_output(output: str) -> list[str]:

@@ -39,6 +39,8 @@ from tools import (  # noqa: E402
 @pytest.fixture(autouse=True)
 def _registry_into_tmp(tmp_path, monkeypatch):
     """No unit test may write session records into the repo's .solocode/."""
+    monkeypatch.delenv("SOLOCODE_DELEGATE_DEPTH", raising=False)
+    monkeypatch.delenv("SOLOCODE_MAX_DELEGATE_DEPTH", raising=False)
     monkeypatch.setattr(session_registry, "SESSION_DIR", tmp_path)
     monkeypatch.setattr(
         antigravity_delegate, "USAGE_LOG", tmp_path / "antigravity-usage.jsonl"
@@ -1806,3 +1808,76 @@ def test_post_run_omits_changed_paths_when_scope_info_is_unavailable(
     assert antigravity_delegate.main(["task", "--target-dir", str(ws)]) == 0
     assert len(calls) == 1
     assert "--changed" not in calls[0]
+
+
+def test_resolve_default_model_prefers_env_override_then_gemini_roles(
+    monkeypatch, tmp_path
+):
+    import json
+
+    roles_file = tmp_path / "gemini-roles.json"
+    roles_file.write_text(
+        json.dumps(
+            {
+                "default": "gemini-4-helium-medium",
+                "roles": {"review": "gemini-4-helium-high"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(antigravity_delegate, "_GEMINI_ROLES_PATH", roles_file)
+    monkeypatch.setattr(antigravity_delegate, "ROOT", tmp_path)
+
+    # Without .env override -> reads gemini-roles.json
+    assert antigravity_delegate.resolve_default_model() == "gemini-4-helium-medium"
+    assert (
+        antigravity_delegate.resolve_default_model("review") == "gemini-4-helium-high"
+    )
+
+    # With SOLOCODE_MODEL_ANTIGRAVITY env var -> env_file.model_override wins
+    monkeypatch.setenv("SOLOCODE_MODEL_ANTIGRAVITY", "gemini-4-custom-model")
+    assert antigravity_delegate.resolve_default_model() == "gemini-4-custom-model"
+
+
+def test_load_gemini_roles_falls_back_to_package_config_and_fallback_model(
+    monkeypatch, tmp_path
+):
+    import json
+
+    from tools import _common
+
+    monkeypatch.delenv("SOLOCODE_MODEL_ANTIGRAVITY", raising=False)
+    monkeypatch.setattr(
+        antigravity_delegate, "_GEMINI_ROLES_PATH", tmp_path / "missing.json"
+    )
+    monkeypatch.setattr(
+        _common,
+        "read_package_config",
+        lambda name: json.dumps({"default": "gemini-4-pkg-medium"})
+        if name == "gemini-roles.json"
+        else None,
+    )
+    assert antigravity_delegate.resolve_default_model() == "gemini-4-pkg-medium"
+
+    # Corrupt JSON or None from package config falls back cleanly to _FALLBACK_MODEL
+    monkeypatch.setattr(_common, "read_package_config", lambda _name: "{bad-json")
+    assert (
+        antigravity_delegate.resolve_default_model()
+        == antigravity_delegate._FALLBACK_MODEL
+    )
+    monkeypatch.setattr(_common, "read_package_config", lambda _name: None)
+    assert (
+        antigravity_delegate.resolve_default_model()
+        == antigravity_delegate._FALLBACK_MODEL
+    )
+
+
+def test_antigravity_recursion_guard_blocks_nested_calls(monkeypatch, tmp_path, capsys):
+    ws, _ = _wire_main(monkeypatch, tmp_path)
+    monkeypatch.setenv("SOLOCODE_DELEGATE_DEPTH", "1")
+    assert antigravity_delegate.main(["task", "--target-dir", str(ws)]) == 2
+    assert "recursion-guard" in capsys.readouterr().err
+
+    monkeypatch.setenv("SOLOCODE_DELEGATE_DEPTH", "invalid")
+    assert antigravity_delegate.main(["task", "--target-dir", str(ws)]) == 2
+    assert "recursion-guard" in capsys.readouterr().err

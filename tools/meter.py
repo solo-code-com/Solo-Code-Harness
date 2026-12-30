@@ -107,6 +107,53 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, int | float) and not isinstance(value, bool)
 
 
+def _resolve_rates(
+    entry: dict[str, Any], row: dict[str, Any]
+) -> tuple[float, float, float] | None:
+    """Resolve (input, cached_input, output) rates, supporting flat or promo/standard entries."""
+    input_rate = entry.get("input")
+    cached_rate = entry.get("cached_input")
+    output_rate = entry.get("output")
+    if all(_is_number(rate) for rate in (input_rate, cached_rate, output_rate)):
+        return float(input_rate), float(cached_rate), float(output_rate)
+
+    promo = entry.get("promo")
+    standard = entry.get("standard")
+    if not isinstance(promo, dict) and not isinstance(standard, dict):
+        return None
+
+    ts = _parse_ts(row.get("timestamp") or row.get("ts") or row.get("at"))
+    row_date = (ts or datetime.now(timezone.utc)).date()
+
+    use_standard = False
+    if isinstance(standard, dict):
+        eff_raw = standard.get("effective_from")
+        if isinstance(eff_raw, str):
+            try:
+                if row_date >= datetime.fromisoformat(eff_raw).date():
+                    use_standard = True
+            except ValueError:
+                pass
+    if not use_standard and isinstance(entry.get("promo_until"), str):
+        try:
+            if row_date > datetime.fromisoformat(entry["promo_until"]).date():
+                use_standard = True
+        except ValueError:
+            pass
+
+    tier = standard if (use_standard and isinstance(standard, dict)) else promo
+    if not isinstance(tier, dict):
+        return None
+    t_in = (
+        tier.get("input") if _is_number(tier.get("input")) else tier.get("cloud_input")
+    )
+    t_cached = tier.get("cached_input")
+    t_out = tier.get("output")
+    if not all(_is_number(rate) for rate in (t_in, t_cached, t_out)):
+        return None
+    return float(t_in), float(t_cached), float(t_out)
+
+
 def _row_cost(
     row: dict[str, Any],
     input_tokens: int,
@@ -127,11 +174,10 @@ def _row_cost(
     entry = pricing.get(model.rsplit("/", 1)[-1])
     if not isinstance(entry, dict):
         return None
-    input_rate = entry.get("input")
-    cached_rate = entry.get("cached_input")
-    output_rate = entry.get("output")
-    if not all(_is_number(rate) for rate in (input_rate, cached_rate, output_rate)):
+    rates = _resolve_rates(entry, row)
+    if rates is None:
         return None
+    input_rate, cached_rate, output_rate = rates
 
     # Input and cached are disjoint counters, so each is billed at its own rate.
     return (

@@ -17,7 +17,7 @@ import importlib
 import json
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -536,6 +536,56 @@ def prepend_handoff(brief: str, handoff: str | None, *, load_prefix, emit) -> st
         return prefix + brief
     emit("[handoff] no fresh checkpoint; using the prompt as given")
     return brief
+
+
+DELEGATE_DEPTH_ENV = "SOLOCODE_DELEGATE_DEPTH"
+MAX_DELEGATE_DEPTH_ENV = "SOLOCODE_MAX_DELEGATE_DEPTH"
+DEFAULT_MAX_DELEGATE_DEPTH = 1
+
+
+def check_delegate_depth(
+    environ: Mapping[str, str] | None = None,
+) -> tuple[bool, int, str]:
+    """Enforce SOLOCODE_DELEGATE_DEPTH < SOLOCODE_MAX_DELEGATE_DEPTH (fail-closed)."""
+    import os
+
+    env = os.environ if environ is None else environ
+    raw_cur = env.get(DELEGATE_DEPTH_ENV, "").strip()
+    raw_max = env.get(MAX_DELEGATE_DEPTH_ENV, "").strip()
+    try:
+        current = int(raw_cur) if raw_cur else 0
+        max_depth = int(raw_max) if raw_max else DEFAULT_MAX_DELEGATE_DEPTH
+    except ValueError:
+        return (
+            False,
+            0,
+            f"[recursion-guard] refused: invalid {DELEGATE_DEPTH_ENV}={raw_cur!r} "
+            f"or {MAX_DELEGATE_DEPTH_ENV}={raw_max!r}",
+        )
+    if current < 0 or max_depth < 0:
+        return (
+            False,
+            0,
+            f"[recursion-guard] refused: negative depth {current} or max {max_depth}",
+        )
+    if current >= max_depth:
+        return (
+            False,
+            current,
+            f"[recursion-guard] refused: {DELEGATE_DEPTH_ENV}={current} >= max={max_depth}",
+        )
+    return True, current + 1, ""
+
+
+def child_delegate_env(
+    next_depth: int, base_env: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """Return a copy of base_env with SOLOCODE_DELEGATE_DEPTH set to next_depth."""
+    import os
+
+    env = dict(os.environ if base_env is None else base_env)
+    env[DELEGATE_DEPTH_ENV] = str(next_depth)
+    return env
 
 
 def inject_preflight_brief(

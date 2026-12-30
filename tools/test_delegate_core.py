@@ -1503,3 +1503,25 @@ def test_inject_preflight_brief_and_fenced_lock_guarded(tmp_path):
         )
         is False
     )
+
+
+def test_check_delegate_depth_fail_closed_and_child_env():
+    # Unset -> depth 0 allowed, child gets "1"
+    ok, next_d, reason = core.check_delegate_depth({})
+    assert ok is True and next_d == 1 and reason == ""
+    assert core.child_delegate_env(next_d, {})[core.DELEGATE_DEPTH_ENV] == "1"
+
+    # Depth 1 with default max 1 -> refused
+    ok2, cur2, reason2 = core.check_delegate_depth({core.DELEGATE_DEPTH_ENV: "1"})
+    assert ok2 is False and cur2 == 1 and "refused" in reason2
+
+    # Invalid or negative values -> fail-closed
+    for bad in ("abc", "-1"):
+        ok_bad, _c, r_bad = core.check_delegate_depth({core.DELEGATE_DEPTH_ENV: bad})
+        assert ok_bad is False and "refused" in r_bad
+
+    # Max depth 2 with depth 1 -> allowed, child gets "2"
+    ok3, next3, _r3 = core.check_delegate_depth(
+        {core.DELEGATE_DEPTH_ENV: "1", core.MAX_DELEGATE_DEPTH_ENV: "2"}
+    )
+    assert ok3 is True and next3 == 2

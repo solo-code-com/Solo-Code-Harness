@@ -126,7 +126,7 @@ def test_the_shipped_dataset_loads_and_runs(capsys):
 
     out = capsys.readouterr().out
     assert code == 0
-    assert "router evidence: rules:v3" in out
+    assert "router evidence: rules:v4" in out
     assert "accuracy" in out.splitlines()[-1]
 
 
@@ -139,5 +139,5 @@ def test_every_row_expects_a_declared_worker():
         if row["expected_worker"] == "cli:antigravity"
     }
 
-    assert antigravity_types <= {"survey"}
+    assert antigravity_types <= {"survey", "review"}
     assert {row["expected_worker"] for row in rows} <= run_routing_eval.DECLARED_WORKERS

@@ -172,28 +172,22 @@ Persistent memory at `.gemini/antigravity/knowledge/`. The AI reads Knowledge It
 
 ## Delegating from Antigravity
 
-solocode-orchestrator, running in OpenCode, is the orchestrator of this harness. Antigravity is one of
-its workers, not a peer orchestrator. When a task handed to Antigravity is itself too
-broad for one pass, split it and hand the parts to the headless lanes below:
+When the user opens a primary session in Antigravity, it may delegate sub-tasks to the headless lanes below; when invoked as a headless worker via `tools/antigravity_delegate.py`, do not recursively delegate back (`SOLOCODE_DELEGATE_DEPTH` enforces a hard cap):
 
 - **OpenCode CLI / DeepSeek V4.1 Flash** (primary implementer):
-  - Free tier: `python tools/opencode_delegate.py '<task brief>' --model opencode/deepseek-v4.1-flash-free`
-  - Command Code API: `python tools/opencode_delegate.py '<task brief>' --model commandcode/deepseek/deepseek-v4.1-flash-fast`
-  - Direct API / one-shot: `python tools/model_api.py '<task brief>' --model commandcode/deepseek/deepseek-v4.1-flash`
+  - OpenCode: `python tools/opencode_delegate.py '<task brief>' --model opencode-go/deepseek-v4.1-flash`
+  - Direct API / one-shot: `python tools/model_api.py '<task brief>' --model opencode-go/deepseek-v4.1-flash`
 - **Kilo CLI** (implementer when the OpenCode lane hangs or errors):
-  - `python tools/kilo_cli_delegate.py '<task brief>' --model opencode-go/deepseek/deepseek-v4.1-flash`, after `python tools/kilo_server_manager.py ensure`
+  - `python tools/kilo_cli_delegate.py '<task brief>' --model opencode-go/deepseek-v4.1-flash`, after `python tools/kilo_server_manager.py ensure`
 - **Verification Rule**: Never trust a worker's self-assessment. Inspect `git diff`, re-run checks, and run quality gates (`garden.py`, `check_stdlib_only.py`, `security_scan.py`).
 
 ---
 
-## GUI Handoff Channel
+## CLI & GUI Handoff Channels
 
-The Antigravity CLI route was retired on 2026-12-03; `tools/antigravity_delegate.py` was removed,
-so no command line drives Antigravity any more. The GUI handoff channel under
-`.gemini/antigravity/handoff/` remains: it is how a GUI-only task reaches a human
-relay. Check `.gemini/antigravity/handoff/inbox/` for `*-plan.md` files with
-`status: pending` in the frontmatter — these are tasks the orchestrator delegated to
-you. Full protocol: `.gemini/antigravity/handoff/README.md`.
+Antigravity supports two channels:
+1. **Headless CLI (`agy.exe` via `tools/antigravity_delegate.py`):** Used for automated surveys and independent reviews (model resolved via `SOLOCODE_MODEL_ANTIGRAVITY` or `tools/config/gemini-roles.json`).
+2. **GUI Handoff Channel (`.gemini/antigravity/handoff/`):** Used for interactive UI/browser tasks requiring visual verification. Check `.gemini/antigravity/handoff/inbox/` for `*-plan.md` files with `status: pending` in the frontmatter. Full protocol: `.gemini/antigravity/handoff/README.md`.
 
 ### Authentication and quota
 
@@ -210,8 +204,8 @@ When given a plan file to execute:
 1. Read the full plan file (`Task`, `Context`, `Expected report format` sections).
 2. Do the work.
 3. Write your report to `.gemini/antigravity/handoff/outbox/<same-slug>-report.md`
-   with a frontmatter header (`slug`, `completed`, `from: gemini`) — Claude
-   Code auto-detects new files here at its next session start.
+   with a frontmatter header (`slug`, `completed`, `from: gemini`) for the
+   orchestrator / OpenCode session to pick up.
 4. Do NOT delete or edit the plan file in `inbox/` — including its
    `status:` field. Leave it exactly as written. The report file appearing
    in `outbox/` is the completion signal; a second status flag can only
@@ -302,6 +296,7 @@ Available for domain-specific work. See `.gemini/antigravity/agents/`:
 | `code-reviewer` | Multi-axis code review (quality, security, performance) |
 | `code-simplifier` | Simplify code for clarity without changing behavior |
 | `code-skeptic` | Adversarial review — stress-test assumptions |
+| `data` | Data pipelines, SQL/ETL, schema design, and analytics |
 | `database-reviewer` | DB query/schema/migration review |
 | `solocode-orchestrator` | Multi-worker orchestrator — routes work to the cheapest capable worker, verifies every result |
 | `planner` | Implementation planning for complex features |
@@ -316,9 +311,9 @@ Available for domain-specific work. See `.gemini/antigravity/agents/`:
 
 ---
 
-## Model Guidance — Gemini 4 Hydrogen (Antigravity IDE)
+## Model Guidance — Gemini / Antigravity IDE
 
-When operating with the **Gemini 4 Hydrogen** model in Antigravity:
+Gemini role defaults live in `tools/config/gemini-roles.json` and can be overridden via `SOLOCODE_MODEL_ANTIGRAVITY` (ready to migrate from `hydrogen` to `helium` via config once `antigravity_probe.py --json` confirms availability):
 
 ### 1. Strengths to Prioritize
 - **Repo-Wide Breadth & High Concurrency:** Leverage the 1M-token context window for repository-wide surveys, multi-file analysis (>5 files), architecture audits, and diff reviews.

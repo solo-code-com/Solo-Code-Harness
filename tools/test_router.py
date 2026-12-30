@@ -1380,7 +1380,49 @@ def test_adaptive_health_override_switches_same_vendor_and_never_relaxes_safety(
 
     rev = router.route("review this PR for security", adaptive=True, root=tmp_path)
     assert rev["task_type"] == "review"
-    assert rev["worker"] == "subagent:code-reviewer"
+    assert rev["worker"] == "cli:antigravity"
+    assert rev["harness_profile"] == "strict"
+
+    surv = router.route(
+        "where else does this pattern appear?", adaptive=True, root=tmp_path
+    )
+    assert surv["task_type"] == "survey"
+    assert surv["worker"] == "cli:antigravity"
+    assert surv["harness_profile"] == "lean"
+
+    # Forcing cli:antigravity on a DeepSeek-routed complex task drops the DeepSeek model
+    forced = router.route("build a CLI", force_worker="cli:antigravity")
+    assert forced["worker"] == "cli:antigravity"
+    assert forced["model"] is None
+
+
+def test_worker_health_skips_start_phase_rows(tmp_path: Path):
+    solocode = tmp_path / ".solocode"
+    solocode.mkdir()
+    # 3 real runs (each has a 'start' + 'finish' row), 2 errors => 2/3 = 0.6667
+    rows = [
+        {"phase": "start", "model": "opencode-go/deepseek-v4.1-flash"},
+        {
+            "phase": "finish",
+            "model": "opencode-go/deepseek-v4.1-flash",
+            "error": "timeout",
+        },
+        {"phase": "start", "model": "opencode-go/deepseek-v4.1-flash"},
+        {
+            "phase": "finish",
+            "model": "opencode-go/deepseek-v4.1-flash",
+            "status": "failed",
+        },
+        {"phase": "start", "model": "opencode-go/deepseek-v4.1-flash"},
+        {"phase": "finish", "model": "opencode-go/deepseek-v4.1-flash", "status": "ok"},
+    ]
+    (solocode / "opencode-usage.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+    )
+    h = router.worker_health(tmp_path)
+    assert h["cli:opencode"]["runs"] == 3
+    assert h["cli:opencode"]["errors"] == 2
+    assert h["cli:opencode"]["error_rate"] == 0.6667
 
 
 def test_worker_health_edge_cases_and_cli_adaptive(tmp_path: Path, monkeypatch, capsys):

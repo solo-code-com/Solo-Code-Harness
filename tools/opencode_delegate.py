@@ -818,6 +818,9 @@ def run_opencode_cli(
             *_inner_argv(prompt, model, agent=agent, session=session),
         ]
         env = os.environ.copy()
+    _allowed, _next_depth, _ = _core.check_delegate_depth(os.environ)
+    if env is not None:
+        env[_core.DELEGATE_DEPTH_ENV] = str(_next_depth)
         if not os.access(Path.home(), os.W_OK):
             home_dir = ROOT / ".solocode" / "home"
             home_dir.mkdir(parents=True, exist_ok=True)
@@ -1120,6 +1123,8 @@ def _run_kilo_fallback(
     # always told not to add a second one.
     argv.append("--no-guardrail")
     _stderr(f"[cascade] kilo arm: --model {KILO_FALLBACK_MODEL}")
+    _allowed, _next_depth, _ = _core.check_delegate_depth(os.environ)
+    child_env = _core.child_delegate_env(_next_depth)
     try:
         proc = _load_sibling("session_control").run_with_tree_kill(
             argv,
@@ -1130,6 +1135,7 @@ def _run_kilo_fallback(
             capture_output=True,
             timeout=effective + 10,
             creationflags=_CREATE_NO_WINDOW,
+            env=child_env,
         )
     except subprocess.TimeoutExpired:
         _stderr("[cascade] kilo arm timed out")
@@ -1156,24 +1162,46 @@ def _run_kilo_fallback(
     }
 
 
+def _opencode_lock_key(directory: Path) -> str | None:
+    """Return repo-relative POSIX subdir key for cross-engine dir lock, or None."""
+    try:
+        rel = directory.resolve().relative_to(ROOT.resolve())
+    except ValueError:
+        return None
+    posix = rel.as_posix()
+    return None if posix in ("", ".") else posix
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Run one delegation and always give its admission lease back.
+    """Run one delegation and always give its admission lease and dir lock back.
 
     The exit hook held every lease until the interpreter exited, so a process
     that calls :func:`main` more than once reached the lane limit with no
     run in flight. The lease now ends with the call; a killed process is
     still bounded by the lease TTL.
     """
-    lease_box: dict[str, int] = {}
+    lease_box: dict[str, Any] = {}
     try:
         return _run(argv, lease_box)
     finally:
+        dir_lock = lease_box.get("dir_lock")
+        dir_session = lease_box.get("dir_session", "")
+        if isinstance(dir_lock, str) and dir_lock:
+            try:
+                _core.release_directory_lock(
+                    lambda: _load_sibling("shared_state").SharedState(),
+                    dir_lock,
+                    engine="opencode",
+                    session_id=str(dir_session),
+                )
+            except Exception as exc:  # noqa: BLE001 - never skip lease cleanup
+                _stderr(f"[dir-lock] release failed for {dir_lock}: {exc}")
         lease_id = lease_box.get("lease")
         if lease_id is not None:
             _release_admission_lease(lease_id)
 
 
-def _run(argv: list[str] | None = None, lease_box: dict[str, int] | None = None) -> int:
+def _run(argv: list[str] | None = None, lease_box: dict[str, Any] | None = None) -> int:
     _make_streams_encoding_safe()
     parser = argparse.ArgumentParser(
         description="OpenCode CLI delegation wrapper",
@@ -1346,6 +1374,10 @@ def _run(argv: list[str] | None = None, lease_box: dict[str, int] | None = None)
         _stderr(
             "[control-path] refused: prompt names a blocked command (" + _blocked + ")"
         )
+        return 2
+    allowed_depth, _next_depth, depth_reason = _core.check_delegate_depth()
+    if not allowed_depth:
+        _stderr(depth_reason)
         return 2
     if args.allow_control_paths:
         _stderr(
@@ -1547,6 +1579,27 @@ def _run(argv: list[str] | None = None, lease_box: dict[str, int] | None = None)
             return ADMISSION_EXIT_CODE
         if lease_box is not None:
             lease_box["lease"] = lease_id
+    if args.enforce_scope or args.agent != ORCHESTRATOR_AGENT:
+        dir_lock_key = _opencode_lock_key(Path(args.directory))
+        if dir_lock_key is not None:
+            try:
+                ss_mod = _load_sibling("shared_state")
+                locked = _core.acquire_directory_lock(
+                    ss_mod.SharedState,
+                    dir_lock_key,
+                    engine="opencode",
+                    model=model or f"agent:{args.agent}",
+                    session_id=run_id,
+                    reason="OpenCode headless write delegation",
+                )
+            except ImportError:
+                locked = True
+            if not locked:
+                _stderr(f"write scope is already locked: {dir_lock_key}")
+                return 3
+            if lease_box is not None:
+                lease_box["dir_lock"] = dir_lock_key
+                lease_box["dir_session"] = run_id
     log_start(model or f"agent:{args.agent}", len(prompt), run_id, agent=args.agent)
     before_porcelain = _porcelain_or_none(Path(args.directory))
     before_control_digests = None

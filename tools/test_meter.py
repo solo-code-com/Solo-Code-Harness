@@ -400,7 +400,6 @@ def test_format_meter_tag_is_one_exact_line():
     assert meter.format_meter_tag(summary) == (
         '<harness meter window="24h" runs="12" tokens="48200" cache="35.0%" cost="$0.0412" />'
     )
-
     assert 'window="all"' in meter.format_meter_tag({**summary, "window_hours": 0})
     assert 'window="1.5h"' in meter.format_meter_tag({**summary, "window_hours": 1.5})
 
@@ -489,4 +488,61 @@ def test_format_meter_tag_ignores_the_success_counters():
     }
     assert meter.format_meter_tag(summary) == (
         '<harness meter window="24h" runs="12" tokens="48200" cache="35.0%" cost="$0.0412" />'
+    )
+
+
+def test_promo_and_standard_pricing_switches_on_effective_date():
+    pricing = {
+        "gemini-4-hydrogen-medium": {
+            "promo": {"cloud_input": 0.75, "cached_input": 0.075, "output": 3.75},
+            "standard": {
+                "input": 1.5,
+                "cached_input": 0.15,
+                "output": 7.5,
+                "effective_from": "2027-01-01",
+            },
+            "promo_until": "2026-12-31",
+        }
+    }
+    promo_row = {
+        "model": "gemini-4-hydrogen-medium",
+        "timestamp": "2026-12-30T10:00:00Z",
+    }
+    std_row = {"model": "gemini-4-hydrogen-medium", "timestamp": "2027-01-01T00:00:00Z"}
+
+    # 1M input tokens: $0.75 promo vs $1.50 standard
+    assert meter._row_cost(promo_row, 1_000_000, 0, 0, pricing) == pytest.approx(0.75)
+    assert meter._row_cost(std_row, 1_000_000, 0, 0, pricing) == pytest.approx(1.50)
+
+
+def test_real_model_pricing_json_promo_standard_and_null_fail_closed():
+    pricing = meter.load_pricing()
+    for mid in ("gemini-4-hydrogen-medium", "gemini-4-hydrogen-high"):
+        assert mid in pricing
+        promo_row = {"model": mid, "timestamp": "2026-12-31T23:59:59Z"}
+        std_row = {"model": mid, "timestamp": "2027-01-01T00:00:00Z"}
+        promo_cost = meter._row_cost(
+            promo_row, 1_000_000, 1_000_000, 1_000_000, pricing
+        )
+        std_cost = meter._row_cost(std_row, 1_000_000, 1_000_000, 1_000_000, pricing)
+        assert promo_cost is not None and std_cost is not None
+        assert std_cost > promo_cost
+
+    # Fail-closed when rates are null or missing
+    null_pricing = {
+        "gemini-4-helium-medium": {
+            "input": None,
+            "cached_input": None,
+            "output": None,
+        }
+    }
+    assert (
+        meter._row_cost(
+            {"model": "gemini-4-helium-medium"},
+            1_000_000,
+            0,
+            0,
+            null_pricing,
+        )
+        is None
     )

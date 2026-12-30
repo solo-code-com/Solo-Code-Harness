@@ -38,6 +38,14 @@ Ordering = priority when goals conflict.
 - **Guardrail:** Router hint output must stay <= 300 tokens (`HINT_TOKEN_LIMIT`) and skill routing latency must not regress > 10%
 - **Method:** `python tools/run_routing_eval.py` and `python tools/bench_skill_router.py`
 
+### G5 — Antigravity CLI & Desktop Parity With Zero Cross-Engine Regression
+
+- **Metric:** Cross-engine parity checks, routing/behavioral eval pass rate, and guard/lock/recursion safety across OpenCode v2 and Antigravity CLI/Desktop (%)
+- **Baseline:** 26/26 routing eval (`rules:v4`), 45/45 behavioral eval (`100.0%` safety), 0/600 guard parity mismatches, measured 2026-12-30
+- **Target:** 100% parity pass across OpenCode v2 and Antigravity CLI/Desktop with 0 cross-engine regressions, 0 drift, and fail-closed dir-lock + recursion guard by v5.1.1
+- **Guardrail:** Keep `model-roles.json` DeepSeek-only (`R2`), preserve `G1`–`G4` targets, and never break `--allow-tools`/`--auto-approve`/`--allow-control-paths` safety fences
+- **Method:** `python tools/garden.py`, `python tools/decision_check.py check . --strict`, `python tools/fuzz_guard_parity.py --strict`, `python tools/antigravity_probe.py --json`, and `python .github/scripts/checklist.py . --full`
+
 ## Subsystem goals
 
 ### Decision Governance Loop (`tools/decision_check.py`) → serves G2
