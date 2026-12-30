@@ -244,56 +244,6 @@ def _rmtree(path: Path) -> None:
     shutil.rmtree(path)
 
 
-def _sync_mirror_dir(
-    src_dir: Path, mirrors: list[Path], root: Path, owned: set[Path] | None = None
-) -> int:
-    """Copy src_dir/*.md into each mirror, creating a missing mirror file.
-
-    A mirror file is a full copy of its source. An earlier cut only updated files
-    the mirror already carried, because engines were assumed to carry different
-    subsets; measured, .gemini/antigravity/instruction carries exactly the 10
-    files .kilo/instruction does, so requiring a human to seed a new one turns a
-    copy into a chore. `owned` receives every mirror path, so the manifest
-    records what this run is responsible for.
-    """
-    if not src_dir.is_dir():
-        return 0
-    synced = 0
-    sources = sorted(src_dir.glob("*.md"))
-    for dst_dir in mirrors:
-        # A missing mirror directory is rebuilt, not skipped. Skipping it added
-        # nothing to `owned`, so ensure() read every recorded entry as pruned,
-        # rewrote the manifest without them and exited 0: deleting
-        # .gemini/antigravity/instruction/ erased 10 tracked entries and was
-        # completely silent. `mirrors` is a closed list owned by this repo, so
-        # `mkdir` cannot create a directory nobody asked for.
-        if not dst_dir.is_dir():
-            dst_dir.mkdir(parents=True, exist_ok=True)
-        label = dst_dir.relative_to(root).as_posix()
-        for src in sources:
-            dst = dst_dir / src.name
-            if owned is not None:
-                owned.add(dst)
-            src_text = src.read_text(encoding="utf-8")
-            if dst.is_file() and dst.read_text(encoding="utf-8") == src_text:
-                continue
-            # newline="\n": .gitattributes requires eol=lf, but Python's default
-            # newline translation writes CRLF on Windows and leaves the generated
-            # mirror dirty until Git renormalises it.
-            dst.write_text(src_text, encoding="utf-8", newline="\n")
-            print(f"  [SYNC] {label}/{src.name}")
-            synced += 1
-        # Mirrors whose source was deleted are pruned; leaving them behind made
-        # an ordinary source deletion a permanent "unexpected:" exit 1.
-        expected = {src.name for src in sources}
-        for stale in sorted(dst_dir.glob("*.md")):
-            if stale.name in expected or not stale.is_file():
-                continue
-            stale.unlink()
-            print(f"  [PRUNE] {label}/{stale.name} (no source)")
-    return synced
-
-
 def sync_instruction_mirrors(
     kilo_root: Path, root: Path, owned: set[Path] | None = None
 ) -> int:
@@ -306,7 +256,7 @@ def sync_skill_mirrors(
 ) -> int:
     """Mirror every .kilo/skill/<name>/ tree into .gemini/antigravity/skills/."""
     return _load_gemini_engine().generate_skills(
-        kilo_root, root, owned, is_reparse=_reparse
+        kilo_root, root, owned, is_reparse=_reparse, rmtree_fn=_rmtree
     )
 
 

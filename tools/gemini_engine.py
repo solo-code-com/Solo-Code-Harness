@@ -119,6 +119,7 @@ def generate_skills(
     owned: set[Path] | None = None,
     *,
     is_reparse=None,
+    rmtree_fn=None,
 ) -> int:
     """Mirror every `.kilo/skill/<name>/` tree into `.gemini/antigravity/skills/`."""
     src_dir = kilo_root / "skill"
@@ -128,6 +129,7 @@ def generate_skills(
     if not dst_dir.is_dir():
         dst_dir.mkdir(parents=True, exist_ok=True)
     reparse_fn = is_reparse or _reparse
+    remove_tree = rmtree_fn or _rmtree
     mirrored = 0
     expected: set[str] = set()
     skills_engine = _load_skills_engine()
@@ -144,7 +146,7 @@ def generate_skills(
         if reparse_fn(existing):
             print(f"  [SKIP] {existing.name}/ (reparse point, not removing)")
             continue
-        _rmtree(existing)
+        remove_tree(existing)
         print(f"  [PRUNE] skills/{existing.name}/ (no source skill)")
     print(f"Skill mirrors synced: {mirrored}")
     return mirrored
