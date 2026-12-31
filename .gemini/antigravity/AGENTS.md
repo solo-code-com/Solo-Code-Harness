@@ -339,18 +339,6 @@ Gemini role defaults live in `tools/config/gemini-roles.json` (default: `gemini-
 
 ---
 
-## Opt-In Antigravity CLI Plugin
-
-The repo ships a validated Antigravity CLI plugin adapter at `.gemini/antigravity/plugin/` (`PreToolUse` guard adapter delegating to `tools/guard_hook.py`). Installing into `~/.gemini/antigravity-cli/` is strictly opt-in and never performed automatically by `deploy.py` or tests:
-
-```powershell
-.\antigravity-env.ps1 plugin validate .gemini/antigravity/plugin --strict --json
-.\antigravity-env.ps1 plugin install .gemini/antigravity/plugin
-.\antigravity-env.ps1 plugin enable solo-code-harness
-```
-
----
-
 ## Language
 
 When user speaks Vietnamese → respond in Vietnamese. Code comments and variable names remain in English.

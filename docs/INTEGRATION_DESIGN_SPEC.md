@@ -1017,7 +1017,7 @@ python .github/scripts/security_scan.py .
 
 | Work shape | Executor | Command pattern | Why |
 |---|---|---|---|
-| Read five or more files, inventory, survey | Gemini 3.8 Flash via Antigravity CLI | `python tools/antigravity_delegate.py "<task>" --model gemini-3.8-flash-medium --allow-tools` | Large context, free tokens, read-heavy |
+| Read five or more files, inventory, survey | Gemini Helium via Antigravity CLI | `python tools/antigravity_delegate.py "<task>" --model gemini-helium-medium --allow-tools` | Large context, free tokens, read-heavy |
 | Write a brief or verify a result | Codex | `python tools/codex_delegate.py "<brief>" --model gpt-6.1-sol --effort medium` | Independent read-only review |
 | Implement a scoped change in one to three files | OpenCode CLI, DeepSeek V4.1 Flash | `python tools/opencode_delegate.py "<brief>" --model opencode-go/deepseek-v4.1-flash --timeout 900` | Cheapest measured executor for code |
 | OpenCode hangs, errors, or times out | Kilo CLI, same model | `python tools/kilo_cli_delegate.py "<brief>" --model opencode-go/deepseek/deepseek-v4.1-flash --ensure-server --timeout 900` | Measured fallback, 18.9 s after server start |
@@ -1263,7 +1263,7 @@ These commands exist in this checkout at the stated commit. The Phase 0 owner re
 | OpenCode delegation | `python tools/opencode_delegate.py "<brief>" --model opencode-go/deepseek-v4.1-flash --timeout 900` |
 | Kilo fallback | `python tools/kilo_cli_delegate.py "<brief>" --model opencode-go/deepseek/deepseek-v4.1-flash --ensure-server --timeout 900` |
 | Codex review | `python tools/codex_delegate.py "<brief>" --model gpt-6.1-sol --effort medium` |
-| Gemini survey | `python tools/antigravity_delegate.py "<task>" --model gemini-3.8-flash-medium --allow-tools` |
+| Gemini survey | `python tools/antigravity_delegate.py "<task>" --model gemini-helium-medium --allow-tools` |
 | model_api precise edit | `python tools/model_api.py --prompt-file <brief> --tools read,command --allow-program python3,ruff --sandbox wsl --transcript <file>` |
 
 ## Appendix D: Glossary
