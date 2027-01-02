@@ -15,10 +15,13 @@ from __future__ import annotations
 import argparse
 import contextlib  # noqa: F401
 import datetime
+import json
 import re
+import shutil
 import subprocess
 import sys
 import unicodedata
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +37,17 @@ class Worktree:
     path: Path
     branch: str
     base: str
+
+
+@dataclass(frozen=True)
+class VerifyMergeResult:
+    ok: bool
+    branch: str
+    base: str
+    changed_files: tuple[str, ...]
+    stage: str
+    returncode: int
+    output: str
 
 
 def slugify(text: str, limit: int = 40) -> str:
@@ -119,6 +133,183 @@ def remove(root: Path, path: Path, *, force: bool = False) -> None:
         raise WorktreeError(f"git worktree remove failed: {detail}")
 
 
+def _combine_output(*parts: str | bytes | None) -> str:
+    texts: list[str] = []
+    for part in parts:
+        if not part:
+            continue
+        text = (
+            part.decode("utf-8", errors="replace") if isinstance(part, bytes) else part
+        )
+        if text.strip():
+            texts.append(text.strip())
+    return "\n".join(texts)
+
+
+def _cleanup_worktree(root: Path, path: Path) -> None:
+    try:
+        remove(root, path, force=True)
+        return
+    except WorktreeError:
+        pass
+    _git(root, "worktree", "prune")
+    if path.exists():
+        # Windows can briefly hold handles or read-only pack bits inside temp worktrees.
+        shutil.rmtree(path, ignore_errors=True)
+        _git(root, "worktree", "prune")
+    if path.exists():
+        print(f"warning: failed to fully remove temp worktree: {path}", file=sys.stderr)
+
+
+def verify_merge(
+    root: Path,
+    branch: str,
+    *,
+    base: str = "HEAD",
+    verify_cmd: list[str] | None = None,
+    timeout: int = 300,
+    keep_on_fail: bool = False,
+) -> VerifyMergeResult:
+    """Merge `branch` into a temp detached worktree at `base` and run verification."""
+    top = repo_root(root)
+    if top is None:
+        return VerifyMergeResult(
+            False, branch, base, (), "setup_error", 1, f"not a git repository: {root}"
+        )
+    for label, ref in (("base", base), ("branch", branch)):
+        if not ref or ref.startswith("-"):
+            return VerifyMergeResult(
+                False,
+                branch,
+                base,
+                (),
+                "setup_error",
+                1,
+                f"invalid {label} ref: {ref!r}",
+            )
+        rev = _git(top, "rev-parse", "--verify", f"{ref}^{{commit}}")
+        if rev.returncode != 0:
+            detail = _combine_output(rev.stderr, rev.stdout) or f"cannot resolve {ref}"
+            return VerifyMergeResult(
+                False, branch, base, (), "setup_error", rev.returncode or 1, detail
+            )
+
+    slug = slugify(branch, limit=24)
+    temp_path = (
+        top / WORKTREE_ROOT / f"_verify-{slug}-{make_stamp()}-{uuid.uuid4().hex[:6]}"
+    ).resolve()
+    created = False
+    result: VerifyMergeResult | None = None
+    try:
+        add = _git(top, "worktree", "add", "--detach", str(temp_path), base)
+        if add.returncode != 0:
+            detail = (
+                _combine_output(add.stderr, add.stdout) or "git worktree add failed"
+            )
+            result = VerifyMergeResult(
+                False, branch, base, (), "setup_error", add.returncode or 1, detail
+            )
+            return result
+        created = True
+
+        merge = _git(temp_path, "merge", "--no-commit", "--no-ff", branch)
+        if merge.returncode != 0:
+            detail = _combine_output(merge.stdout, merge.stderr) or "merge conflict"
+            _git(temp_path, "merge", "--abort")
+            result = VerifyMergeResult(
+                False, branch, base, (), "merge_conflict", merge.returncode or 1, detail
+            )
+            return result
+
+        staged = _git(temp_path, "diff", "--cached", "--name-only")
+        unstaged = _git(temp_path, "diff", "--name-only")
+        if staged.returncode != 0 or unstaged.returncode != 0:
+            detail = (
+                _combine_output(staged.stderr, unstaged.stderr) or "git diff failed"
+            )
+            result = VerifyMergeResult(
+                False, branch, base, (), "setup_error", 1, detail
+            )
+            return result
+        changed = tuple(
+            dict.fromkeys(
+                line.strip()
+                for out in (staged.stdout, unstaged.stdout)
+                for line in out.splitlines()
+                if line.strip()
+            )
+        )
+
+        if verify_cmd is not None:
+            if not verify_cmd:
+                result = VerifyMergeResult(
+                    False,
+                    branch,
+                    base,
+                    changed,
+                    "setup_error",
+                    1,
+                    "verify command is empty",
+                )
+                return result
+            cmd = list(verify_cmd)
+        elif changed and (temp_path / "tools" / "affected_tests.py").exists():
+            cmd = [
+                sys.executable,
+                "tools/affected_tests.py",
+                "--changed",
+                *changed,
+                "--run",
+            ]
+        elif (temp_path / ".github" / "scripts" / "checklist.py").exists():
+            cmd = [sys.executable, ".github/scripts/checklist.py", "."]
+        else:
+            msg = "no default verifier found; pass --cmd to specify a verification command"
+            result = VerifyMergeResult(
+                False, branch, base, changed, "setup_error", 1, msg
+            )
+            return result
+
+        try:
+            proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
+                cmd,
+                cwd=str(temp_path),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+            stage = "passed" if proc.returncode == 0 else "verify_failed"
+            output = _combine_output(proc.stdout, proc.stderr)
+            if stage == "verify_failed" and keep_on_fail:
+                output = _combine_output(output, f"kept worktree: {temp_path}")
+            result = VerifyMergeResult(
+                stage == "passed", branch, base, changed, stage, proc.returncode, output
+            )
+            return result
+        except subprocess.TimeoutExpired as exc:
+            output = _combine_output(
+                f"verification timed out after {timeout}s", exc.stdout, exc.stderr
+            )
+            if keep_on_fail:
+                output = _combine_output(output, f"kept worktree: {temp_path}")
+            result = VerifyMergeResult(
+                False, branch, base, changed, "verify_failed", 124, output
+            )
+            return result
+        except OSError as exc:
+            result = VerifyMergeResult(
+                False, branch, base, changed, "setup_error", 1, str(exc)
+            )
+            return result
+    finally:
+        keep = keep_on_fail and result is not None and result.stage == "verify_failed"
+        if created and not keep:
+            _cleanup_worktree(top, temp_path)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Manage delegation worktrees")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -136,8 +327,69 @@ def main(argv: list[str] | None = None) -> int:
     remove_parser.add_argument("--root", default=".")
     remove_parser.add_argument("--force", action="store_true")
 
-    args = parser.parse_args(argv)
+    verify_parser = sub.add_parser(
+        "verify-merge", help="Verify merging a branch in a temp worktree"
+    )
+    verify_parser.add_argument("branch", help="Branch or commit to verify")
+    verify_parser.add_argument("--base", default="HEAD")
+    verify_parser.add_argument("--root", default=".")
+    verify_parser.add_argument("--timeout", type=int, default=300)
+    verify_parser.add_argument("--keep-on-fail", action="store_true")
+    verify_parser.add_argument("--json", action="store_true")
+    verify_parser.add_argument(
+        "--cmd",
+        nargs=argparse.REMAINDER,
+        default=None,
+        help="Verification command argv (must be placed last)",
+    )
+
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    cmd_override: list[str] | None = None
+    if raw_argv and raw_argv[0] == "verify-merge" and "--cmd" in raw_argv:
+        idx = raw_argv.index("--cmd")
+        cmd_override = raw_argv[idx + 1 :]
+        if cmd_override and cmd_override[0] == "--":
+            cmd_override = cmd_override[1:]
+        raw_argv = raw_argv[:idx]
+
+    args = parser.parse_args(raw_argv)
     root = Path(args.root).resolve()
+
+    if args.command == "verify-merge":
+        res = verify_merge(
+            root,
+            args.branch,
+            base=args.base,
+            verify_cmd=cmd_override,
+            timeout=args.timeout,
+            keep_on_fail=args.keep_on_fail,
+        )
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": res.ok,
+                        "status": "ok" if res.ok else "fail",
+                        "stage": res.stage,
+                        "branch": res.branch,
+                        "base": res.base,
+                        "changed_files": list(res.changed_files),
+                        "returncode": res.returncode,
+                        "output": res.output,
+                    }
+                )
+            )
+        else:
+            print(
+                f"status={'ok' if res.ok else 'fail'} stage={res.stage} branch={res.branch} base={res.base}"
+            )
+            print(f"changed={len(res.changed_files)} returncode={res.returncode}")
+            if res.ok and res.output:
+                print(res.output)
+        if not res.ok:
+            print(f"error: {res.stage}: {res.output or 'failed'}", file=sys.stderr)
+            return 1
+        return 0
 
     if args.command == "create":
         try:

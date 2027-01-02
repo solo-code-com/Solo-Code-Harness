@@ -300,6 +300,9 @@ def _reach_the_runner(monkeypatch):
     monkeypatch.setattr(kilo_cli_delegate, "log_usage", lambda *_a, **_k: None)
     monkeypatch.setattr(kilo_cli_delegate, "log_start", lambda *_a, **_k: None)
     monkeypatch.setattr(post_run_checks, "main", lambda _argv: 0)
+    monkeypatch.setattr(
+        kilo_cli_delegate.protected_state, "fingerprint", lambda _root: {}
+    )
 
 
 def test_main_reports_a_dead_server_instead_of_an_exit_code(monkeypatch, capsys):
